@@ -1,0 +1,84 @@
+{
+  "schema_version": 2,
+  "priority": ["gemini", "gpt", "grok", "claude"],
+  "families": {
+    "gemini": {
+      "runner": "agy",
+      "primary": "gemini-4-neon",
+      "fallbacks": ["gemini-4-carbon", "gemini-4-argon"],
+      "high_risk_reviewers": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"],
+      "default_effort": {
+        "writer": "high",
+        "reviewer": "high",
+        "arbitrator": "high"
+      }
+    },
+    "gpt": {
+      "runner": "pi",
+      "providers": ["codex-pool", "sub2api-codex"],
+      "primary": "gpt-6.2-sol",
+      "security_reviewer": "gpt-6.2-astra",
+      "frontend": "gpt-6.1-terra",
+      "fallbacks": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
+      "high_risk_reviewers": ["gpt-6.2-astra", "gpt-6-astra"],
+      "default_effort": {
+        "writer": "high",
+        "test-writer": "medium",
+        "reviewer": "high",
+        "arbitrator": "high"
+      }
+    },
+    "grok": {
+      "runner": "pi",
+      "providers": ["grok-pool", "sub2api-grok"],
+      "primary": "grok-4.7",
+      "fallbacks": ["grok-4.7", "grok-4.6"],
+      "high_risk_reviewers": [],
+      "default_effort": {
+        "test-writer": "medium",
+        "reviewer": "high",
+        "writer": "high",
+        "arbitrator": "high"
+      }
+    },
+    "claude": {
+      "runner": "agy",
+      "primary": "claude-sonnet-5-5",
+      "arbitrator": "claude-opus-5-5",
+      "fallbacks": ["claude-opus-5-5", "claude-sonnet-5-5"],
+      "high_risk_reviewers": ["claude-opus-5-5"],
+      "protect_threshold_pct": 30,
+      "default_effort": {
+        "writer": "high",
+        "reviewer": "high",
+        "arbitrator": "high"
+      }
+    }
+  },
+  "routing": {
+    "test_writer": ["grok-4.7", "grok-4.6", "gpt-6.2-sol"],
+    "backend_writer": ["gpt-6.2-sol", "gemini-4-neon", "claude-sonnet-5-5"],
+    "frontend_writer": ["gemini-4-neon", "gpt-6.1-terra", "claude-sonnet-5-5"],
+    "arbitrator_priority": ["claude-opus-5-5", "gpt-6.2-astra", "gemini-4-neon", "grok-4.7"],
+    "windows_high_risk_isolated_reviewers": ["gpt-6.2-astra", "grok-4.7"]
+  },
+  "watchdog_defaults": {
+    "minutes": 30,
+    "idle_minutes": 10,
+    "max_think_minutes_by_role": {
+      "test-writer": 6,
+      "writer": 8,
+      "reviewer": 10,
+      "grok-reviewer": 10,
+      "arbitrator": 10
+    }
+  },
+  "round_caps": {
+    "effective_repair_max": 5,
+    "bare_commit_warn": 5,
+    "bare_commit_max": 8,
+    "consec_review_fail_arbitrate": 2,
+    "cum_review_fail_stop": 3,
+    "override_once_bonus": 2
+  }
+}

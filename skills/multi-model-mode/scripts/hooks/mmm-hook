@@ -1,0 +1,188 @@
+#!/bin/sh
+# multi-model-mode 本地守卫钩子（同一文件装成 pre-commit / pre-merge-commit / pre-push，兼容 Windows Git sh 与 macOS/Linux）。
+# 装法：mmm-block install-hooks（拷到 ~/.config/mmm-guard/hooks，仓库 core.hooksPath 指过去）。
+hook=$(basename "$0")
+say() { printf '%s\n' "[mmm-hook/$hook] $*" >&2; }
+
+if [ "$hook" = "pre-push" ]; then
+  say "拒绝 push：本仓库默认禁止 push。确需 push 时由协调者在老板批准后用 git push --no-verify。"
+  exit 1
+fi
+
+hook_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+py_bin=""
+if [ -f "$hook_dir/.python-bin" ]; then
+  cand_py=$(tr -d '\r\n' < "$hook_dir/.python-bin" 2>/dev/null)
+  if [ -n "$cand_py" ] && [ -x "$cand_py" ]; then
+    py_bin="$cand_py"
+  elif [ -n "$cand_py" ] && [ -f "$cand_py" ]; then
+    py_bin="$cand_py"
+  fi
+fi
+if [ -z "$py_bin" ] && [ -x "/usr/bin/python3" ]; then
+  py_bin="/usr/bin/python3"
+fi
+if [ -z "$py_bin" ] && command -v python >/dev/null 2>&1; then
+  py_bin=$(command -v python)
+fi
+if [ -z "$py_bin" ] && command -v python3 >/dev/null 2>&1; then
+  py_bin=$(command -v python3)
+fi
+if [ -z "$py_bin" ]; then
+  say "拒绝：找不到可用的 Python 解释器执行守卫检查（请重新运行 mmm-block install-hooks）。"
+  exit 1
+fi
+
+common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { say "找不到 git 目录"; exit 1; }
+branch=$(git symbolic-ref --short -q HEAD)
+coord_dir=$(git config --path --get mmm.coordDir 2>/dev/null)
+[ -n "$coord_dir" ] || coord_dir=$(git config --path --get orca.coordDir 2>/dev/null)
+
+is_coord=0
+if [ "${MMM_COORD:-}" = "1" ] || [ "${ORCA_COORD:-}" = "1" ]; then
+  if [ -n "$coord_dir" ] && [ -f "$coord_dir/.coord-token" ] && [ -n "${MMM_COORD_TOKEN:-}" ]; then
+    exp_tok=$(tr -d '\r[:space:]' < "$coord_dir/.coord-token" 2>/dev/null)
+    [ -n "$exp_tok" ] && [ "$MMM_COORD_TOKEN" = "$exp_tok" ] && is_coord=1
+  fi
+fi
+
+# ① 保护分支
+prot=$(git config --get-all mmm.protectedBranch 2>/dev/null)
+[ -n "$prot" ] || prot=$(git config --get-all orca.protectedBranch 2>/dev/null)
+[ -n "$prot" ] || prot=main
+if [ -n "$branch" ]; then
+  for p in $prot; do
+    if [ "$branch" = "$p" ]; then
+      say "拒绝：不能在 $p 上直接提交或做非快进合并。先合到 integration，全量测试通过后由协调者执行 mmm-block ff-main。"
+      exit 1
+    fi
+  done
+fi
+
+# ② 块状态
+block=""
+if [ -n "$branch" ]; then
+  block=$(git config --get "branch.$branch.mmmBlock" 2>/dev/null)
+  [ -n "$block" ] || block=$(git config --get "branch.$branch.orcaBlock" 2>/dev/null)
+  if [ -n "$block" ]; then
+    sd=$(git config --path --get mmm.stateDir 2>/dev/null)
+    [ -n "$sd" ] || sd=$(git config --path --get orca.stateDir 2>/dev/null)
+    [ -n "$sd" ] || { [ -n "$coord_dir" ] && sd="$coord_dir/blocks" || sd="$common/mmm-blocks"; }
+    f="$sd/$block.state"
+    if [ ! -f "$f" ]; then
+      say "拒绝：分支 $branch 绑定的块 $block 没有状态文件（$f）。"
+      exit 1
+    fi
+    state=$(head -n 1 "$f" | tr -d '\r[:space:]')
+    case "$state" in
+      cancelled)
+        say "拒绝：分支 $branch 绑定的块 $block 状态是 cancelled（已叫停），不允许再提交。"
+        sed -n '2,$p' "$f" | sed 's/^/    /' >&2
+        say "如老板重新批准，由协调者执行：mmm-block set $block in_progress"
+        exit 1 ;;
+      in_progress) : ;;
+      done)
+        if [ "$is_coord" != "1" ]; then
+          say "拒绝：块 $block 已是 done，不允许非协调者再提交。"
+          exit 1
+        fi
+        say "提醒：块 $block 已是 done，协调者放行这次提交。" ;;
+      *) say "拒绝：$f 第一行是「$state」，只能是 in_progress / cancelled / done。"; exit 1 ;;
+    esac
+    if [ "$hook" = "pre-commit" ] && [ -n "$coord_dir" ] && [ -f "$coord_dir/blocks/$block/tests-amend.json" ]; then
+      say "拒绝：块 $block 正处于 amend-tests 测试修订窗口，必须先完成 red-check + freeze-tests（或 amend-tests --abort）后才允许提交。"
+      exit 1
+    fi
+  fi
+fi
+
+# ③ 受保护禁区路径（从 project.json 读取 protected_path_regex）
+base=HEAD; git rev-parse -q --verify HEAD >/dev/null || base=$(git hash-object -t tree /dev/null)
+if [ -n "$coord_dir" ] && [ -f "$coord_dir/project.json" ]; then
+  "$py_bin" -X utf8 -I -c '
+import json, os, re, subprocess, sys
+proj_file, base, hook = sys.argv[1:]
+cfg = json.load(open(proj_file, encoding="utf-8"))
+pat = cfg.get("protected_path_regex")
+if not pat: sys.exit(0)
+rx = re.compile(pat)
+paths = subprocess.check_output(["git", "diff", "--cached", "--name-only", "--no-renames", "-z", base])
+bad = [os.fsdecode(p) for p in paths.split(b"\0") if p and rx.search(os.fsdecode(p))]
+if bad:
+    print("[mmm-hook/%s] 拒绝：这次提交改动了受保护禁区路径（%s）：" % (hook, pat), file=sys.stderr)
+    for b in bad: print("    " + b, file=sys.stderr)
+    sys.exit(1)
+' "$coord_dir/project.json" "$base" "$hook" || exit 1
+fi
+
+# ④ 仅 pre-commit 检查允许清单与冻结测试
+if [ "$hook" = "pre-commit" ] && [ -n "$branch" ] && [ -n "$block" ] && [ "$is_coord" != "1" ]; then
+  if [ -z "$coord_dir" ]; then
+    say "拒绝：分支 $branch 绑定的块 $block 未配置 mmm.coordDir，无法核对 allowed.txt。"
+    exit 1
+  fi
+  allowed_file="$coord_dir/blocks/$block/allowed.txt"
+  frozen_file="$coord_dir/blocks/$block/frozen-tests.json"
+  if [ ! -f "$allowed_file" ]; then
+    say "拒绝：块 $block 没有 allowed.txt（${allowed_file}）。"
+    exit 1
+  fi
+  "$py_bin" -X utf8 -I -c '
+import fnmatch, hashlib, json, os, subprocess, sys
+allowed, frozen, base, hook = sys.argv[1:]
+prefix = "[mmm-hook/%s] " % hook
+def match_one(p, g):
+    p = p.replace("\\", "/")
+    g = g.replace("\\", "/")
+    return (fnmatch.fnmatchcase(p, g)
+            or ("/**/" in g and fnmatch.fnmatchcase(p, g.replace("/**/", "/")))
+            or (g.startswith("**/") and fnmatch.fnmatchcase(p, g[3:])))
+def safe_subpath(root, rel):
+    cur = root
+    for part in rel.replace("\\", "/").split("/"):
+        if not part or part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return False
+    return True
+try:
+    with open(allowed, encoding="utf-8") as f:
+        patterns = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+    paths = subprocess.check_output(["git", "diff", "--cached", "--name-only", "--no-renames", "-z", base])
+    bad = [os.fsdecode(path) for path in paths.split(b"\0") if path and
+           not any(match_one(os.fsdecode(path), pattern) for pattern in patterns)]
+except (OSError, UnicodeError, subprocess.CalledProcessError) as e:
+    print(prefix + "拒绝：无法读取允许清单或暂存路径：%s" % e, file=sys.stderr)
+    sys.exit(1)
+if bad:
+    print(prefix + "拒绝：以下暂存路径不在允许清单（%s）中：" % allowed, file=sys.stderr)
+    for path in bad:
+        print("    " + repr(path), file=sys.stderr)
+    sys.exit(1)
+if os.path.isfile(frozen):
+    try:
+        fmap = json.load(open(frozen, encoding="utf-8"))
+    except Exception as e:
+        print(prefix + "拒绝：无法读取冻结测试记录 %s：%s" % (frozen, e), file=sys.stderr)
+        sys.exit(1)
+    fbad = []
+    cwd = os.getcwd()
+    for rel_p, exp_sha in sorted((fmap or {}).items()):
+        rel_git = rel_p.replace("\\", "/")
+        r = subprocess.run(["git", "show", ":" + rel_git], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if r.returncode != 0:
+            wt_p = os.path.join(cwd, *rel_git.split("/"))
+            raw = open(wt_p, "rb").read() if (safe_subpath(cwd, rel_git) and os.path.isfile(wt_p) and not os.path.islink(wt_p)) else None
+        else:
+            raw = r.stdout
+        if raw is None or hashlib.sha256(raw.replace(b"\r\n", b"\n") if b"\x00" not in raw else raw).hexdigest() != exp_sha:
+            fbad.append(rel_git)
+    if fbad:
+        print(prefix + "拒绝：以下测试文件已被 freeze-tests 冻结，禁止在实现阶段篡改：" , file=sys.stderr)
+        for p in fbad:
+            print("    " + p, file=sys.stderr)
+        sys.exit(1)
+' "$allowed_file" "$frozen_file" "$base" "$hook" || exit 1
+fi
+exit 0
