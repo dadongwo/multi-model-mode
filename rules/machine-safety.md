@@ -11,4 +11,4 @@ trigger: always_on
 5. **任务分流（小事直接干，正式工程走多模型协作，Swarm 必联调多模）**：
    - 普通问答、解释概念、单文件几行配置或文案微调：当前主模型直接完成并验证。
    - 新功能开发、跨文件重构、权限/隐私/删除/并发高风险变更、前后端联动或棘手 Bug 排查：必须先读取并启用 `multi-model-mode` Skill（`~/.gemini/config/skills/multi-model-mode/SKILL.md`），由总管 `gemini-4-neon` 统筹执行「先对齐再开工、测写异家、写审异家、先红后绿、沙箱把关」。
-   - **调用 `Swarm`（`@[plugin:swarm]`）时强制联合 `multi-model-mode`**：凡启用原生 Swarm 并行协作，必须同时加载 `multi-model-mode` Skill——用 Swarm 看板做并行拆块、实时通信与防卡死盯盘，同时按四家额度（Gemini > GPT > Grok > Claude）在 Swarm 专员间分工调度内置模型（Gemini / Claude）与本机 `pi.cmd` 外置模型（GPT `codex-pool` / Grok `grok-pool`），严禁整个 Swarm 由单一模型包办写测、实现与盲审。
+   - **调用 `Swarm`（`@[plugin:swarm]`）时强制联合 `multi-model-mode`**：凡启用原生 Swarm 并行协作，必须同时加载 `multi-model-mode` Skill——用 Swarm 看板做并行拆块、实时通信与防卡死盯盘，同时按四家额度（Gemini > GPT > Grok > Claude）在 Swarm 专员间分工调度内置模型（Gemini / Claude）与经 `mmm-block.cmd` 封装的外置模型（GPT 写手默认走原生 `codex.exe` + Cockpit Tools，GPT/Grok 只读审查强制走 `pi + pi_ro_guard.ts` 强隔离），严禁裸跑无隔离的 `pi.cmd` 或由单一模型包办写测、实现与盲审。

@@ -34,7 +34,7 @@ function Invoke-PrivacyCheck {
     $files = Get-ChildItem -Path $RootDir -Recurse -File | Where-Object {
         $_.FullName -notmatch '[\\/]\.git[\\/]' -and $_.FullName -notmatch '__pycache__' -and $_.Name -notin @('sync.ps1', 'sync.sh')
     }
-    $pattern = 'sk-[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]+|ghp_[A-Za-z0-9]+|AIza[0-9A-Za-z\-_]{20,}|@qq\.com|@gmail\.com|C:\\Users\\(?!demo\b|username\b|<)[^\\"\x27\s]+'
+    $pattern = 'sk-[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]+|ghp_[A-Za-z0-9]+|AIza[0-9A-Za-z\-_]{20,}|@(?:qq|gmail|163|2925)\.com|ddwapi|dpdns\.org|C:\\Users\\(?!demo\b|username\b|<)[^\\"\x27\s]+'
     $hits = Select-String -Path $files.FullName -Pattern $pattern
     if ($hits) {
         Write-Warning "Privacy check flagged potential personal paths/secrets:"
@@ -91,7 +91,7 @@ switch ($Action) {
     }
     "test" {
         $testsDir = Join-Path $RepoSkill "scripts\tests"
-        python -m unittest discover -s $testsDir -p "test_mmm_block.py" -v
+        python -m unittest discover -s $testsDir -p "test_*.py" -v
         exit $LASTEXITCODE
     }
     "status" {
@@ -102,6 +102,6 @@ switch ($Action) {
         Write-Host "Usage:"
         Write-Host "  .\sync.ps1 install     # Backup local config, install skill + rule + Git hooks"
         Write-Host "  .\sync.ps1 pull-local  # Sync local edits back into this Git repo + privacy scan"
-        Write-Host "  .\sync.ps1 test        # Run all 27 regression tests"
+        Write-Host "  .\sync.ps1 test        # Run all regression tests (test_*.py)"
     }
 }

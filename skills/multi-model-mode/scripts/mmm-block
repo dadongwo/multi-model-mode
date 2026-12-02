@@ -26,6 +26,8 @@
     Windows 下 pi 盲审启用前置拦截钩子 pi_ro_guard.ts + 无符号链接只读快照 + nonce 金丝雀；强制测写/写审异家与 5 轮/连挂 2 次仲裁/累计 3 次 FAIL 熔断
   exec --role ... --model <id> --cwd <目录> --prompt-file <f> --out <f> [--audit-log <f>] [--minutes 30] [--idle 10] [--max-think-min N]
     无 Git 事务独立执行器（供 Swarm 桥接与受限仓库使用，自带错误码分类与只读守卫，严禁充当块 review-pass 凭据）
+  quota [--json] [--no-agy] [--timeout 25]
+    只读查看四家模型额度与号池明细（Gemini/Claude `agy /usage` + Codex Cockpit 号池 + Grok `sub2api` 管理员号池，无需锁与 coordDir）
   stop <块> [原因]                                 叫停进程组、写 cancelled 并锁工作树
   resume <块> [备注]                               解锁工作树并恢复为 in_progress
 提交 / 门槛 / 盲审登记 / 合并 / 一键收尾
@@ -143,6 +145,8 @@ _HERE_BOOT = os.path.dirname(os.path.realpath(__file__))
 sys.path[:] = [_HERE_BOOT] + [p for p in sys.path if p and os.path.isabs(p) and os.path.realpath(p) != _HERE_BOOT]
 import mmm_retire as retire_mod
 import mmm_v2 as v2_mod
+import mmm_orca as orca_mod
+import mmm_quota as quota_mod
 MODELS_POLICY = v2_mod.load_policy(_HERE_BOOT)
 
 def _is_win_store_stub(p):
@@ -206,7 +210,7 @@ def _resolve_pi_provider(fam):
             provs = mdata.get("providers", mdata) if isinstance(mdata, dict) else {}
             if isinstance(provs, dict):
                 if fam == "gpt":
-                    for cand in ("codex-pool", "sub2api-codex"):
+                    for cand in ("codex-pool",):
                         if cand in provs:
                             return cand
                     for k in provs:
@@ -221,18 +225,88 @@ def _resolve_pi_provider(fam):
                             return k
         except Exception:
             pass
+    if fam == "gpt":
+        return "codex-pool"
+    return "grok-pool" if _IS_WIN else "sub2api-grok"
+
+def _detect_codex_bin():
+    if os.environ.get("MMM_CODEX_BIN"):
+        return os.environ["MMM_CODEX_BIN"]
+    for cname in (("codex.exe", "codex") if _IS_WIN else ("codex",)):
+        w = shutil.which(cname)
+        if w and os.path.isfile(w):
+            return w
     if _IS_WIN:
-        return "codex-pool" if fam == "gpt" else "grok-pool"
-    return "sub2api-codex" if fam == "gpt" else "sub2api-grok"
+        win_cand = os.path.join(
+            os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/AppData/Local"),
+            "Programs", "OpenAI", "Codex", "bin", "codex.exe",
+        )
+        if os.path.isfile(win_cand):
+            return win_cand
+    if os.path.isfile(_DEFAULT_CODEX_APP_BIN):
+        return _DEFAULT_CODEX_APP_BIN
+    return "codex.exe" if _IS_WIN else _DEFAULT_CODEX_APP_BIN
+
+
+def _is_under_dir(child, parent):
+    try:
+        c = os.path.normcase(os.path.realpath(child))
+        p = os.path.normcase(os.path.realpath(parent))
+        return os.path.commonpath([c, p]) == p
+    except Exception:
+        return False
+
+
+def _is_home_or_ancestor(target_dir):
+    """Return True if target_dir is $HOME or any ancestor of $HOME (handles case-insensitive macOS/Windows volumes)."""
+    home_real = os.path.realpath(os.path.expanduser("~"))
+    if not home_real:
+        return False
+    if _is_under_dir(home_real, target_dir):
+        return True
+    cur = home_real
+    visited = set()
+    while cur and cur not in visited:
+        visited.add(cur)
+        try:
+            if os.path.samefile(target_dir, cur):
+                return True
+        except OSError:
+            pass
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+    return False
+
+
+def _choose_non_temp_codex_home(preferred_dir, run_id):
+    """Pick an isolated CODEX_HOME outside the OS temp dir (Codex refuses helper binaries under %TEMP%)."""
+    sys_tmp = tempfile.gettempdir()
+    if preferred_dir and not _is_under_dir(preferred_dir, sys_tmp):
+        return preferred_dir
+    safe_tag = re.sub(r"[^A-Za-z0-9._-]", "_", str(run_id or "run"))[:48]
+    candidates = []
+    if _IS_WIN:
+        la = os.environ.get("LOCALAPPDATA")
+        if la:
+            candidates.append(os.path.join(la, "mmm-codex-homes", "cdx-%s" % safe_tag))
+    else:
+        candidates.append(os.path.join(os.path.expanduser("~/.cache"), "mmm-codex-homes", "cdx-%s" % safe_tag))
+        candidates.append(os.path.join("/var/tmp", "mmm-codex-homes", "cdx-%s" % safe_tag))
+    candidates.append(os.path.join(os.path.dirname(HERE), ".mmm-codex-homes", "cdx-%s" % safe_tag))
+    for cand in candidates:
+        if not _is_under_dir(cand, sys_tmp):
+            return cand
+    return preferred_dir
+
 
 PI_CMD_PREFIX = _detect_pi_cmd_prefix()
 PI_BIN = PI_CMD_PREFIX[0]
 AGY_BIN = _detect_agy_bin()
 SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
 _DEFAULT_CODEX_APP_BIN = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
-CODEX_BIN = os.environ.get("MMM_CODEX_BIN") or (
-    _DEFAULT_CODEX_APP_BIN if os.path.isfile(_DEFAULT_CODEX_APP_BIN) else (shutil.which("codex") or _DEFAULT_CODEX_APP_BIN)
-)
+CODEX_BIN = _detect_codex_bin()
 _CODEX_RUNTIME_NODE = os.path.expanduser("~/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin")
 DEFAULT_NODE_BIN = _CODEX_RUNTIME_NODE if os.path.isdir(_CODEX_RUNTIME_NODE) else (os.path.dirname(shutil.which("node") or "") or ("C:\\Program Files\\nodejs" if _IS_WIN else "/usr/local/bin"))
 DEFAULT_PY_BIN = _detect_py_bin()
@@ -247,7 +321,7 @@ DEFAULT_TEST_GLOBS = [
     "docs/validation/**/*.test.*", "tests/**", "**/*.test.*", "**/*.spec.*"
 ]
 DEFAULT_CLONE_DIRS = ["web/node_modules"]
-HIGH_RISK_REVIEWERS = {"gpt-6.2-astra", "gpt-6-astra", "claude-opus-5-5", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"}
+HIGH_RISK_REVIEWERS = v2_mod.high_risk_reviewers_from_policy(MODELS_POLICY)
 EFFORT_SUFFIX_RE = re.compile(r"-(?:minimal|low|medium|high|xhigh|max)\Z", re.I)
 SKIP_RE = re.compile(r"^\+(?!\+\+).*(pytest\.mark\.(skip|skipif|xfail)\b|pytest\.(skip|xfail)\(|\b(it|test|describe)\.(skip|only|todo)\(|\bx(it|describe)\()")
 QUOTA_RE = re.compile(r"(?:\b(?:usage[ _]limit|insufficient_quota|rate[ _]limit|quota[ _]exceeded|HTTP[/ ]1\.[01][\" ]+429|status[=: ]+429|error[=: ]+429)\b|RESOURCE_EXHAUSTED|Individual quota reached|no credits remaining|\"error_code\"\s*:\s*429|\(code 429\))", re.I)
@@ -437,11 +511,18 @@ def project_cfg():
     }
     if os.path.exists(p):
         try:
-            user_cfg = json.load(open(p, encoding="utf-8"))
+            with open(p, encoding="utf-8") as cf:
+                user_cfg = json.load(cf)
             if isinstance(user_cfg, dict):
                 cfg.update(user_cfg)
         except (OSError, ValueError) as e:
             die("读取 %s 失败：%s" % (p, e))
+    if not cfg.get("py_bin"):
+        cfg["py_bin"] = DEFAULT_PY_BIN if os.path.exists(DEFAULT_PY_BIN) else sys.executable
+    if not cfg.get("node_bin"):
+        cfg["node_bin"] = DEFAULT_NODE_BIN
+    if not cfg.get("wt_root"):
+        cfg["wt_root"] = os.path.join(os.path.dirname(coord()), "workspaces", os.path.basename(repo_root()))
     for k in ("py_bin", "node_bin", "wt_root"):
         if isinstance(cfg.get(k), str):
             cfg[k] = os.path.expanduser(cfg[k])
@@ -868,8 +949,17 @@ def coord_env_reuse():
 def unpriv_runner_env(use_project_cfg=True):
     cfg = project_cfg() if use_project_cfg else {"node_bin": DEFAULT_NODE_BIN, "py_bin": DEFAULT_PY_BIN}
     env = dict(os.environ)
-    for k in ("MMM_COORD", "ORCA_COORD", "MMM_COORD_OWNER", "ORCA_COORD_OWNER", "MMM_COORD_TOKEN", "MMM_ACTIVE_FINISH_TXN", "MMM_FINISH_LOCK_FD", "MMM_FINISH_REENTRANT_TOK", "MMM_FINISH_PARENT_PID", "MMM_FINISH_COORD_DIR"):
-        env.pop(k, None)
+    _STRIP_RUNNER_ENV = frozenset({
+        "mmm_coord", "orca_coord", "mmm_coord_owner", "orca_coord_owner",
+        "mmm_coord_token", "mmm_active_finish_txn", "mmm_finish_lock_fd",
+        "mmm_finish_reentrant_tok", "mmm_finish_parent_pid", "mmm_finish_coord_dir",
+        "mmm_sub2api_admin_key", "sub2api_admin_key",
+    })
+    for k in list(env.keys()):
+        if k.lower() in _STRIP_RUNNER_ENV:
+            env.pop(k, None)
+    # Prevent spawned runners on Windows from falling back to HKCU\Environment admin keys
+    env["MMM_NO_WIN_REG_KEY"] = "1"
     extra_paths = []
     if cfg.get("node_bin") and os.path.isdir(cfg["node_bin"]):
         extra_paths.append(cfg["node_bin"])
@@ -1061,14 +1151,134 @@ def cmd_list(a):
             if f.endswith(".state"):
                 b = f[:-6]; print("%-22s %-12s risk=%-6s 分支: %s" % (b, get_state(b), block_risk(b), " ".join(branches_of(b)) or "（未绑定）"))
 
+def _is_pid_still_running(pid, expected_create_time=None):
+    try:
+        pid_i = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_i <= 0:
+        return False
+    if not orca_mod._pid_alive(pid_i):
+        return False
+    if _IS_WIN and expected_create_time is not None:
+        cur_ct = orca_mod._pid_create_time(pid_i)
+        if cur_ct is None:
+            # Conservative fail-safe: if process creation time cannot be queried, assume still alive.
+            return True
+        if cur_ct != expected_create_time:
+            return False
+    return True
+
+def _find_dead_orphan_spawns(rows, block=None):
+    """Return list of non-standalone_exec spawn event dicts that have no exit and whose processes are confirmed dead."""
+    spawns = []
+    exit_ids = set()
+    for _ef, _ln, row in rows:
+        if row.get("source") == "standalone_exec":
+            continue
+        ev = row.get("event")
+        rid = row.get("run_id")
+        if not rid:
+            continue
+        if ev == "exit":
+            exit_ids.add(rid)
+        elif ev == "spawn":
+            if block is None or row.get("block") == block:
+                spawns.append(row)
+    dead = []
+    seen = set()
+    for sp in spawns:
+        rid = sp["run_id"]
+        if rid in exit_ids or rid in seen:
+            continue
+        pgid = sp.get("pgid")
+        ppid = sp.get("parent_pid")
+        has_any_pid = False
+        still_alive = False
+        for pval, ckey in ((pgid, "pgid_create_time"), (ppid, "parent_create_time")):
+            try:
+                pi = int(pval)
+            except (TypeError, ValueError):
+                pi = 0
+            if pi > 0:
+                has_any_pid = True
+                if _is_pid_still_running(pi, sp.get(ckey)):
+                    still_alive = True
+                    break
+        if has_any_pid and not still_alive:
+            seen.add(rid)
+            dead.append(sp)
+    return dead
+
+def _reap_orphan_spawns(block=None):
+    """Idempotently append orphaned exit events for dead spawns (must be called under exclusive coord lock)."""
+    rows = _read_audit_events()
+    dead = _find_dead_orphan_spawns(rows, block=block)
+    reaped = []
+    for sp in dead:
+        b = sp.get("block")
+        rid = sp["run_id"]
+        role = sp.get("role")
+        read_only_role = role in ("reviewer", "grok-reviewer", "arbitrator")
+        event("exit", block=b, run_id=rid, role=role, model=sp.get("model"),
+              rc=None, proc_rc=None, final_status="error",
+              reason="orphaned", error_subtype="reaped_orphan_spawn",
+              isolation_level=sp.get("isolation_level"),
+              isolation_verified=(False if read_only_role else None),
+              frozen_digest=sp.get("frozen_digest"),
+              review_verdict=None, raw_review_verdict=None,
+              review_invalid_reason=None, review_evidence_grade=None,
+              arbitration_valid=None, arbitrator_independent=None,
+              worktree_changed=None,
+              log=sp.get("log"), stderr_log=sp.get("stderr_log"),
+              out=sp.get("out"), out_sha256=None, head_sha=sp.get("input_sha"))
+        if b:
+            try:
+                pg_p = os.path.join(block_dir(b), "pgid-%s.json" % rid)
+                if os.path.isfile(pg_p) and not os.path.islink(pg_p):
+                    os.unlink(pg_p)
+            except OSError:
+                pass
+            try:
+                brs = branches_of(b)
+                wt_p = worktree_of(brs[0]) if brs else sp.get("cwd")
+                if wt_p:
+                    orca_mod.emit_orphan_abort(wt_p, rid, role=role, model=sp.get("model"), block=b, reason="orphaned")
+            except Exception:
+                pass
+        reaped.append(sp)
+    return reaped
+
 def cmd_status(a):
     if any(x in ("-h", "--help") for x in a):
-        print("用法：mmm-block status [块名]")
+        print("用法：mmm-block status [--reap-orphans] [块名]")
         sys.exit(0)
-    if len(a) > 1 or (a and a[0].startswith("-")):
-        die("用法：mmm-block status [块名]")
-    if a:
-        chkname(a[0])
+    reap_orphans = False
+    pos = []
+    for tok in a:
+        if tok == "--reap-orphans":
+            reap_orphans = True
+        elif tok.startswith("-"):
+            die("用法：mmm-block status [--reap-orphans] [块名]")
+        else:
+            pos.append(tok)
+    if len(pos) > 1:
+        die("用法：mmm-block status [--reap-orphans] [块名]")
+    target_block = pos[0] if pos else None
+    if target_block:
+        chkname(target_block)
+    if reap_orphans:
+        with _coord_op_guard(exclusive=True):
+            need_lock()
+            if target_block and get_state(target_block) is None:
+                die("没有块 " + target_block)
+            reaped = _reap_orphan_spawns(block=target_block)
+            if reaped:
+                print("已回收 %d 条死亡孤儿 spawn（reason=orphaned, error_subtype=reaped_orphan_spawn）：%s" % (
+                    len(reaped), ", ".join(r.get("run_id", "?") for r in reaped[:10])))
+            else:
+                print("未发现需回收的死亡孤儿 spawn")
+            return
     with _coord_op_guard(exclusive=False, verify_owner=False):
         lp = lock_path()
         owner_str = "（未持锁）"
@@ -1078,7 +1288,7 @@ def cmd_status(a):
                 owner_str = "%s（pid=%s, %s）" % (held.get("owner"), held.get("pid"), held.get("t"))
             except Exception:
                 owner_str = "（锁文件损坏）"
-        if not a:
+        if not target_block:
             print("协调者锁：%s" % owner_str)
             d = state_dir()
             if not os.path.isdir(d):
@@ -1103,8 +1313,11 @@ def cmd_status(a):
                 print("活动块（%d 个，另有历史块 %d 个）：" % (len(active), others))
                 for b, rk, er, el, rc_n, bl_n in active:
                     print("  %-26s risk=%-6s 修复轮=%d/%d 提交=%d/%d" % (b, rk, er, el, rc_n, bl_n))
+            orphans_all = _find_dead_orphan_spawns(rows, block=None)
+            if orphans_all:
+                print("孤儿 spawn：发现 %d 条已死亡且未收口的孤儿派工（可执行 mmm-block status --reap-orphans 回收）" % len(orphans_all))
             return
-        b = a[0]
+        b = target_block
         st = get_state(b)
         if st is None:
             die("没有块 " + b)
@@ -1136,6 +1349,9 @@ def cmd_status(a):
         ))
         print("门禁 gate：%s" % ("通过" if gprob is None else ("未过 - " + gprob)))
         print("盲审 review-pass：%s" % ("通过" if rprob is None else ("未过 - " + rprob)))
+        orphans_blk = _find_dead_orphan_spawns(rows, block=b)
+        if orphans_blk:
+            print("孤儿 spawn：发现 %d 条已死亡且未收口的孤儿派工（可执行 mmm-block status --reap-orphans %s 回收）" % (len(orphans_blk), b))
         if arb_model:
             print("动态仲裁候选：%s（已排除家族：%s）" % (arb_model, sorted(arb_excl)))
         else:
@@ -1280,6 +1496,7 @@ def cmd_new(a):
         if os.path.exists(htpl):
             shutil.copy(htpl, handoff_p)
     event("new", block=o.block, branch=br, base=o.base, base_sha=base_sha, risk=o.risk, backup=backup_br, worktree=wt, cloned_deps=cloned)
+    orca_mod.sync_worktree_lifecycle(wt, comment="[MMM] block %s (risk=%s)" % (o.block, o.risk))
     print("已创建块 %s（risk=%s）：分支=%s 工作树=%s 备份=%s 克隆依赖=%s" % (o.block, o.risk, br, wt, backup_br, cloned))
 
 # ---------- TDD：先跑红、测试哈希绑定与冻结 ----------
@@ -1510,7 +1727,9 @@ def cmd_red_check(a):
         if m_inv:
             fail_reason = "检测到环境缺失或语法错误（「%s」），属于伪跑红" % m_inv.group(0)
         elif not (VALID_RED_RE.search(out) or (custom_red_re and custom_red_re.search(out))):
-            fail_reason = "未在输出中检测到用例失败特征（pytest/vitest/jest/Maven/Go/Rust/AssertionError 或 project.json red_check_regex）"
+            tail_lines = [ln.strip() for ln in out.splitlines() if ln.strip()][-3:]
+            tail_hint = ("；末尾输出：" + " | ".join(tail_lines)[:240]) if tail_lines else ""
+            fail_reason = "未在输出中检测到用例失败特征（pytest/vitest/jest/node --test/Maven/Go/Rust/AssertionError 或 project.json red_check_regex）%s" % tail_hint
     if not fail_reason:
         unexercised = []
         for rel_p in sorted(test_hashes.keys()):
@@ -2279,7 +2498,7 @@ def _pgrp_alive(pgid):
     except PermissionError:
         return True
 
-def _terminate_spawn_and_verify(pgid, canary_tok=None, proc=None, grace=0.15, wait_dead=3.0, strict=True):
+def _terminate_spawn_and_verify(pgid, canary_tok=None, proc=None, grace=0.15, wait_dead=3.0, strict=True, use_project_cfg=True):
     """终止原进程组及所有脱离进程组的同沙箱残留子进程，并严格核验全部退出且扫描无异常后才放行。"""
     if _IS_WIN:
         if proc is not None:
@@ -2294,11 +2513,13 @@ def _terminate_spawn_and_verify(pgid, canary_tok=None, proc=None, grace=0.15, wa
                 except Exception: pass
             if not _pgrp_alive(pgid):
                 return True
-            if pgid and pgid > 1 and not is_protected_pid(pgid):
-                _kill_tree_now(pgid)
-            if proc is not None and proc.poll() is None:
-                try: proc.kill()
-                except OSError: pass
+            protected = bool(pgid and is_protected_pid(pgid, use_project_cfg=use_project_cfg))
+            if not protected:
+                if pgid and pgid > 1:
+                    _kill_tree_now(pgid)
+                if proc is not None and proc.poll() is None:
+                    try: proc.kill()
+                    except OSError: pass
             time.sleep(0.05)
         if not _pgrp_alive(pgid):
             return True
@@ -2324,7 +2545,7 @@ def _terminate_spawn_and_verify(pgid, canary_tok=None, proc=None, grace=0.15, wa
     for p in c_pids:
         try: os.kill(p, signal.SIGSTOP)
         except (ProcessLookupError, PermissionError): pass
-    if pg_alive and not is_protected_pid(pgid):
+    if pg_alive and not is_protected_pid(pgid, use_project_cfg=use_project_cfg):
         try: os.killpg(pgid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError): pass
     for p in c_pids:
@@ -2348,7 +2569,7 @@ def _terminate_spawn_and_verify(pgid, canary_tok=None, proc=None, grace=0.15, wa
         for p in c_pids:
             try: os.kill(p, signal.SIGSTOP)
             except (ProcessLookupError, PermissionError): pass
-        if pg_alive and not is_protected_pid(pgid):
+        if pg_alive and not is_protected_pid(pgid, use_project_cfg=use_project_cfg):
             try: os.killpg(pgid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 try: os.kill(pgid, signal.SIGKILL)
@@ -2487,14 +2708,74 @@ def write_seatbelt_profile(role, wt, prompt_dir, sb_path, b, canary_tok=None):
     _write_no_symlink(sb_path, "\n".join(lines) + "\n")
     return tok
 
+def _build_ro_sandbox_preamble(snap_dir=None):
+    """Build standardized read-only sandbox boundary guidance; include sanitized top-level listing ONLY for snap_dir."""
+    lines = [
+        "> **Read-Only Sandbox Boundary（`MMM_RO_GUARD` 只读沙箱边界说明）**\n",
+        "> - You are running inside a strict read-only sandbox. Your current working directory (`.`) is the repository root (no `.git`).\n",
+        "> - Inspect files ONLY using relative paths inside `.` (or the explicitly provided prompt directory).\n",
+        "> - **NEVER** call `ls`, `read`, `grep`, or `find` on `..`, `../..`, `~/coord`, `blocks/...`, or any external host path (including any harness/pi docs under `node_modules`) — doing so triggers a `boundary_violation`!\n",
+    ]
+    if snap_dir and os.path.isdir(snap_dir):
+        try:
+            entries = []
+            for name in sorted(os.listdir(snap_dir)):
+                full = os.path.join(snap_dir, name)
+                if os.path.islink(full):
+                    continue
+                entries.append((name + "/") if os.path.isdir(full) else name)
+            max_items = 40
+            shown = entries[:max_items]
+            suffix = (" ... (+%d more)" % (len(entries) - max_items)) if len(entries) > max_items else ""
+            if shown:
+                lines.append("> - Snapshot top-level entries（快照顶层清单）: `%s`%s\n" % ("`, `".join(shown), suffix))
+        except OSError:
+            pass
+    lines.append("\n---\n\n")
+    return "".join(lines)
+
+def _read_verified_report(out_path, expected_sha256, bd=None, max_chars=12000):
+    """Read a prior report only if its SHA256 matches expected_sha256; fallback to matching backup under bd/bak/."""
+    def _matches(p):
+        if not p or not os.path.isfile(p) or os.path.islink(p):
+            return None
+        try:
+            raw = open(p, "rb").read()
+        except OSError:
+            return None
+        if expected_sha256 and hashlib.sha256(raw).hexdigest() != expected_sha256:
+            return None
+        return raw.decode("utf-8", errors="replace")[:max_chars]
+
+    hit = _matches(out_path)
+    if hit is not None:
+        return hit
+    if expected_sha256 and bd:
+        bak_dir = os.path.join(bd, "bak")
+        if os.path.isdir(bak_dir) and not os.path.islink(bak_dir):
+            base_name = os.path.basename(out_path or "")
+            try:
+                cands = sorted(os.listdir(bak_dir), reverse=True)
+            except OSError:
+                cands = []
+            for name in cands:
+                if base_name and not name.startswith(base_name + ".pre-"):
+                    continue
+                cand_p = os.path.join(bak_dir, name)
+                hit_b = _matches(cand_p)
+                if hit_b is not None:
+                    return hit_b
+    return ""
+
 def _append_r2_incremental_context(b, wt, head_sha, isolated_prompt, cfg, reviewer_model=None):
     """If block b has a prior reviewer FAIL from the SAME reviewer family on a different commit prev_sha, append sanitized incremental diff prev_sha..head_sha.
+    Returns True if R2 incremental context was injected, False otherwise.
     Never narrows scope for a brand-new reviewer family inspecting the block for the first time!"""
     want_fam = model_family(reviewer_model) if reviewer_model else None
     rows = _read_audit_events()
     prev_fail = None
     for _ev, _ln, row in reversed(rows):
-        if row.get("block") != b or row.get("event") != "exit":
+        if row.get("block") != b or row.get("event") != "exit" or row.get("source") == "standalone_exec":
             continue
         if row.get("role") in ("reviewer", "grok-reviewer") and row.get("review_verdict") == "FAIL":
             if want_fam and model_family(row.get("model")) != want_fam:
@@ -2504,22 +2785,18 @@ def _append_r2_incremental_context(b, wt, head_sha, isolated_prompt, cfg, review
                 prev_fail = row
                 break
     if not prev_fail:
-        return
+        return False
     prev_sha = prev_fail["head_sha"]
     if not git("rev-parse", "-q", "--verify", prev_sha + "^{commit}", cwd=wt, check=False):
-        return
+        return False
     prot_re = re.compile(cfg["protected_path_regex"]) if cfg.get("protected_path_regex") else None
     diff_txt = v2_mod.build_sanitized_diff(wt, prev_sha, head_sha, prot_re=prot_re, prot_dirs=cfg.get("protected_dirs"))
     max_chars = 60000
     if len(diff_txt) > max_chars:
         diff_txt = diff_txt[:max_chars] + "\n... [diff truncated at 60000 chars] ...\n"
-    prev_report_snippet = ""
-    prev_out = prev_fail.get("out")
-    if prev_out and os.path.isfile(prev_out) and not os.path.islink(prev_out):
-        try:
-            prev_report_snippet = open(prev_out, encoding="utf-8", errors="replace").read()[:12000]
-        except OSError:
-            pass
+    prev_report_snippet = _read_verified_report(
+        prev_fail.get("out"), prev_fail.get("out_sha256"), bd=block_dir(b), max_chars=12000
+    )
     section = [
         "\n\n---\n## R2+ Incremental Review Context (auto-injected by mmm-block)\n",
         "- Previous FAIL commit: `%s`\n" % prev_sha[:12],
@@ -2531,6 +2808,90 @@ def _append_r2_incremental_context(b, wt, head_sha, isolated_prompt, cfg, review
     section.append("\n### Sanitized Incremental Diff (`%s..%s`)\n```diff\n%s\n```\n" % (prev_sha[:12], head_sha[:12], diff_txt.strip()))
     with open(isolated_prompt, "a", encoding="utf-8", newline="\n") as pf:
         pf.write("".join(section))
+    return True
+
+def _append_r1_baseline_context(b, wt, head_sha, isolated_prompt, cfg):
+    """Best-effort R1 baseline navigation diff + host gate summary for first-pass reviewers (never aborts review on error or protected-path hit)."""
+    try:
+        base_sha = block_base_sha(b, wt)
+        if not base_sha or base_sha == head_sha:
+            return False
+        if not git("rev-parse", "-q", "--verify", base_sha + "^{commit}", cwd=wt, check=False):
+            return False
+        prot_re = re.compile(cfg["protected_path_regex"]) if cfg.get("protected_path_regex") else None
+        prot_dirs = cfg.get("protected_dirs")
+        # Latest host-verified gate summary for (b, head_sha)
+        gate_row = None
+        for _ev, _ln, row in reversed(_read_audit_events()):
+            if row.get("block") == b and row.get("event") == "gate" and row.get("sha") == head_sha:
+                gate_row = row
+                break
+        section = [
+            "\n\n---\n## R1 Baseline Review Context (auto-injected by mmm-block)\n",
+            "- Base commit: `%s`\n" % base_sha[:12],
+            "- Candidate commit: `%s`\n" % head_sha[:12],
+        ]
+        if gate_row:
+            section.append(
+                "- Host gate summary: verdict=`%s`, full=`%s`, fails=`%s`, alarms=`%s`\n" % (
+                    gate_row.get("verdict"), gate_row.get("full"),
+                    gate_row.get("fails"), gate_row.get("alarms"),
+                )
+            )
+        section.append(
+            "- Guidance: The diff below is navigation only (仅作导航) — your audit scope is the entire snapshot (整份快照).\n"
+            "- Guidance: This read-only snapshot has no test runner; do NOT fail solely because you cannot re-run tests (勿仅因无法重跑测试而判 FAIL) when host gate results are shown above.\n"
+            "- Guidance: List ALL blocking defects in one pass (请一次性列全所有阻塞缺陷); do not stop after the first 1–2 findings.\n"
+        )
+        # Check changed files and build sanitized diff (omit entire diff+manifest if protected paths are touched!)
+        raw_ns = subprocess.check_output(["git", "diff", "--name-status", "-z", base_sha, head_sha], cwd=wt)
+        parts = [os.fsdecode(x) for x in raw_ns.split(b"\x00") if x]
+        idx = 0
+        manifest = []
+        touched_paths = []
+        while idx < len(parts):
+            st_code = parts[idx]
+            idx += 1
+            if st_code.startswith(("R", "C")) and idx + 1 < len(parts):
+                p1, p2 = parts[idx], parts[idx + 1]
+                touched_paths.extend([p1, p2])
+                manifest.append("%s\t%s -> %s" % (st_code, p1, p2))
+                idx += 2
+            elif idx < len(parts):
+                p1 = parts[idx]
+                touched_paths.append(p1)
+                manifest.append("%s\t%s" % (st_code, p1))
+                idx += 1
+        hits_protected = any(v2_mod._is_protected_rel(p, prot_re, prot_dirs) for p in touched_paths)
+        if hits_protected:
+            section.append(
+                "\n- [Baseline diff and changed-file list omitted / 脱敏省略: commit range intersects protected paths; inspect only non-protected files present in the snapshot.]\n"
+            )
+        else:
+            try:
+                diff_txt = v2_mod.build_sanitized_diff(wt, base_sha, head_sha, prot_re=prot_re, prot_dirs=prot_dirs)
+            except Exception:
+                section.append(
+                    "\n- [Baseline diff omitted / 脱敏省略: unable to build sanitized baseline diff safely.]\n"
+                )
+            else:
+                max_files = 80
+                shown_manifest = manifest[:max_files]
+                if shown_manifest:
+                    trunc_f = ("\n... [%d more files truncated] ..." % (len(manifest) - max_files)) if len(manifest) > max_files else ""
+                    section.append("\n### Changed Files (`%s..%s`)\n```text\n%s%s\n```\n" % (
+                        base_sha[:12], head_sha[:12], "\n".join(shown_manifest), trunc_f))
+                max_diff = 30000
+                if len(diff_txt) > max_diff:
+                    diff_txt = diff_txt[:max_diff] + "\n... [diff truncated at 30000 chars] ...\n"
+                if diff_txt.strip():
+                    section.append("\n### Sanitized Baseline Diff (`%s..%s`)\n```diff\n%s\n```\n" % (
+                        base_sha[:12], head_sha[:12], diff_txt.strip()))
+        with open(isolated_prompt, "a", encoding="utf-8", newline="\n") as pf:
+            pf.write("".join(section))
+        return True
+    except Exception:
+        return False
 
 def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=None, snap_dir=None, cfg=None, head_sha=None):
     fam = model_family(model)
@@ -2538,10 +2899,18 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
     pdir = os.path.join(bd, "prompts", "%s-%s" % (role, ts))
     os.makedirs(pdir, exist_ok=True)
     isolated_prompt = os.path.join(pdir, "PROMPT.md")
-    shutil.copy2(os.path.realpath(prompt_file), isolated_prompt)
     read_only = role in ("reviewer", "grok-reviewer", "arbitrator")
+    if read_only:
+        orig_prompt = open(os.path.realpath(prompt_file), encoding="utf-8", errors="replace").read()
+        preamble = _build_ro_sandbox_preamble(snap_dir=snap_dir)
+        with open(isolated_prompt, "w", encoding="utf-8", newline="\n") as pf:
+            pf.write(preamble + orig_prompt)
+    else:
+        shutil.copy2(os.path.realpath(prompt_file), isolated_prompt)
     if role in ("reviewer", "grok-reviewer") and head_sha:
-        _append_r2_incremental_context(b, wt, head_sha, isolated_prompt, cfg, reviewer_model=model)
+        injected_r2 = _append_r2_incremental_context(b, wt, head_sha, isolated_prompt, cfg, reviewer_model=model)
+        if not injected_r2:
+            _append_r1_baseline_context(b, wt, head_sha, isolated_prompt, cfg)
     work_root = snap_dir if (read_only and snap_dir) else wt
 
     sb_prefix = []
@@ -2552,6 +2921,7 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
     else:
         sb_path = None
         tok = None
+    runner_kind = v2_mod.resolve_runner_kind(MODELS_POLICY, fam, role, env=os.environ)
     if isinstance(out_meta, dict):
         out_meta["canary_tok"] = tok
         out_meta["sb_path"] = sb_path
@@ -2560,9 +2930,37 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
         out_meta["work_root"] = work_root
         out_meta["guard_nonce"] = None
         out_meta["guard_sha"] = None
+        out_meta["runner_kind"] = runner_kind
+        out_meta["codex_home"] = None
+        out_meta["codex_last_msg"] = None
+        out_meta["codex_gateway"] = None
         out_meta["isolation_level"] = "os_seatbelt" if _HAS_MACOS_SEATBELT else "none"
 
-    if fam in ("gpt", "grok"):
+    if runner_kind == "codex":
+        try:
+            gw_cfg = v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=os.environ)
+        except ValueError as exc:
+            die(str(exc))
+        wire_model = v2_mod.resolve_codex_model_id(MODELS_POLICY, model, env=os.environ)
+        codex_home = _choose_non_temp_codex_home(os.path.join(pdir, "codex-home"), ts)
+        codex_last_msg = os.path.join(pdir, "codex-last-msg.md")
+        if isinstance(out_meta, dict):
+            out_meta["codex_home"] = codex_home
+            out_meta["codex_last_msg"] = codex_last_msg
+            out_meta["codex_gateway"] = gw_cfg
+            out_meta["wire_model"] = wire_model
+        return sb_prefix + [
+            CODEX_BIN, "exec",
+            "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
+            "--sandbox", gw_cfg["sandbox"],
+            "--json",
+            "-C", work_root,
+            "-o", codex_last_msg,
+            "-m", wire_model,
+            "-c", 'model_reasoning_effort="%s"' % effort,
+            "-",
+        ]
+    elif fam in ("gpt", "grok"):
         provider = _resolve_pi_provider(fam)
         base = sb_prefix + list(PI_CMD_PREFIX) + [
             "--offline", "--no-approve",
@@ -2709,6 +3107,45 @@ def _validate_and_resolve_out(raw_out_arg, wt, bd, role, ts):
             die("禁止将 --out 指向%s内部路径：%s（请放到协调目录如 <coordDir>/blocks/<block>/ 下）" % (label, resolved))
     return resolved
 
+def _fallback_models_hint(model):
+    fam = model_family(model)
+    canon = canonical_model_id(model)
+    fams = MODELS_POLICY.get("families") or {}
+    cands = []
+    if fam in fams:
+        for m in (fams[fam].get("fallbacks") or []):
+            if canonical_model_id(m) != canon and m not in cands:
+                cands.append(m)
+    for pf in (MODELS_POLICY.get("priority") or []):
+        if pf != fam and pf in fams:
+            pm = fams[pf].get("primary")
+            if pm and pm not in cands:
+                cands.append(pm)
+    return ", ".join(cands[:3]) if cands else "其他可用家族模型"
+
+def _maybe_print_cooldown_advice(block, model, reason):
+    """Print cooldown/fallback advisory when the same (block, model) hits >=2 consecutive transient quota/network exits."""
+    if reason not in ("quota", "network"):
+        return
+    try:
+        canon = canonical_model_id(model)
+        rows = _read_audit_events()
+        consec = 0
+        for _ef, _ln, row in reversed(rows):
+            if row.get("source") == "standalone_exec" or row.get("block") != block or row.get("event") != "exit":
+                continue
+            if canonical_model_id(row.get("model")) != canon:
+                continue
+            if row.get("reason") in ("quota", "network"):
+                consec += 1
+            else:
+                break
+        if consec >= 2:
+            print("冷却建议：%s 在块 %s 已连续 %d 次命中瞬态错误（%s），建议冷却 60s 或切换候补模型（%s）" % (
+                model, block, consec, reason, _fallback_models_hint(model)))
+    except Exception:
+        pass
+
 def _parser_run():
     import argparse
     wd = MODELS_POLICY.get("watchdog_defaults") or {}
@@ -2722,8 +3159,12 @@ def _parser_run():
     p.add_argument("--max-think-min", type=float, default=None)
     p.add_argument("--effort", default=None); p.add_argument("--cwd"); p.add_argument("--dry-run", action="store_true")
     p.add_argument("--allow-same-family-test", action="store_true")
+    p.add_argument("--allow-no-write", action="store_true")
     p.add_argument("--override-round-cap", action="store_true")
     p.add_argument("--reason", default=None)
+    og = p.add_mutually_exclusive_group()
+    og.add_argument("--orca-ui", dest="orca_ui", action="store_true", default=None)
+    og.add_argument("--no-orca-ui", dest="orca_ui", action="store_false")
     return p
 
 def _precheck_run(a):
@@ -2803,7 +3244,7 @@ def cmd_run(a):
     cfg = project_cfg()
     prot_re = re.compile(cfg["protected_path_regex"]) if cfg.get("protected_path_regex") else None
     pre_head = git("rev-parse", "HEAD", cwd=wt)
-    pre_wt_fp = _worktree_content_fingerprint(wt) if o.role == "writer" else None
+    pre_wt_fp = _worktree_content_fingerprint(wt) if o.role in ("writer", "test-writer") else None
     snap_dir = None
     snap_info = None
     if read_only and not o.dry_run:
@@ -2831,6 +3272,10 @@ def cmd_run(a):
     guard_sha = run_meta.get("guard_sha")
     iso_level = run_meta.get("isolation_level") or "none"
     pdir = run_meta.get("pdir")
+    runner_kind = run_meta.get("runner_kind") or ("pi" if fam in ("gpt", "grok") else "agy")
+    codex_home = run_meta.get("codex_home")
+    codex_last_msg = run_meta.get("codex_last_msg")
+    codex_gw = run_meta.get("codex_gateway")
     sub_cwd = snap_dir if (read_only and snap_dir) else wt
     if o.dry_run:
         if snap_dir:
@@ -2867,8 +3312,28 @@ def cmd_run(a):
     prompt_sha = hashlib.sha256(open(actual_prompt_file, "rb").read()).hexdigest()
     f_digest = current_frozen_digest(o.block)
     runner_env = unpriv_runner_env()
+    if runner_kind == "codex":
+        codex_key, _codex_key_src = v2_mod.resolve_codex_api_key(runner_env)
+        if not codex_key:
+            event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
+                  rc=7, proc_rc=None, final_status="error", reason="auth",
+                  error_subtype="missing_api_key", isolation_level=iso_level,
+                  isolation_verified=None, frozen_digest=f_digest,
+                  review_verdict=None, raw_review_verdict=None, review_invalid_reason=None,
+                  review_evidence_grade=None, arbitration_valid=None, arbitrator_independent=None,
+                  worktree_changed=False, log=log, stderr_log=err_log, out=out,
+                  out_sha256=None, head_sha=pre_head)
+            print("未检测到 Cockpit Tools Codex API 密钥！请确认 ~/.codex/auth.json 包含有效的 Cockpit Tools 密钥或设置环境变量 MMM_CODEX_API_KEY（不消耗修复轮次）。", file=sys.stderr)
+            sys.exit(7)
+        gw_eff = codex_gw or v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=runner_env)
+        runner_env["CODEX_HOME"] = codex_home
+        runner_env[gw_eff["env_key"]] = codex_key
+    elif runner_kind == "pi" and fam == "gpt":
+        codex_key, _codex_key_src = v2_mod.resolve_codex_api_key(runner_env)
+        if codex_key and not runner_env.get("MMM_CODEX_API_KEY"):
+            runner_env["MMM_CODEX_API_KEY"] = codex_key
     allowed_roots = [sub_cwd, pdir] if (read_only and pdir) else None
-    if read_only and fam in ("gpt", "grok"):
+    if read_only and runner_kind == "pi":
         ro_list = [r for r in (sub_cwd, pdir) if r]
         runner_env["MMM_RO_ROOTS"] = os.pathsep.join(ro_list)
         runner_env["MMM_RO_ROOTS_JSON"] = json.dumps(ro_list)
@@ -2899,16 +3364,49 @@ def cmd_run(a):
                 pass
     proc = None
     start = time.time(); last_wt_ts = start; last_wt_sig = None; last_git_poll = start; why = None
-    wd_state = v2_mod.StreamWatchdogState(start)
-    runner_kind = "pi" if fam in ("gpt", "grok") else "agy"
+    soft_ls_allowed = (
+        read_only
+        and runner_kind == "pi"
+        and bool(cfg.get("allow_soft_ls_probe", False))
+        and block_risk(o.block) != "high"
+        and o.role != "arbitrator"
+    )
+    wd_state = v2_mod.StreamWatchdogState(
+        start,
+        allow_soft_ls_probe=soft_ls_allowed,
+        soft_probe_limit=2,
+        err_log_path=(err_log if soft_ls_allowed else None),
+        guard_nonce=(guard_nonce if soft_ls_allowed else None),
+        guard_sha=(guard_sha if soft_ls_allowed else None),
+    )
+    orca_sess = orca_mod.OrcaLiveSession(wt, cli_flag=o.orca_ui, dry_run=False, guard_paths=[os.path.dirname(out)])
+    spawn_emitted = False
+    exit_emitted = False
+    parent_pid = os.getpid()
+    parent_ct = orca_mod._pid_create_time(parent_pid)
+    prompt_stdin_f = None
     try:
-        proc = subprocess.Popen(cmd, cwd=sub_cwd, env=runner_env, stdin=subprocess.DEVNULL,
+        if runner_kind == "codex" and codex_home:
+            v2_mod.write_isolated_codex_home(codex_home, gw_eff)
+            prompt_stdin_f = open(actual_prompt_file, "rb")
+        orca_sess.start(
+            run_id=run_id, role=o.role, model=o.model, source="block_run",
+            block=o.block, family=fam, parent_pid=parent_pid,
+            isolation_requested=(iso_level if read_only else None),
+            max_think_min=max_think_min,
+        )
+        proc = subprocess.Popen(_normalize_exec_argv(cmd, env=runner_env), cwd=sub_cwd, env=runner_env,
+                                stdin=(prompt_stdin_f if prompt_stdin_f is not None else subprocess.DEVNULL),
                                 stdout=lf, stderr=ef, start_new_session=True)
+        child_ct = orca_mod._pid_create_time(proc.pid)
         _atomic_write_no_symlink(pgid_file, json.dumps({"pgid": proc.pid, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
         _atomic_write_no_symlink(pgid_compat, json.dumps({"pgid": proc.pid, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
         event("spawn", block=o.block, run_id=run_id, role=o.role, model=o.model, family=fam,
               prompt_sha256=prompt_sha, frozen_digest=f_digest, isolation_level=iso_level,
-              input_sha=pre_head, pgid=proc.pid, log=log, stderr_log=err_log, out=out, cwd=sub_cwd)
+              input_sha=pre_head, pgid=proc.pid, pgid_create_time=child_ct,
+              parent_pid=parent_pid, parent_create_time=parent_ct,
+              log=log, stderr_log=err_log, out=out, cwd=sub_cwd)
+        spawn_emitted = True
         while proc.poll() is None:
             try:
                 proc.wait(timeout=0.5)
@@ -2920,6 +3418,7 @@ def cmd_run(a):
                 log, now_t,
                 runner_kind=runner_kind, cwd=sub_cwd,
                 allowed_roots=(allowed_roots if read_only else None), prot_re=prot_re,
+                on_event=orca_sess.on_stream_event,
             )
             if not read_only and (now_t - last_git_poll) >= 5.0:
                 last_git_poll = now_t
@@ -2951,6 +3450,23 @@ def cmd_run(a):
                 canary_tok=canary_tok, proc=proc, strict=(not unwinding_exc)
             )
         finally:
+            if unwinding_exc:
+                abort_rsn = "interrupted" if cleaned_ok else "terminate_failed"
+                orca_sess.abort(abort_rsn)
+                if spawn_emitted and not exit_emitted:
+                    try:
+                        event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
+                              rc=None, proc_rc=None, final_status="error", reason=abort_rsn,
+                              error_subtype=("runner_still_alive" if not cleaned_ok else None),
+                              isolation_level=iso_level, isolation_verified=(False if read_only else None),
+                              frozen_digest=f_digest, review_verdict=None,
+                              raw_review_verdict=None, review_invalid_reason=None, review_evidence_grade=None,
+                              arbitration_valid=None, arbitrator_independent=None,
+                              worktree_changed=None, log=log, stderr_log=err_log, out=out,
+                              out_sha256=None, head_sha=pre_head)
+                        exit_emitted = True
+                    except Exception:
+                        pass
             for abs_f in win_locked_frozen:
                 try:
                     if os.path.isfile(abs_f) and not os.path.islink(abs_f):
@@ -2959,6 +3475,14 @@ def cmd_run(a):
                     pass
             lf.close()
             ef.close()
+            if prompt_stdin_f is not None:
+                try: prompt_stdin_f.close()
+                except OSError: pass
+            if codex_home and os.path.exists(codex_home):
+                v2_mod.make_dir_writable_and_rmtree(codex_home)
+            if unwinding_exc and codex_last_msg and os.path.isfile(codex_last_msg):
+                try: os.unlink(codex_last_msg)
+                except OSError: pass
             if cleaned_ok:
                 if os.path.exists(pgid_file):
                     try: os.unlink(pgid_file)
@@ -2970,21 +3494,57 @@ def cmd_run(a):
                             os.unlink(pgid_compat)
                     except Exception:
                         pass
-    _terminate_spawn_and_verify(proc.pid, canary_tok=canary_tok, proc=proc, strict=True)
+    try:
+        _terminate_spawn_and_verify(proc.pid, canary_tok=canary_tok, proc=proc, strict=True)
+    except BaseException:
+        orca_sess.abort("terminate_failed")
+        if spawn_emitted and not exit_emitted:
+            try:
+                event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
+                      rc=None, proc_rc=None, final_status="error", reason="terminate_failed",
+                      error_subtype="runner_still_alive",
+                      isolation_level=iso_level, isolation_verified=(False if read_only else None),
+                      frozen_digest=f_digest, review_verdict=None,
+                      raw_review_verdict=None, review_invalid_reason=None, review_evidence_grade=None,
+                      arbitration_valid=None, arbitrator_independent=None,
+                      worktree_changed=None, log=log, stderr_log=err_log, out=out,
+                      out_sha256=None, head_sha=pre_head)
+                exit_emitted = True
+            except Exception:
+                pass
+        raise
 
     # Parse structured output into a per-run temp file FIRST (prevents concurrent same---out runs from cross-contaminating verdict/hash!)
     stderr_text = open(err_log, encoding="utf-8", errors="replace").read() if os.path.isfile(err_log) else ""
     tmp_out = "%s.tmp-%s" % (out, run_id)
-    if fam in ("gpt", "grok"):
+    if runner_kind == "codex":
+        parsed = v2_mod.parse_codex_jsonl_file(log, err_log, tmp_out, last_msg_path=codex_last_msg, write_out=True)
+        if codex_last_msg and os.path.isfile(codex_last_msg):
+            try:
+                os.unlink(codex_last_msg)
+            except OSError:
+                pass
+    elif runner_kind == "pi":
         parsed = v2_mod.parse_pi_jsonl_file(log, tmp_out, write_out=True)
     else:
         parsed = v2_mod.parse_agy_output(log, err_log, tmp_out)
 
+    canary_ok_post = False
+    if read_only and runner_kind == "pi":
+        canary_ok_post = bool(v2_mod.check_guard_canary(stderr_text, guard_nonce, guard_sha))
     tool_viols = []
+    soft_probes_list = []
     if read_only:
         tool_viols = v2_mod.audit_readonly_tool_calls(
-            parsed.get("tool_calls"), runner_kind, sub_cwd, allowed_roots or [sub_cwd], prot_re=prot_re
+            parsed.get("tool_calls"), runner_kind, sub_cwd, allowed_roots or [sub_cwd], prot_re=prot_re,
+            tool_executions=(parsed.get("tool_executions") if runner_kind == "pi" else None),
+            soft_probe_limit=(2 if soft_ls_allowed else 0),
+            guard_canary_ok=canary_ok_post,
+            soft_probes_out=soft_probes_list,
         )
+        if wd_state.pending_soft_probes and not tool_viols and not why:
+            first_pend = next(iter(wd_state.pending_soft_probes.values()))
+            tool_viols.append(first_pend["viol"] + ":unconfirmed_at_exit")
     if snap_dir:
         v2_mod.make_dir_writable_and_rmtree(snap_dir)
 
@@ -3005,6 +3565,13 @@ def cmd_run(a):
                 _quarantine_bad_paths(wt, bd, "reviewer-violation", ts, new_dirty)
             bad_list = sorted(touched | dirty_violation)
             event("reviewer_write_violation", block=o.block, run_id=run_id, model=o.model, files=bad_list)
+            orca_sess.abort("reviewer_write_violation")
+            if spawn_emitted and not exit_emitted:
+                event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
+                      rc=9, proc_rc=proc_rc, final_status="error", reason="reviewer_write_violation",
+                      isolation_level=iso_level, isolation_verified=False, frozen_digest=f_digest,
+                      log=log, stderr_log=err_log, out=out, out_sha256=None, head_sha=pre_head)
+                exit_emitted = True
             die("只读角色 %s 越权修改了工作树文件或工作树出现未提交改动：%s（已回滚）" % (o.role, bad_list))
     elif o.role == "test-writer" and touched:
         test_globs = cfg.get("test_globs") or DEFAULT_TEST_GLOBS
@@ -3015,6 +3582,13 @@ def cmd_run(a):
                 git("reset", "--hard", pre_head, cwd=wt)
             bak_dir = _quarantine_bad_paths(wt, bd, "test-writer-violation", ts, bad_test)
             event("test_writer_violation", block=o.block, run_id=run_id, model=o.model, bad_files=bad_test, bak=bak_dir)
+            orca_sess.abort("test_writer_violation")
+            if spawn_emitted and not exit_emitted:
+                event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
+                      rc=1, proc_rc=proc_rc, final_status="error", reason="test_writer_violation",
+                      isolation_level=iso_level, isolation_verified=None, frozen_digest=f_digest,
+                      log=log, stderr_log=err_log, out=out, out_sha256=None, head_sha=pre_head)
+                exit_emitted = True
             die("test-writer 越权修改了非测试文件或不在 allowed.txt 的文件：%s（已自动回滚并隔离备份至 %s）" % (bad_test, bak_dir))
 
     # Determine isolation_verified (stderr-only strict canary with exact nonce + sha256 on ALL platforms for pi!)
@@ -3028,9 +3602,8 @@ def cmd_run(a):
             event("boundary_violation", block=o.block, run_id=run_id, model=o.model,
                   details=tool_viols or [wd_state.boundary_violation])
         elif fam in ("gpt", "grok"):
-            canary_ok = v2_mod.check_guard_canary(stderr_text, guard_nonce, guard_sha)
-            iso_verified = bool(canary_ok)
-            if not canary_ok:
+            iso_verified = bool(canary_ok_post)
+            if not canary_ok_post:
                 canary_missing = True
         elif _HAS_MACOS_SEATBELT:
             iso_verified = True
@@ -3073,13 +3646,24 @@ def cmd_run(a):
         os.replace(tmp_out, out)
 
     review_verdict = None
+    raw_review_verdict = None
+    review_invalid_reason = None
+    review_evidence_grade = None
     arb_valid = None
     arb_independent = None
     wt_changed = None
-    if o.role == "writer" and pre_wt_fp is not None:
-        wt_changed = (_worktree_content_fingerprint(wt) != pre_wt_fp)
+    if o.role in ("writer", "test-writer") and pre_wt_fp is not None:
+        wt_changed = (_worktree_content_fingerprint(wt) != pre_wt_fp) or (post_head != pre_head) or bool(touched)
+    if o.role == "test-writer" and final_status == "ok" and wt_changed is False and not o.allow_no_write:
+        final_status = "error"
+        why = "no_worktree_change"
+        error_subtype = "test_writer_zero_writes"
     if o.role in ("reviewer", "grok-reviewer") and final_status == "ok":
-        review_verdict = v2_mod.parse_review_verdict(out_text)
+        v_detail = v2_mod.parse_review_verdict_detail(out_text)
+        review_verdict = v_detail["verdict"]
+        raw_review_verdict = v_detail["raw_verdict"]
+        review_invalid_reason = v_detail["invalid_reason"]
+        review_evidence_grade = v_detail["evidence_grade"]
         with open(state_file(o.block), "a", encoding="utf-8") as f:
             f.write("reviewer_model: %s  [%s]\n" % (o.model, now()))
     elif o.role == "arbitrator" and final_status == "ok":
@@ -3092,16 +3676,27 @@ def cmd_run(a):
         arb_independent = (fam not in excl_post)
 
     effective_rc = 0 if final_status == "ok" else (proc_rc if proc_rc != 0 else 1)
-    event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-          rc=effective_rc, proc_rc=proc_rc, final_status=final_status,
-          reason=why or "normal", error_subtype=error_subtype,
-          isolation_level=iso_level, isolation_verified=iso_verified,
-          frozen_digest=f_digest, review_verdict=review_verdict,
-          arbitration_valid=arb_valid, arbitrator_independent=arb_independent,
-          worktree_changed=wt_changed,
-          log=log, stderr_log=err_log, out=out, out_sha256=out_sha, head_sha=post_head)
+    exit_kw = dict(
+        block=o.block, run_id=run_id, role=o.role, model=o.model,
+        rc=effective_rc, proc_rc=proc_rc, final_status=final_status,
+        reason=why or "normal", error_subtype=error_subtype,
+        isolation_level=iso_level, isolation_verified=iso_verified,
+        frozen_digest=f_digest, review_verdict=review_verdict,
+        raw_review_verdict=raw_review_verdict,
+        review_invalid_reason=review_invalid_reason,
+        review_evidence_grade=review_evidence_grade,
+        arbitration_valid=arb_valid, arbitrator_independent=arb_independent,
+        worktree_changed=wt_changed,
+        log=log, stderr_log=err_log, out=out, out_sha256=out_sha, head_sha=post_head,
+    )
+    if soft_probes_list:
+        exit_kw["soft_boundary_probes"] = list(soft_probes_list)
+    event("exit", **exit_kw)
+    exit_emitted = True
     print("退出码 %s（proc_rc=%s），状态 %s，原因 %s，裁决 %s，日志 %s，输出 %s" % (
         effective_rc, proc_rc, final_status, why or "normal", review_verdict or "-", log, out))
+    if why in ("quota", "network"):
+        _maybe_print_cooldown_advice(o.block, o.model, why)
     exit_map = {
         None: 0 if final_status == "ok" else 1,
         "empty_output": 1,
@@ -3110,11 +3705,19 @@ def cmd_run(a):
         "timeout": 5,
         "no_progress": 6,
         "thinking_runaway": 6,
+        "auth": 7,
         "block_not_in_progress": 7,
         "network": 8,
         "boundary_violation": 9,
+        "no_worktree_change": 10,
     }
-    sys.exit(exit_map.get(why, 1))
+    cli_rc = exit_map.get(why, 1)
+    orca_sess.finish(
+        proc_rc=proc_rc, cli_rc=cli_rc, final_status=final_status,
+        reason=why or "normal", review_verdict=review_verdict,
+        isolation_verified=iso_verified, elapsed_sec=(time.time() - start),
+    )
+    sys.exit(cli_rc)
 
 def _proc_cmdline_or_name(pid):
     if _IS_WIN:
@@ -3143,9 +3746,13 @@ def _set_tree_writable(wt, writable):
     else:
         sh(["chmod", "-R", "u+w" if writable else "a-w", wt], check=False)
 
-def is_protected_pid(pgid):
+def is_protected_pid(pgid, use_project_cfg=True):
+    if pgid <= 1:
+        return True
+    if not use_project_cfg:
+        return False
     cfg = project_cfg()
-    if pgid in set(cfg.get("protected_pids") or []) or pgid <= 1:
+    if pgid in set(cfg.get("protected_pids") or []):
         return True
     ports = [str(p) for p in (cfg.get("protected_ports") or []) if str(p).strip()]
     if not ports:
@@ -3168,9 +3775,9 @@ def is_protected_pid(pgid):
             return True
     return False
 
-def kill_group(pgid):
+def kill_group(pgid, use_project_cfg=True):
     pgid = int(pgid)
-    if is_protected_pid(pgid):
+    if is_protected_pid(pgid, use_project_cfg=use_project_cfg):
         die("拒绝终止受保护进程 %d" % pgid)
     cmd_line = _proc_cmdline_or_name(pgid)
     if cmd_line and not RUNNER_PROC_RE.search(cmd_line):
@@ -3919,8 +4526,9 @@ def _run_isolated_step(ctrl_dir, work_dir, script_name, cwd_target, node_bin, st
     else:
         sh_exe = "/bin/zsh" if os.path.isfile("/bin/zsh") else "/bin/sh"
         r = os.path.join(ctrl_dir, script_name)
-        script_txt = "#!%s\ncd %s || exit 2\nexport PATH=%s:$PATH\n%s\n" % (
-            sh_exe, shlex.quote(cwd_target), shlex.quote(node_bin), step_cmd
+        path_line = ("export PATH=%s:$PATH\n" % shlex.quote(node_bin)) if node_bin else ""
+        script_txt = "#!%s\ncd %s || exit 2\n%s%s\n" % (
+            sh_exe, shlex.quote(cwd_target), path_line, step_cmd
         )
         _write_no_symlink(r, script_txt)
         argv = [sh_exe, r]
@@ -4467,6 +5075,75 @@ def _parser_review_pass():
     p.add_argument("--self-review", action="store_true")
     return p
 
+def _same_sha_unreconciled_fail_problem(b, target_shas, audit_rows):
+    """Block same-SHA reroll laundering: if any reviewer exited ok with raw FAIL (or legacy FAIL) on a target SHA,
+    forbid signing/accepting PASS on that SHA unless a subsequent valid independent isolated arbitrator unlocked it."""
+    target_set = {str(s) for s in (target_shas or []) if s}
+    if not target_set:
+        return None
+    unreconciled = {}
+    disputing_fams_by_sha = {}
+    seen_writer_fams = set()
+    seen_tw_fams = set()
+    for item in audit_rows:
+        row = item[2] if (isinstance(item, tuple) and len(item) == 3) else item
+        if not isinstance(row, dict) or row.get("block") != b or row.get("source") == "standalone_exec":
+            continue
+        ev = row.get("event")
+        if ev == "note":
+            if row.get("writer_model"):
+                seen_writer_fams.add(model_family(row["writer_model"]))
+            if row.get("test_writer_model"):
+                seen_tw_fams.add(model_family(row["test_writer_model"]))
+            continue
+        if ev == "spawn":
+            if row.get("role") == "writer" and row.get("model"):
+                seen_writer_fams.add(model_family(row["model"]))
+            elif row.get("role") == "test-writer" and row.get("model"):
+                seen_tw_fams.add(model_family(row["model"]))
+            continue
+        if ev == "commit":
+            if row.get("writer_mode") == "coordinator_direct" and row.get("coordinator_model"):
+                seen_writer_fams.add(model_family(row["coordinator_model"]))
+            continue
+        if ev != "exit":
+            continue
+        role = row.get("role")
+        hsha = row.get("head_sha")
+        if hsha not in target_set:
+            continue
+        final_ok = (row.get("final_status", "ok" if row.get("rc") == 0 else "error") == "ok")
+        if role in ("reviewer", "grok-reviewer"):
+            raw_v = row.get("raw_review_verdict")
+            is_raw_fail = (raw_v == "FAIL") or (raw_v is None and row.get("review_verdict") == "FAIL")
+            if final_ok and is_raw_fail:
+                label = row.get("run_id") or row.get("model") or "legacy"
+                unreconciled.setdefault(hsha, []).append(str(label))
+                rfam = model_family(row.get("model"))
+                if rfam != "unknown":
+                    disputing_fams_by_sha.setdefault(hsha, set()).add(rfam)
+        elif role == "arbitrator":
+            is_v2 = bool(row.get("run_id") or row.get("schema_version", 1) >= 2)
+            arb_fam = model_family(row.get("model"))
+            excluded_now = (seen_writer_fams | seen_tw_fams | disputing_fams_by_sha.get(hsha, set())) - {"unknown"}
+            arb_ok = (row.get("arbitration_valid") is True) if is_v2 else bool(row.get("arbitration_valid", True))
+            indep_ok = (
+                row.get("arbitrator_independent") is True
+                and arb_fam != "unknown"
+                and arb_fam not in excluded_now
+            ) if is_v2 else True
+            iso_ok = (row.get("isolation_verified") is True) if is_v2 else True
+            if final_ok and row.get("reason") in (None, "normal") and arb_ok and indep_ok and iso_ok:
+                unreconciled.pop(hsha, None)
+    if unreconciled:
+        bad_sha, labels = next(iter(unreconciled.items()))
+        return (
+            "同 SHA（%s）此前已有未仲裁的审查 FAIL 记录（%s），禁止原地重跑洗白为 PASS；"
+            "请修改代码提交新 SHA 或先执行独立隔离仲裁（arbitrator）解锁"
+            % (bad_sha[:12], ", ".join(labels[-3:]))
+        )
+    return None
+
 def _precheck_review_pass(a):
     o = _parser_review_pass().parse_args(a)
     chkname(o.block)
@@ -4508,6 +5185,9 @@ def cmd_review_pass(a):
     parsed_v = v2_mod.parse_review_verdict(content)
     if parsed_v != "PASS":
         die("拒绝登记 review-pass：审查报告独立行裁决为 %s（必须包含独立的 `VERDICT: PASS` 或 `结论：通过` 行，且不得含 FAIL/INVALID 裁决）：%s" % (parsed_v, rep_path))
+    same_sha_err = _same_sha_unreconciled_fail_problem(o.block, [sha], _read_audit_events())
+    if same_sha_err:
+        die("拒绝登记 review-pass：%s" % same_sha_err)
     bd = block_dir(o.block)
     canon_m = canonical_model_id(o.model)
     safe_m = re.sub(r"[^A-Za-z0-9._-]+", "_", canon_m)
@@ -4592,6 +5272,12 @@ def review_pass_problem(b, sha, allow_merge_second_parent=False):
         cfg = project_cfg()
         allow_win_agy = bool(cfg.get("allow_win_agy_audited_review", False))
         audit_rows = [row for _, _, row in _read_audit_events() if row.get("block") == b]
+        lock_shas = set(candidate_shas)
+        if rec_sha:
+            lock_shas.add(rec_sha)
+        same_sha_err = _same_sha_unreconciled_fail_problem(b, lock_shas, audit_rows)
+        if same_sha_err:
+            return same_sha_err
         spawn_by_run = {
             r["run_id"]: r for r in audit_rows
             if r.get("event") == "spawn" and r.get("run_id") and r.get("source") != "standalone_exec"
@@ -5606,6 +6292,10 @@ def cmd_finish(a):
         event("finish", block=b, sha=sha, merge_sha=merge_sha, pre_merge_integration=pre_merge_int_sha)
     except OSError as e:
         print("[finish/告警] 收尾已完成，但写入 finish 审计事件失败：%s" % e, file=sys.stderr)
+    for br_f in branches_of(b):
+        wt_f = worktree_of(br_f)
+        if wt_f:
+            orca_mod.sync_worktree_lifecycle(wt_f, workspace_status="completed", comment="[MMM] finished %s" % b)
     print("finish 完成：块 %s 已合并至 integration (%s)，基线已更新，状态已设为 done" % (b, merge_sha[:12]))
 
 def _precheck_ff_main(a):
@@ -5702,7 +6392,151 @@ def _parser_exec():
     p.add_argument("--max-think-min", type=float, default=None)
     p.add_argument("--effort", default=None)
     p.add_argument("--dry-run", action="store_true")
+    og = p.add_mutually_exclusive_group()
+    og.add_argument("--orca-ui", dest="orca_ui", action="store_true", default=None)
+    og.add_argument("--no-orca-ui", dest="orca_ui", action="store_false")
     return p
+
+def _win_pin_plain_dir(dir_path):
+    """Open dir_path on Windows without FILE_SHARE_DELETE, verifying on the handle it is a real non-reparse dir."""
+    class _BY_HANDLE_FILE_INFO(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", _wintypes.DWORD),
+            ("ftCreationTime", _wintypes.FILETIME),
+            ("ftLastAccessTime", _wintypes.FILETIME),
+            ("ftLastWriteTime", _wintypes.FILETIME),
+            ("dwVolumeSerialNumber", _wintypes.DWORD),
+            ("nFileSizeHigh", _wintypes.DWORD),
+            ("nFileSizeLow", _wintypes.DWORD),
+            ("nNumberOfLinks", _wintypes.DWORD),
+            ("nFileIndexHigh", _wintypes.DWORD),
+            ("nFileIndexLow", _wintypes.DWORD),
+        ]
+    _KERNEL32.CreateFileW.restype = _wintypes.HANDLE
+    _KERNEL32.CreateFileW.argtypes = [
+        _wintypes.LPCWSTR, _wintypes.DWORD, _wintypes.DWORD,
+        _wintypes.LPVOID, _wintypes.DWORD, _wintypes.DWORD, _wintypes.HANDLE,
+    ]
+    _KERNEL32.GetFileInformationByHandle.restype = _wintypes.BOOL
+    _KERNEL32.GetFileInformationByHandle.argtypes = [_wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFO)]
+    _KERNEL32.CloseHandle.restype = _wintypes.BOOL
+    _KERNEL32.CloseHandle.argtypes = [_wintypes.HANDLE]
+    invalid_h = ctypes.c_void_p(-1).value
+    # FILE_LIST_DIRECTORY (0x0001) | FILE_READ_ATTRIBUTES (0x0080), share READ|WRITE only (NO FILE_SHARE_DELETE!)
+    h = _KERNEL32.CreateFileW(
+        dir_path, 0x0001 | 0x0080, 0x0001 | 0x0002, None, 3,
+        0x02000000 | 0x00200000, None,
+    )
+    if h == invalid_h or not h:
+        die("无法以防替换只读目录句柄打开目录（疑似链接或被占用）：%s (winerr=%d)" % (dir_path, ctypes.get_last_error()))
+    info = _BY_HANDLE_FILE_INFO()
+    if not _KERNEL32.GetFileInformationByHandle(h, ctypes.byref(info)):
+        err = ctypes.get_last_error()
+        _KERNEL32.CloseHandle(h)
+        die("无法校验目录句柄属性：%s (winerr=%d)" % (dir_path, err))
+    is_dir = bool(info.dwFileAttributes & 0x10)
+    is_reparse = bool(info.dwFileAttributes & 0x400)
+    if not is_dir or is_reparse:
+        _KERNEL32.CloseHandle(h)
+        die("拒绝向非普通目录或符号链接/重解析点目录写入：" + dir_path)
+    return h
+
+
+_EXEC_PUBLISH_LOCK_NAME = ".mmm-exec-publish.lock"
+
+
+def _publish_exec_out_safely(tmp_out, out, exec_out_dir, run_tag):
+    """Serialize publication per destination dir, safely archive any prior regular file to bak/, then atomically replace."""
+    out_name = os.path.basename(out)
+    if out_name == _EXEC_PUBLISH_LOCK_NAME:
+        die("exec 输出路径 --out 不能使用保留锁文件名：" + _EXEC_PUBLISH_LOCK_NAME)
+    tmp_name = os.path.basename(tmp_out)
+    bak_name = "%s.pre-%s" % (out_name, run_tag)
+    pub_lock_fd = None
+    out_dir_fd = None
+    bak_dir_fd = None
+    win_out_dir_h = None
+    win_bak_dir_h = None
+    try:
+        o_dir_flag = getattr(os, "O_DIRECTORY", 0)
+        if not _IS_WIN and o_dir_flag:
+            # Bind destination directory fd FIRST, then acquire the lock inside that exact directory fd!
+            out_dir_fd = os.open(exec_out_dir, os.O_RDONLY | o_dir_flag | _O_NOFOLLOW)
+            try:
+                pub_lock_fd = os.open(_EXEC_PUBLISH_LOCK_NAME, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600, dir_fd=out_dir_fd)
+            except OSError as exc:
+                die("拒绝使用非法发布锁路径（符号链接或目录）：%s (%s)" % (os.path.join(exec_out_dir, _EXEC_PUBLISH_LOCK_NAME), exc))
+            _flock(pub_lock_fd, LOCK_EX)
+            try:
+                st_out = os.lstat(out_name, dir_fd=out_dir_fd)
+            except FileNotFoundError:
+                st_out = None
+            if st_out is not None:
+                if stat.S_ISLNK(st_out.st_mode):
+                    die("拒绝覆写符号链接 --out：" + out)
+                if not stat.S_ISREG(st_out.st_mode):
+                    die("拒绝以报告文件覆写非普通文件/目录 --out：" + out)
+                try:
+                    os.mkdir("bak", 0o700, dir_fd=out_dir_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    bak_dir_fd = os.open("bak", os.O_RDONLY | o_dir_flag | _O_NOFOLLOW, dir_fd=out_dir_fd)
+                except OSError as exc:
+                    die("拒绝向非普通目录或符号链接备份目录写入：%s (%s)" % (os.path.join(exec_out_dir, "bak"), exc))
+                try:
+                    os.lstat(bak_name, dir_fd=bak_dir_fd)
+                    bak_name = "%s.pre-%s-%d" % (out_name, run_tag, os.getpid())
+                except FileNotFoundError:
+                    pass
+                os.rename(out_name, bak_name, src_dir_fd=out_dir_fd, dst_dir_fd=bak_dir_fd)
+            os.replace(tmp_name, out_name, src_dir_fd=out_dir_fd, dst_dir_fd=out_dir_fd)
+        else:
+            # Windows: pin destination directory FIRST (non-deletable handle), then open the lock inside it.
+            # Scope boundary (matching SKILL.md & mmm_orca.py): single-host same-user best-effort defense;
+            # prevents rename/delete substitution of exec_out_dir and bak/, not same-user in-place FSCTL reparse mutation.
+            win_out_dir_h = _win_pin_plain_dir(exec_out_dir)
+            pub_lock_path = os.path.join(exec_out_dir, _EXEC_PUBLISH_LOCK_NAME)
+            if os.path.lexists(pub_lock_path) and (os.path.islink(pub_lock_path) or orca_mod._is_link_or_reparse(pub_lock_path) or os.path.isdir(pub_lock_path)):
+                die("拒绝使用非法发布锁路径（符号链接或目录）：" + pub_lock_path)
+            pub_lock_fd = os.open(pub_lock_path, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
+            _flock(pub_lock_fd, LOCK_EX)
+            if os.path.lexists(out):
+                if os.path.islink(out) or orca_mod._is_link_or_reparse(out):
+                    die("拒绝覆写符号链接/重解析点 --out：" + out)
+                if os.path.isdir(out) or not os.path.isfile(out):
+                    die("拒绝以报告文件覆写非普通文件/目录 --out：" + out)
+                out_bak_dir = os.path.join(exec_out_dir, "bak")
+                try:
+                    os.mkdir(out_bak_dir)
+                except FileExistsError:
+                    pass
+                win_bak_dir_h = _win_pin_plain_dir(out_bak_dir)
+                bak_target = os.path.join(out_bak_dir, bak_name)
+                if os.path.lexists(bak_target):
+                    bak_target = os.path.join(out_bak_dir, "%s.pre-%s-%d" % (out_name, run_tag, os.getpid()))
+                if os.path.lexists(bak_target) and (os.path.islink(bak_target) or orca_mod._is_link_or_reparse(bak_target)):
+                    die("拒绝覆写符号链接备份目标：" + bak_target)
+                os.replace(out, bak_target)
+            os.replace(tmp_out, out)
+    finally:
+        if win_bak_dir_h is not None:
+            try: _KERNEL32.CloseHandle(win_bak_dir_h)
+            except Exception: pass
+        if win_out_dir_h is not None:
+            try: _KERNEL32.CloseHandle(win_out_dir_h)
+            except Exception: pass
+        if bak_dir_fd is not None:
+            try: os.close(bak_dir_fd)
+            except OSError: pass
+        if out_dir_fd is not None:
+            try: os.close(out_dir_fd)
+            except OSError: pass
+        _close_lock_fd(pub_lock_fd)
+        if os.path.isfile(tmp_out):
+            try: os.unlink(tmp_out)
+            except OSError: pass
+
 
 def cmd_exec(a):
     """独立无 Git 事务执行器（供 Swarm 桥接与受限禁建分支仓库使用；无需锁与 coordDir，但严禁充当块审票据）。"""
@@ -5715,24 +6549,59 @@ def cmd_exec(a):
     sub_cwd = os.path.realpath(os.path.expanduser(o.cwd))
     if not os.path.isdir(sub_cwd):
         die("exec 工作目录不存在：" + sub_cwd)
-    out = os.path.realpath(os.path.expanduser(o.out))
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    audit_log = os.path.realpath(os.path.expanduser(o.audit_log)) if o.audit_log else os.path.join(os.path.dirname(out), "exec-events.jsonl")
-    os.makedirs(os.path.dirname(audit_log), exist_ok=True)
     read_only = o.role in ("reviewer", "grok-reviewer", "arbitrator")
+    if read_only and _is_home_or_ancestor(sub_cwd):
+        die("拒绝以 $HOME（家目录）或其祖先目录作为 exec 只读工作目录：%s" % sub_cwd)
+    raw_out_exp = os.path.expanduser(o.out)
+    if os.path.islink(raw_out_exp):
+        die("exec 输出路径 --out 不能是符号链接：" + raw_out_exp)
+    if os.path.isdir(raw_out_exp):
+        die("exec 输出路径 --out 不能是已存在的目录：" + raw_out_exp)
+    out = os.path.realpath(raw_out_exp)
+    if os.path.isdir(out):
+        die("exec 输出路径 --out 不能是已存在的目录：" + out)
+    if os.path.basename(out) == _EXEC_PUBLISH_LOCK_NAME:
+        die("exec 输出路径 --out 不能使用保留锁文件名：" + _EXEC_PUBLISH_LOCK_NAME)
+    exec_out_dir = os.path.dirname(out)
+    os.makedirs(exec_out_dir, exist_ok=True)
+    audit_log = os.path.realpath(os.path.expanduser(o.audit_log)) if o.audit_log else os.path.join(exec_out_dir, "exec-events.jsonl")
+    os.makedirs(os.path.dirname(audit_log), exist_ok=True)
     effort = o.effort or v2_mod.default_effort_for(MODELS_POLICY, fam, o.role)
     max_think_min = o.max_think_min if o.max_think_min is not None else v2_mod.default_think_minutes(MODELS_POLICY, o.role)
     run_id = v2_mod.new_run_id()
     ts = time.strftime("%Y%m%d-%H%M%S")
     run_tag = "%s-%s" % (ts, run_id.split("-")[-1])
-    log = os.path.join(os.path.dirname(out), "exec-%s-%s.log" % (o.role, run_tag))
-    err_log = os.path.join(os.path.dirname(out), "exec-%s-%s.stderr.log" % (o.role, run_tag))
-    pdir = os.path.dirname(os.path.realpath(o.prompt_file))
-    exec_prompt_copy = os.path.join(os.path.dirname(out), "exec-prompt-%s.md" % run_tag)
+    log = os.path.join(exec_out_dir, "exec-%s-%s.log" % (o.role, run_tag))
+    err_log = os.path.join(exec_out_dir, "exec-%s-%s.stderr.log" % (o.role, run_tag))
+    exec_prompt_dir = os.path.join(exec_out_dir, ".mmm-exec-prompt-%s" % run_tag)
+    exec_prompt_copy = os.path.join(exec_prompt_dir, "exec-prompt-%s.md" % run_tag)
     guard_nonce = None
     guard_sha = None
     iso_level = "none"
-    if fam in ("gpt", "grok"):
+    runner_kind = v2_mod.resolve_runner_kind(MODELS_POLICY, fam, o.role, env=os.environ)
+    codex_home = None
+    codex_last_msg = None
+    codex_gw = None
+    if runner_kind == "codex":
+        try:
+            codex_gw = v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=os.environ)
+        except ValueError as exc:
+            die(str(exc))
+        wire_model = v2_mod.resolve_codex_model_id(MODELS_POLICY, o.model, env=os.environ)
+        codex_home = _choose_non_temp_codex_home(os.path.join(exec_out_dir, ".codex-home-%s" % run_tag), run_id)
+        codex_last_msg = os.path.join(exec_out_dir, ".codex-last-%s.md" % run_tag)
+        cmd = [
+            CODEX_BIN, "exec",
+            "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
+            "--sandbox", codex_gw["sandbox"],
+            "--json",
+            "-C", sub_cwd,
+            "-o", codex_last_msg,
+            "-m", wire_model,
+            "-c", 'model_reasoning_effort="%s"' % effort,
+            "-",
+        ]
+    elif fam in ("gpt", "grok"):
         provider = _resolve_pi_provider(fam)
         cmd = list(PI_CMD_PREFIX) + [
             "--offline", "--no-approve",
@@ -5742,6 +6611,8 @@ def cmd_exec(a):
         ]
         if read_only:
             guard_p = v2_mod.guard_ts_path(HERE)
+            if not os.path.isfile(guard_p):
+                die("缺少受信只读路径守卫脚本：%s" % guard_p)
             guard_sha = v2_mod.file_sha256(guard_p)
             guard_nonce = v2_mod.new_nonce()
             iso_level = "pre_exec_guard"
@@ -5750,15 +6621,14 @@ def cmd_exec(a):
             cmd += ["--tools", "read,edit,write,bash,grep,find,ls"]
         cmd += ["-p", "@" + exec_prompt_copy]
     else:
-        if _IS_WIN and read_only:
-            die("Windows 下 exec 只读角色禁止使用无沙箱 agy（%s），请使用 pi（gpt-6.2-astra / grok-4.7）" % o.model)
-        cmd = [AGY_BIN, "--model", canonical_model_id(o.model), "--mode", "plan" if read_only else "auto",
+        if read_only:
+            die("exec 只读角色禁止使用无前置守卫的 agy（%s），请使用 pi（gpt-6.2-astra / grok-4.7）" % o.model)
+        cmd = [AGY_BIN, "--model", canonical_model_id(o.model), "--mode", "auto",
                "--effort", effort, "--output-format", "stream-json",
-               "--add-dir", sub_cwd, "--add-dir", pdir, "-p",
+               "--add-dir", sub_cwd, "--add-dir", exec_prompt_dir, "-p",
                "请读取任务说明 %s 并在 %s 中执行。" % (exec_prompt_copy, sub_cwd)]
     if o.dry_run:
         print(json.dumps(cmd, ensure_ascii=False)); return
-    shutil.copy2(os.path.realpath(o.prompt_file), exec_prompt_copy)
 
     def _emit_exec(ev_name, **kw):
         rec = dict(kw)
@@ -5770,24 +6640,72 @@ def cmd_exec(a):
             af.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     runner_env = unpriv_runner_env(use_project_cfg=False)
-    exec_out_dir = os.path.dirname(out)
-    allowed_roots = [sub_cwd, pdir, exec_out_dir] if read_only else None
-    if read_only and fam in ("gpt", "grok"):
-        runner_env["MMM_RO_ROOTS"] = os.pathsep.join([sub_cwd, pdir, exec_out_dir])
-        runner_env["MMM_RO_ROOTS_JSON"] = json.dumps([sub_cwd, pdir, exec_out_dir])
+    if runner_kind == "codex":
+        codex_key, _codex_key_src = v2_mod.resolve_codex_api_key(runner_env)
+        if not codex_key:
+            _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=None,
+                       final_status="error", reason="auth", error_subtype="missing_api_key",
+                       isolation_level=iso_level, isolation_verified=False, out=out, log=log)
+            print("未检测到 Cockpit Tools Codex API 密钥！请确认 ~/.codex/auth.json 包含有效的 Cockpit Tools 密钥或设置环境变量 MMM_CODEX_API_KEY。", file=sys.stderr)
+            sys.exit(7)
+        gw_eff = codex_gw or v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=runner_env)
+        runner_env["CODEX_HOME"] = codex_home
+        runner_env[gw_eff["env_key"]] = codex_key
+    elif runner_kind == "pi" and fam == "gpt":
+        codex_key, _codex_key_src = v2_mod.resolve_codex_api_key(runner_env)
+        if codex_key and not runner_env.get("MMM_CODEX_API_KEY"):
+            runner_env["MMM_CODEX_API_KEY"] = codex_key
+    allowed_roots = [sub_cwd, exec_prompt_dir] if read_only else None
+    if read_only and runner_kind == "pi":
+        runner_env["MMM_RO_ROOTS"] = os.pathsep.join([sub_cwd, exec_prompt_dir])
+        runner_env["MMM_RO_ROOTS_JSON"] = json.dumps([sub_cwd, exec_prompt_dir])
         if guard_nonce:
             runner_env["MMM_RO_GUARD_NONCE"] = guard_nonce
-    lf = open(log, "w", encoding="utf-8")
-    ef = open(err_log, "w", encoding="utf-8")
     start = time.time(); why = None
     wd_state = v2_mod.StreamWatchdogState(start)
-    runner_kind = "pi" if fam in ("gpt", "grok") else "agy"
+    orca_sess = orca_mod.OrcaLiveSession(
+        sub_cwd, cli_flag=o.orca_ui, dry_run=False,
+        guard_paths=[exec_out_dir, os.path.dirname(audit_log)],
+    )
+    lf = None
+    ef = None
     proc = None
+    cleaned_ok = False
+    spawn_emitted = False
+    exit_emitted = False
+    parent_pid = os.getpid()
+    parent_ct = orca_mod._pid_create_time(parent_pid)
+    exec_stdin_f = None
     try:
+        os.makedirs(exec_prompt_dir, exist_ok=True)
+        if read_only:
+            with open(os.path.realpath(o.prompt_file), encoding="utf-8", errors="replace") as orig_pf:
+                orig_exec_prompt = orig_pf.read()
+            # exec runs on raw user cwd (no sanitized snapshot): inject boundary hint ONLY, never a top-level listing!
+            with open(exec_prompt_copy, "w", encoding="utf-8", newline="\n") as epf:
+                epf.write(_build_ro_sandbox_preamble(snap_dir=None) + orig_exec_prompt)
+        else:
+            shutil.copy2(os.path.realpath(o.prompt_file), exec_prompt_copy)
+        lf = open(log, "w", encoding="utf-8")
+        ef = open(err_log, "w", encoding="utf-8")
+        if runner_kind == "codex" and codex_home:
+            v2_mod.write_isolated_codex_home(codex_home, gw_eff)
+            exec_stdin_f = open(exec_prompt_copy, "rb")
+        orca_sess.start(
+            run_id=run_id, role=o.role, model=o.model, source="standalone_exec",
+            block=None, family=fam, parent_pid=parent_pid,
+            isolation_requested=(iso_level if read_only else None),
+            max_think_min=max_think_min,
+        )
         proc = subprocess.Popen(_normalize_exec_argv(cmd, env=runner_env), cwd=sub_cwd, env=runner_env,
-                                stdin=subprocess.DEVNULL, stdout=lf, stderr=ef, start_new_session=True)
+                                stdin=(exec_stdin_f if exec_stdin_f is not None else subprocess.DEVNULL),
+                                stdout=lf, stderr=ef, start_new_session=True)
+        child_ct = orca_mod._pid_create_time(proc.pid)
         _emit_exec("spawn", run_id=run_id, role=o.role, model=o.model, family=fam,
-                   isolation_level=iso_level, cwd=sub_cwd, out=out, log=log)
+                   isolation_level=iso_level, cwd=sub_cwd, out=out, log=log,
+                   pgid=proc.pid, pgid_create_time=child_ct,
+                   parent_pid=parent_pid, parent_create_time=parent_ct)
+        spawn_emitted = True
         while proc.poll() is None:
             try:
                 proc.wait(timeout=0.5)
@@ -5796,7 +6714,7 @@ def cmd_exec(a):
                 pass
             now_t = time.time()
             wd_state.poll_file(log, now_t, runner_kind=runner_kind, cwd=sub_cwd,
-                               allowed_roots=allowed_roots)
+                               allowed_roots=allowed_roots, on_event=orca_sess.on_stream_event)
             if wd_state.boundary_violation:
                 why = "boundary_violation"
             elif now_t - start > o.minutes * 60:
@@ -5806,21 +6724,72 @@ def cmd_exec(a):
             elif (now_t - wd_state.last_substantive_ts) > o.idle * 60:
                 why = "no_progress"
             if why:
-                kill_group(proc.pid); break
-        proc_rc = proc.wait()
+                kill_group(proc.pid, use_project_cfg=False); break
+        try:
+            proc_rc = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc_rc = -1
     finally:
-        if proc is not None:
-            _terminate_spawn_and_verify(proc.pid, proc=proc, strict=False)
-        lf.close()
-        ef.close()
-        if os.path.isfile(exec_prompt_copy):
-            try: os.unlink(exec_prompt_copy)
-            except OSError: pass
+        unwinding_exc = sys.exc_info()[0] is not None
+        try:
+            if proc is not None:
+                cleaned_ok = _terminate_spawn_and_verify(proc.pid, proc=proc, strict=False, use_project_cfg=False)
+        finally:
+            try:
+                if unwinding_exc:
+                    if proc is not None and not cleaned_ok:
+                        try:
+                            orca_sess.abort("terminate_failed")
+                        except Exception:
+                            pass
+                        if spawn_emitted and not exit_emitted:
+                            _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=None,
+                                       final_status="error", reason="terminate_failed", error_subtype="runner_still_alive",
+                                       isolation_level=iso_level, isolation_verified=False, out=out, log=log)
+                            exit_emitted = True
+                    else:
+                        orca_sess.abort("interrupted")
+                        if spawn_emitted and not exit_emitted:
+                            _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=None,
+                                       final_status="error", reason="interrupted", error_subtype=None,
+                                       isolation_level=iso_level, isolation_verified=False, out=out, log=log)
+                            exit_emitted = True
+            finally:
+                if lf is not None:
+                    try: lf.close()
+                    except OSError: pass
+                if ef is not None:
+                    try: ef.close()
+                    except OSError: pass
+                if exec_stdin_f is not None:
+                    try: exec_stdin_f.close()
+                    except OSError: pass
+                if codex_home and os.path.exists(codex_home):
+                    v2_mod.make_dir_writable_and_rmtree(codex_home)
+                if unwinding_exc and codex_last_msg and os.path.isfile(codex_last_msg):
+                    try: os.unlink(codex_last_msg)
+                    except OSError: pass
+                if os.path.exists(exec_prompt_dir):
+                    v2_mod.make_dir_writable_and_rmtree(exec_prompt_dir)
+    if not cleaned_ok:
+        _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=None,
+                   final_status="error", reason="terminate_failed", error_subtype="runner_still_alive",
+                   isolation_level=iso_level, isolation_verified=False, out=out, log=log)
+        orca_sess.abort("terminate_failed")
+        die("exec 派工进程 PID=%s 未能确认终止，拒绝解析日志与发布正式结果" % (proc.pid if proc is not None else "?"))
     stderr_text = open(err_log, encoding="utf-8", errors="replace").read() if os.path.isfile(err_log) else ""
     tmp_out = "%s.tmp-%s" % (out, run_id)
-    parsed = v2_mod.parse_pi_jsonl_file(log, tmp_out, write_out=True) if fam in ("gpt", "grok") else v2_mod.parse_agy_output(log, err_log, tmp_out)
+    if runner_kind == "codex":
+        parsed = v2_mod.parse_codex_jsonl_file(log, err_log, tmp_out, last_msg_path=codex_last_msg, write_out=True)
+        if codex_last_msg and os.path.isfile(codex_last_msg):
+            try: os.unlink(codex_last_msg)
+            except OSError: pass
+    elif runner_kind == "pi":
+        parsed = v2_mod.parse_pi_jsonl_file(log, tmp_out, write_out=True)
+    else:
+        parsed = v2_mod.parse_agy_output(log, err_log, tmp_out)
     if os.path.isfile(tmp_out):
-        os.replace(tmp_out, out)
+        _publish_exec_out_safely(tmp_out, out, exec_out_dir, run_tag)
     error_subtype = parsed.get("error_subtype")
     final_status = "ok"
     isolation_verified = False
@@ -5834,7 +6803,7 @@ def cmd_exec(a):
         r_cls, st_cls, _ = v2_mod.classify_error_text(stderr_text[-4000:])
         why = r_cls or "provider_error"
         error_subtype = st_cls or error_subtype
-    if read_only and fam in ("gpt", "grok"):
+    if read_only and runner_kind == "pi":
         guard_ok = v2_mod.check_guard_canary(stderr_text, guard_nonce, guard_sha)
         tool_viols = v2_mod.audit_readonly_tool_calls(parsed.get("tool_calls"), "pi", sub_cwd, allowed_roots)
         if guard_ok and not tool_viols:
@@ -5847,8 +6816,39 @@ def cmd_exec(a):
                final_status=final_status, reason=why or "normal", error_subtype=error_subtype,
                isolation_level=iso_level, isolation_verified=isolation_verified, out=out, log=log)
     exit_map = {None: 0 if final_status == "ok" else 1, "quota": 4, "timeout": 5,
-                "no_progress": 6, "thinking_runaway": 6, "network": 8, "boundary_violation": 9}
-    sys.exit(exit_map.get(why, 1))
+                "no_progress": 6, "thinking_runaway": 6, "auth": 7, "network": 8, "boundary_violation": 9}
+    cli_rc = exit_map.get(why, 1)
+    orca_sess.finish(
+        proc_rc=proc_rc, cli_rc=cli_rc, final_status=final_status,
+        reason=why or "normal", review_verdict=None,
+        isolation_verified=(isolation_verified if read_only else None),
+        elapsed_sec=(time.time() - start),
+    )
+    sys.exit(cli_rc)
+
+def _parser_quota():
+    import argparse
+    p = argparse.ArgumentParser(prog="mmm-block quota", description="只读查看四家模型额度与号池明细（无需锁与 coordDir）")
+    p.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 格式输出结构化结果")
+    p.add_argument("--no-agy", action="store_true", help="跳过 agy /usage 查询，仅查 Codex 与 Grok 号池")
+    p.add_argument("--timeout", type=float, default=25.0, help="单通道查询超时秒数（默认 25）")
+    return p
+
+
+def cmd_quota(a):
+    """只读查看 Gemini/Claude/Codex/Grok 四家额度与号池明细（无需锁与 coordDir）。"""
+    o = _parser_quota().parse_args(a)
+    report = quota_mod.collect_all_quotas(
+        agy_bin=AGY_BIN,
+        skip_agy=bool(o.no_agy),
+        timeout=max(3.0, float(o.timeout)),
+        env=os.environ,
+    )
+    if o.as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(quota_mod.format_quota_report(report))
+
 
 def main():
     a = sys.argv[1:]
@@ -5862,6 +6862,8 @@ def main():
         print(__doc__); sys.exit(0)
     if c == "exec":
         cmd_exec(rest); return
+    if c == "quota":
+        cmd_quota(rest); return
     if c == "status":
         cmd_status(rest); return
     if c == "amend-tests":

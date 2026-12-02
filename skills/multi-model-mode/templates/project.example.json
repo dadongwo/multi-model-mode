@@ -2,12 +2,17 @@
   "project_name": "<项目名称>",
   "coordinator_model": "gemini-4-neon",
   "allow_win_agy_audited_review": false,
+  "allow_soft_ls_probe": false,
   "red_check_regex": null,
   "forbidden_files": [],
   "direction_globs": [
+    "backend/pyproject.toml",
+    "backend/requirements*.txt",
     "pyproject.toml",
     "requirements*.txt",
     "web/package.json",
+    "web/package-lock.json",
+    "web/pnpm-lock.yaml",
     "docs/contracts/*"
   ],
   "test_globs": [
@@ -16,6 +21,7 @@
     "web/src/test/**",
     "web/**/*.test.*",
     "web/**/*.spec.*",
+    "docs/validation/**/*.test.*",
     "tests/**",
     "**/*.test.*",
     "**/*.spec.*"
@@ -29,6 +35,6 @@
   "protected_pids": [],
   "protected_ports": [],
   "py_bin": "python",
-  "node_bin": "C:\\Program Files\\nodejs",
+  "node_bin": null,
   "wt_root": "~/workspaces/<项目名称>"
 }

@@ -9,6 +9,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 
@@ -19,7 +20,26 @@ DEFAULT_POLICY = {
     "priority": ["gemini", "gpt", "grok", "claude"],
     "families": {
         "gemini": {"runner": "agy", "primary": "gemini-4-neon", "fallbacks": ["gemini-4-carbon", "gemini-4-argon"], "high_risk_reviewers": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"], "default_effort": {"writer": "high", "reviewer": "high", "arbitrator": "high"}},
-        "gpt": {"runner": "pi", "providers": ["codex-pool", "sub2api-codex"], "primary": "gpt-6.2-sol", "security_reviewer": "gpt-6.2-astra", "fallbacks": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"], "high_risk_reviewers": ["gpt-6.2-astra", "gpt-6-astra"], "default_effort": {"writer": "high", "test-writer": "medium", "reviewer": "high", "arbitrator": "high"}},
+        "gpt": {
+            "runner": "pi",
+            "writer_runner": "codex",
+            "reviewer_runner": "pi",
+            "codex_gateway": {
+                "provider_id": "cockpit",
+                "base_url": "http://localhost:60031/v1",
+                "env_key": "MMM_CODEX_API_KEY",
+                "wire_api": "responses",
+                "supports_websockets": False,
+                "sandbox": "workspace-write",
+            },
+            "model_aliases": {},
+            "providers": ["codex-pool"],
+            "primary": "gpt-6.2-sol",
+            "security_reviewer": "gpt-6.2-astra",
+            "fallbacks": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
+            "high_risk_reviewers": ["gpt-6.2-astra", "gpt-6-astra"],
+            "default_effort": {"writer": "high", "test-writer": "medium", "reviewer": "high", "arbitrator": "high"},
+        },
         "grok": {"runner": "pi", "providers": ["grok-pool", "sub2api-grok"], "primary": "grok-4.7", "fallbacks": ["grok-4.7", "grok-4.6"], "high_risk_reviewers": [], "default_effort": {"test-writer": "medium", "reviewer": "high", "writer": "high", "arbitrator": "high"}},
         "claude": {"runner": "agy", "primary": "claude-sonnet-5-5", "arbitrator": "claude-opus-5-5", "fallbacks": ["claude-opus-5-5", "claude-sonnet-5-5"], "high_risk_reviewers": ["claude-opus-5-5"], "default_effort": {"writer": "high", "reviewer": "high", "arbitrator": "high"}},
     },
@@ -56,12 +76,53 @@ NETWORK_ERR_RE = re.compile(
     r"network issue connecting|socket hang up|unexpected EOF|fetch failed|streamGenerateContent.*timeout)",
     re.I,
 )
+TRANSIENT_UPSTREAM_RE = re.compile(
+    r"(?:HTTP[/ ]1\.[01][\" ]+50[234]\b|API\s+error\s*\(\s*50[234]\s*\)|"
+    r"Service temporarily unavailable|\"type\"\s*:\s*\"overloaded_error\"|\boverloaded_error\b|"
+    r"\"error_code\"\s*:\s*50[234]\b|status[=: ]+50[234]\b|\(code 50[234]\)|"
+    r"unexpected status 50[234]\b|50[234]\s+(?:Bad Gateway|Service Unavailable|Gateway Timeout))",
+    re.I,
+)
+AUTH_ERR_RE = re.compile(
+    r"(?:unexpected status 401\b|HTTP[/ ]1\.[01][\" ]+401\b|status[=: ]+401\b|\b401\s+Unauthorized\b|"
+    r"\bInvalid API key\b|\bIncorrect API key\b|\binvalid_api_key\b|\bauthentication_error\b|"
+    r"\bmissing[_ ]api[_ ]key\b)",
+    re.I,
+)
+SECRET_REDACT_RE = re.compile(
+    r"(?:agt_codex_[A-Za-z0-9._-]{4,}|adm_sc_[A-Za-z0-9._-]{4,}|sk-[A-Za-z0-9._-]{6,}|"
+    r"\bBearer\s+[A-Za-z0-9._\-]{8,}|"
+    r"(?:\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\s*[:=]\s*)\S+)",
+    re.I,
+)
+CODEX_BENIGN_META_RE = re.compile(r"Model metadata for\s+`?[^`\n]+`?\s+not found", re.I)
+CODEX_ALLOWED_SANDBOXES = frozenset({"workspace-write", "read-only"})
+CODEX_DEFAULT_GATEWAY = {
+    "provider_id": "cockpit",
+    "base_url": "http://localhost:60031/v1",
+    "env_key": "MMM_CODEX_API_KEY",
+    "wire_api": "responses",
+    "supports_websockets": False,
+    "sandbox": "workspace-write",
+}
 AGY_ERR_RE = re.compile(r"AGY_ERROR\s*:\s*(\{.*\})")
 AGY_DEGRADED_RE = re.compile(
     r"(?:warning:\s*--mode plan has no effect|terminal sandbox is not available)",
     re.I,
 )
-FILE_LINE_RE = re.compile(r"[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9_]+:\d+")
+URL_SPAN_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s`\"'<>]+", re.I)
+FILE_LINE_RE = re.compile(
+    r"(?:"
+    r"(?<![/:A-Za-z0-9_])[A-Za-z0-9_][A-Za-z0-9_.\-/\\]*\.[A-Za-z0-9_]+(?:[:：]L?\d+|#L\d+)"
+    r"|"
+    r"(?<![/:A-Za-z0-9_])(?:[A-Za-z0-9_.\-]+[/\\])+[A-Za-z0-9_][A-Za-z0-9_.\-]*(?:[:：]L?\d+|#L\d+)"
+    r"|"
+    r"`?(?<![/:A-Za-z0-9_])[A-Za-z0-9_][A-Za-z0-9_.\-/\\]*\.[A-Za-z0-9_]+`?\s*(?:第\s*\d+\s*行|\(\s*line\s+\d+\s*\)|,\s*line\s+\d+)"
+    r"|"
+    r"`?(?<![/:A-Za-z0-9_])(?:[A-Za-z0-9_.\-]+[/\\])+[A-Za-z0-9_][A-Za-z0-9_.\-]*`?\s*(?:第\s*\d+\s*行|\(\s*line\s+\d+\s*\)|,\s*line\s+\d+)"
+    r")",
+    re.I,
+)
 INVARIANT_HINT_RE = re.compile(
     r"(?:invariant|不变量|契约|contract|must\s+|应保证|必须|违反|violat|safety|安全|幂等|原子|回滚|锁|leak|double|重复|越界|权限|隐私|BLOCKING|P0|P1)",
     re.I,
@@ -89,11 +150,17 @@ RO_TOOLS_AGY = frozenset({
     "read_file", "view_file", "grep_search", "find_by_name", "list_dir",
     "read", "grep", "find", "ls",
 })
+RO_PATH_ARG_KEYS = (
+    "path", "Path", "file", "File", "dir", "DirectoryPath", "SearchPath", "AbsolutePath",
+    "cwd", "target", "filename", "filepath", "directory",
+)
 
 MULTI_STACK_RED_RE = re.compile(
     r"(?:==+\s*FAILURES\s*==+|FAILED\s+\S+::|\b\d+\s+failed\b|FAIL\s+\S+\.(?:test|spec)\.|"
     r"AssertionError|Tests run:\s*\d+,\s*Failures:\s*[1-9]\d*|--- FAIL:\s+\S+|"
-    r"test result:\s*FAILED|Tests:\s+\d+\s+failed|FAIL:\s+\S+)",
+    r"test result:\s*FAILED|Tests:\s+\d+\s+failed|FAIL:\s+\S+|"
+    r"^[ \t]*(?:#|ℹ)\s+fail\s+[1-9]\d*\b|^[ \t]*not ok\s+\d+\s+-|"
+    r"^[ \t]*(?:✖\s+)?failing tests:\s*$|\bERR_ASSERTION\b)",
     re.M,
 )
 
@@ -103,16 +170,37 @@ def load_policy(here_dir):
     cfg = json.loads(json.dumps(DEFAULT_POLICY))
     if os.path.isfile(p):
         try:
-            user = json.load(open(p, encoding="utf-8"))
+            with open(p, encoding="utf-8") as fh:
+                user = json.load(fh)
             if isinstance(user, dict):
                 for k, v in user.items():
                     if isinstance(v, dict) and isinstance(cfg.get(k), dict):
                         cfg[k].update(v)
                     else:
                         cfg[k] = v
-        except Exception:
-            pass
+            else:
+                print("mmm_v2: warning: %s root is not a JSON object; falling back to DEFAULT_POLICY" % p, file=sys.stderr)
+        except Exception as exc:
+            print("mmm_v2: warning: failed to parse %s (%s); falling back to DEFAULT_POLICY" % (p, exc), file=sys.stderr)
     return cfg
+
+
+def high_risk_reviewers_from_policy(policy=None):
+    """Build the set of high-risk security reviewer models from policy families.*.high_risk_reviewers."""
+    src = policy if isinstance(policy, dict) else DEFAULT_POLICY
+    fams = src.get("families") or {}
+    out = set()
+    if isinstance(fams, dict):
+        for fcfg in fams.values():
+            if not isinstance(fcfg, dict):
+                continue
+            revs = fcfg.get("high_risk_reviewers") or []
+            if isinstance(revs, (list, tuple, set, frozenset)):
+                for m in revs:
+                    ms = str(m or "").strip()
+                    if ms:
+                        out.add(ms)
+    return out
 
 
 def guard_ts_path(here_dir):
@@ -150,6 +238,186 @@ def default_think_minutes(policy, role):
     return float(by_role.get(role, 10))
 
 
+def redact_secrets(text):
+    """Strip Cockpit (agt_codex_*), OpenAI (sk-*), Bearer, and key=value secrets from text."""
+    if text is None:
+        return ""
+    s = str(text)
+    if not s:
+        return ""
+    return SECRET_REDACT_RE.sub("[REDACTED]", s)
+
+
+def resolve_runner_kind(policy, family, role, env=None):
+    """Resolve effective runner kind ('agy', 'pi', or 'codex') enforcing read-only isolation invariants."""
+    fam = str(family or "").strip().lower()
+    rl = str(role or "").strip().lower()
+    if fam in ("gemini", "claude"):
+        return "agy"
+    if fam == "grok":
+        return "pi"
+    if fam == "gpt":
+        # Hard security invariant: GPT read-only roles MUST stay on pi + pi_ro_guard.ts
+        if rl in ("reviewer", "grok-reviewer", "arbitrator"):
+            return "pi"
+        env_src = os.environ if env is None else env
+        override = str(env_src.get("MMM_GPT_WRITER_RUNNER") or "").strip().lower()
+        if override in ("codex", "pi"):
+            return override
+        fam_cfg = ((policy or DEFAULT_POLICY).get("families") or {}).get("gpt") or {}
+        cfg_val = str(fam_cfg.get("writer_runner") or "codex").strip().lower()
+        return cfg_val if cfg_val in ("codex", "pi") else "codex"
+    return "pi"
+
+
+def _parse_codex_model_map_env(raw):
+    out = {}
+    s = str(raw or "").strip()
+    if not s:
+        return out
+    if s.startswith("{"):
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    ks = str(k or "").strip().lower()
+                    vs = str(v or "").strip()
+                    if ks and vs:
+                        out[ks] = vs
+                return out
+        except Exception:
+            pass
+    for item in s.split(","):
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        ks = k.strip().lower()
+        vs = v.strip()
+        if ks and vs:
+            out[ks] = vs
+    return out
+
+
+def resolve_codex_model_id(policy, logical_model, env=None):
+    """Map a logical GPT model ID (e.g. gpt-6.2-sol) to gateway wire model ID via policy/env aliases."""
+    raw = str(logical_model or "").strip()
+    if not raw:
+        return raw
+    low = raw.lower()
+    env_src = os.environ if env is None else env
+    env_map = _parse_codex_model_map_env(env_src.get("MMM_CODEX_MODEL_MAP"))
+    if low in env_map:
+        return env_map[low]
+    fam_cfg = ((policy or DEFAULT_POLICY).get("families") or {}).get("gpt") or {}
+    aliases = fam_cfg.get("model_aliases") or {}
+    if isinstance(aliases, dict):
+        for k, v in aliases.items():
+            if str(k or "").strip().lower() == low and str(v or "").strip():
+                return str(v).strip()
+    return raw
+
+
+def resolve_codex_gateway_config(policy, env=None):
+    """Resolve and strictly validate Codex gateway config (never permitting danger-full-access)."""
+    cfg = dict(CODEX_DEFAULT_GATEWAY)
+    fam_cfg = ((policy or DEFAULT_POLICY).get("families") or {}).get("gpt") or {}
+    pol_gw = fam_cfg.get("codex_gateway")
+    if isinstance(pol_gw, dict):
+        for k in ("provider_id", "base_url", "env_key", "wire_api", "supports_websockets", "sandbox"):
+            if k in pol_gw and pol_gw[k] is not None:
+                cfg[k] = pol_gw[k]
+    env_src = os.environ if env is None else env
+    if env_src.get("MMM_CODEX_BASE_URL"):
+        cfg["base_url"] = str(env_src["MMM_CODEX_BASE_URL"]).strip()
+    if env_src.get("MMM_CODEX_SANDBOX") is not None and str(env_src.get("MMM_CODEX_SANDBOX")).strip() != "":
+        cfg["sandbox"] = str(env_src["MMM_CODEX_SANDBOX"]).strip()
+    sbx = str(cfg.get("sandbox") or "").strip()
+    if sbx not in CODEX_ALLOWED_SANDBOXES:
+        raise ValueError("Refused unsafe or invalid Codex sandbox mode: %r (allowed: workspace-write, read-only)" % (sbx,))
+    cfg["sandbox"] = sbx
+    cfg["supports_websockets"] = bool(cfg.get("supports_websockets", False))
+    cfg["provider_id"] = str(cfg.get("provider_id") or "cockpit").strip() or "cockpit"
+    cfg["base_url"] = str(cfg.get("base_url") or CODEX_DEFAULT_GATEWAY["base_url"]).strip()
+    cfg["env_key"] = str(cfg.get("env_key") or "MMM_CODEX_API_KEY").strip() or "MMM_CODEX_API_KEY"
+    cfg["wire_api"] = str(cfg.get("wire_api") or "responses").strip() or "responses"
+    return cfg
+
+
+def _toml_str(val):
+    return json.dumps(str(val), ensure_ascii=False)
+
+
+def write_isolated_codex_home(codex_home_dir, gateway_cfg):
+    """Write minimal isolated CODEX_HOME/config.toml using env_key indirection (never literal secrets)."""
+    os.makedirs(codex_home_dir, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(codex_home_dir, 0o700)
+        except OSError:
+            pass
+    pid = str(gateway_cfg.get("provider_id") or "cockpit").strip()
+    if not re.match(r"^[A-Za-z0-9_-]+$", pid):
+        raise ValueError("Invalid Codex provider_id: %r" % (pid,))
+    base_url = str(gateway_cfg.get("base_url") or CODEX_DEFAULT_GATEWAY["base_url"]).strip()
+    catalog_url = base_url.rstrip("/") + "/models"
+    env_key = str(gateway_cfg.get("env_key") or "MMM_CODEX_API_KEY").strip()
+    wire_api = str(gateway_cfg.get("wire_api") or "responses").strip()
+    ws_bool = "true" if bool(gateway_cfg.get("supports_websockets", False)) else "false"
+    lines = [
+        'model_provider = %s' % _toml_str(pid),
+        'approval_policy = "never"',
+        "",
+        "[windows]",
+        'sandbox = "unelevated"',
+        "",
+        "[features]",
+        "api_key_model_discovery = true",
+        "",
+        "[model_providers.%s]" % pid,
+        'name = "Cockpit Tools Local Gateway"',
+        "base_url = %s" % _toml_str(base_url),
+        "env_key = %s" % _toml_str(env_key),
+        "wire_api = %s" % _toml_str(wire_api),
+        "supports_websockets = %s" % ws_bool,
+        "model_catalog_url = %s" % _toml_str(catalog_url),
+        "",
+    ]
+    cfg_path = os.path.join(codex_home_dir, "config.toml")
+    with open(cfg_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines))
+    return cfg_path
+
+
+def resolve_codex_api_key(env=None, auth_json_path=None):
+    """Resolve Cockpit Tools Codex API key from env or auth.json (rejecting legacy sk-* keys)."""
+    env_src = os.environ if env is None else env
+    primary = str(env_src.get("MMM_CODEX_API_KEY") or "").strip()
+    if primary:
+        return primary, "env:MMM_CODEX_API_KEY"
+    openai_val = str(env_src.get("OPENAI_API_KEY") or "").strip()
+    if openai_val.startswith("agt_codex_"):
+        return openai_val, "env:OPENAI_API_KEY"
+    candidate_auth = auth_json_path
+    if candidate_auth is None:
+        if env is None:
+            home_dir = os.path.expanduser("~")
+        else:
+            home_dir = str(env_src.get("USERPROFILE") or env_src.get("HOME") or "").strip()
+        if home_dir:
+            candidate_auth = os.path.join(home_dir, ".codex", "auth.json")
+    if candidate_auth and os.path.isfile(candidate_auth):
+        try:
+            with open(candidate_auth, encoding="utf-8", errors="replace") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                ak = str(data.get("OPENAI_API_KEY") or "").strip()
+                if ak.startswith("agt_codex_"):
+                    return ak, "auth_json"
+        except Exception:
+            pass
+    return None, None
+
+
 def classify_error_text(text):
     """Return (reason, subtype, exit_code) or (None, None, 0)."""
     if not text:
@@ -158,15 +426,39 @@ def classify_error_text(text):
         return "quota", "no_credits", 4
     if RATE_LIMIT_RE.search(text):
         return "quota", "rate_limit", 4
+    if AUTH_ERR_RE.search(text):
+        return "auth", "invalid_api_key", 7
     if NETWORK_ERR_RE.search(text):
         return "network", "connection", 8
+    if TRANSIENT_UPSTREAM_RE.search(text):
+        return "network", "upstream_transient", 8
     return None, None, 0
+
+
+def _extract_tool_result_text(result_obj):
+    if isinstance(result_obj, str):
+        return result_obj
+    if isinstance(result_obj, dict):
+        content = result_obj.get("content")
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif isinstance(item, str):
+                    parts.append(item)
+            return "\n".join(parts)
+        if isinstance(content, str):
+            return content
+        if isinstance(result_obj.get("text"), str):
+            return result_obj["text"]
+    return ""
 
 
 def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
     """Parse pi --mode json output (stdout/combined log) strictly.
     Returns dict: final_status, reason, error_subtype, error_message, last_text,
-                  tool_calls, guard_canary_line.
+                  tool_calls, tool_executions.
     """
     last_text = ""
     err_reason = None
@@ -174,6 +466,9 @@ def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
     err_msg = None
     saw_error = False
     tool_calls = []
+    tool_executions = []
+    exec_by_id = {}
+    seen_exec_ids = set()
     raw_tail_lines = []
 
     if os.path.isfile(jsonl_path):
@@ -195,7 +490,51 @@ def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
                     continue
                 ev_type = obj.get("type")
                 if ev_type == "tool_execution_start":
-                    tool_calls.append((str(obj.get("toolName") or ""), obj.get("args") or {}))
+                    tname = str(obj.get("toolName") or "")
+                    targs = obj.get("args") or {}
+                    tool_calls.append((tname, targs))
+                    cid = obj.get("toolCallId")
+                    cid_ok = isinstance(cid, str) and bool(cid.strip())
+                    dup = cid_ok and (cid in seen_exec_ids)
+                    if cid_ok:
+                        seen_exec_ids.add(cid)
+                    rec = {
+                        "call_id": cid if cid_ok else None,
+                        "tool_name": tname,
+                        "args": targs,
+                        "duplicate_id": dup,
+                        "end_before_start": False,
+                        "has_end": False,
+                        "is_error": None,
+                        "result_text": "",
+                    }
+                    tool_executions.append(rec)
+                    if cid_ok and not dup:
+                        exec_by_id[cid] = rec
+                elif ev_type == "tool_execution_end":
+                    cid = obj.get("toolCallId")
+                    tname = str(obj.get("toolName") or "")
+                    is_err = obj.get("isError")
+                    res_text = _extract_tool_result_text(obj.get("result"))
+                    if isinstance(cid, str) and cid in exec_by_id:
+                        rec = exec_by_id[cid]
+                        if rec["has_end"] or (tname and tname != rec["tool_name"]):
+                            rec["duplicate_id"] = True
+                        else:
+                            rec["has_end"] = True
+                            rec["is_error"] = (is_err is True)
+                            rec["result_text"] = res_text
+                    else:
+                        tool_executions.append({
+                            "call_id": cid if isinstance(cid, str) and cid.strip() else None,
+                            "tool_name": tname,
+                            "args": {},
+                            "duplicate_id": False,
+                            "end_before_start": True,
+                            "has_end": True,
+                            "is_error": bool(is_err) if is_err is not None else False,
+                            "result_text": res_text,
+                        })
                 # Extract assistant text
                 msg = obj.get("message")
                 if isinstance(msg, dict) and msg.get("role") == "assistant":
@@ -261,6 +600,7 @@ def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
         "error_message": err_msg,
         "last_text": last_text,
         "tool_calls": tool_calls,
+        "tool_executions": tool_executions,
     }
 
 
@@ -382,6 +722,121 @@ def parse_agy_output(stdout_path, stderr_path, out_path):
     }
 
 
+def parse_codex_jsonl_file(jsonl_path, stderr_path, out_path, last_msg_path=None, write_out=True):
+    """Parse `codex exec --json` JSONL output cleanly with secret redaction & last-message fallback."""
+    last_text = ""
+    saw_error = False
+    saw_turn_completed = False
+    err_reason = None
+    err_subtype = None
+    err_msg = None
+    top_err_msg = None
+    item_err_msg = None
+    tool_calls = []
+    raw_tail_lines = []
+
+    if jsonl_path and os.path.isfile(jsonl_path):
+        with open(jsonl_path, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                raw_tail_lines.append(line)
+                if len(raw_tail_lines) > 80:
+                    raw_tail_lines.pop(0)
+                if not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                ev_type = obj.get("type")
+                if ev_type == "item.completed":
+                    item = obj.get("item")
+                    if not isinstance(item, dict):
+                        continue
+                    itype = str(item.get("type") or "").strip().lower()
+                    if itype == "agent_message":
+                        txt = str(item.get("text") or "").strip()
+                        if txt:
+                            last_text = txt
+                    elif itype == "command_execution":
+                        tool_calls.append(("command_execution", {"command": str(item.get("command") or "")}))
+                    elif itype == "file_change":
+                        tool_calls.append(("file_change", {"changes": item.get("changes") or []}))
+                    elif itype == "mcp_tool_call":
+                        tname = "mcp:%s" % (item.get("tool") or "tool")
+                        tool_calls.append((tname, item.get("arguments") or {}))
+                    elif itype == "error":
+                        emsg = str(item.get("message") or item.get("text") or "").strip()
+                        if emsg and not CODEX_BENIGN_META_RE.search(emsg):
+                            item_err_msg = emsg
+                elif ev_type == "turn.completed":
+                    saw_turn_completed = True
+                elif ev_type == "turn.failed":
+                    saw_error = True
+                    eobj = obj.get("error")
+                    if isinstance(eobj, dict):
+                        err_msg = str(eobj.get("message") or eobj.get("error") or err_msg or "turn.failed")
+                    else:
+                        err_msg = str(eobj or obj.get("message") or err_msg or "turn.failed")
+                elif ev_type == "error":
+                    emsg = str(obj.get("message") or obj.get("error") or "").strip()
+                    if emsg and not CODEX_BENIGN_META_RE.search(emsg):
+                        top_err_msg = emsg
+
+    if not saw_turn_completed and not saw_error and (top_err_msg or item_err_msg):
+        saw_error = True
+        err_msg = top_err_msg or item_err_msg
+
+    if not last_text and last_msg_path and os.path.isfile(last_msg_path):
+        try:
+            with open(last_msg_path, encoding="utf-8", errors="replace") as lmf:
+                lm_txt = lmf.read().strip()
+            if lm_txt:
+                last_text = lm_txt
+        except OSError:
+            pass
+
+    stderr_raw = ""
+    if stderr_path and os.path.isfile(stderr_path):
+        try:
+            with open(stderr_path, encoding="utf-8", errors="replace") as sef:
+                stderr_raw = sef.read()
+        except OSError:
+            stderr_raw = ""
+
+    probe_text = "\n".join([err_msg or ""] + raw_tail_lines[-20:] + [stderr_raw[-2000:]])
+    if saw_error:
+        r, st, _ = classify_error_text(err_msg or probe_text)
+        err_reason = r or "provider_error"
+        err_subtype = st or "provider_error"
+    else:
+        r, st, _ = classify_error_text(probe_text)
+        if r and not saw_turn_completed and not last_text:
+            saw_error = True
+            err_reason, err_subtype = r, st
+            err_msg = err_msg or (stderr_raw.strip().splitlines()[-1] if stderr_raw.strip() else "codex error")
+
+    if err_msg:
+        err_msg = redact_secrets(err_msg)
+
+    if write_out and last_text and out_path:
+        with open(out_path, "w", encoding="utf-8", newline="\n") as of:
+            of.write(last_text + "\n")
+
+    return {
+        "final_status": "error" if saw_error else "ok",
+        "reason": err_reason,
+        "error_subtype": err_subtype,
+        "error_message": err_msg,
+        "last_text": last_text,
+        "tool_calls": tool_calls,
+    }
+
+
 def check_guard_canary(stderr_text, expected_nonce, expected_sha=None):
     if not stderr_text or "MMM_RO_GUARD_ACTIVE" not in stderr_text:
         return False
@@ -397,25 +852,105 @@ def check_guard_canary(stderr_text, expected_nonce, expected_sha=None):
     return False
 
 
-def parse_review_verdict(report_text):
-    """Return 'PASS', 'FAIL', or 'INVALID' using standalone verdict-line matching."""
+def _strip_fenced_code_blocks(text):
+    """Remove Markdown fenced code blocks (``` or ~~~) line-by-line so quoted verdicts cannot hijack parsing."""
+    if not text:
+        return ""
+    out_lines = []
+    fence_char = None
+    fence_len = 0
+    for line in text.splitlines():
+        stripped = line.lstrip(" \t")
+        if fence_char is None:
+            m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m:
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                continue
+            out_lines.append(line)
+        else:
+            m_close = re.match(r"^(" + re.escape(fence_char) + r"{" + str(fence_len) + r",})\s*$", stripped)
+            if m_close:
+                fence_char = None
+                fence_len = 0
+    return "\n".join(out_lines)
+
+
+def _substantive_fail_body_len(unquoted_text):
+    kept = []
+    for line in unquoted_text.splitlines():
+        if REVIEW_FAIL_RE.match(line) or REVIEW_PASS_RE.match(line) or REVIEW_INVALID_RE.match(line):
+            continue
+        kept.append(line)
+    body = " ".join(kept)
+    body = re.sub(r"\s+", " ", body).strip()
+    return len(body)
+
+
+def parse_review_verdict_detail(report_text):
+    """Return structured verdict dict: verdict, raw_verdict, invalid_reason, evidence_grade, file_line_refs."""
+    base = {
+        "verdict": "INVALID",
+        "raw_verdict": None,
+        "invalid_reason": None,
+        "evidence_grade": None,
+        "file_line_refs": [],
+    }
     if not report_text or len(report_text.strip()) < 10:
-        return "INVALID"
-    has_fail = bool(REVIEW_FAIL_RE.search(report_text))
-    has_invalid = bool(REVIEW_INVALID_RE.search(report_text))
-    has_pass = bool(REVIEW_PASS_RE.search(report_text))
+        base["invalid_reason"] = "empty_or_short"
+        return base
+
+    unquoted = _strip_fenced_code_blocks(report_text)
+    has_fail = bool(REVIEW_FAIL_RE.search(unquoted))
+    has_invalid = bool(REVIEW_INVALID_RE.search(unquoted))
+    has_pass = bool(REVIEW_PASS_RE.search(unquoted))
+
+    unquoted_no_urls = URL_SPAN_RE.sub(" ", unquoted)
+    refs = []
+    for m in FILE_LINE_RE.finditer(unquoted_no_urls):
+        tok = m.group(0).strip()
+        if tok and tok not in refs:
+            refs.append(tok)
+            if len(refs) >= 20:
+                break
+    base["file_line_refs"] = refs
+
     if has_fail:
-        has_file_line = bool(FILE_LINE_RE.search(report_text))
-        has_inv = bool(INVARIANT_HINT_RE.search(report_text))
-        has_impact = bool(IMPACT_HINT_RE.search(report_text))
-        if has_file_line and has_inv and has_impact:
-            return "FAIL"
-        return "INVALID"
+        base["raw_verdict"] = "FAIL"
+        if not refs:
+            base["verdict"] = "INVALID"
+            base["invalid_reason"] = "fail_missing_file_line"
+            base["evidence_grade"] = "weak"
+            return base
+        body_len = _substantive_fail_body_len(unquoted)
+        if body_len < 20:
+            base["verdict"] = "INVALID"
+            base["invalid_reason"] = "fail_body_too_short"
+            base["evidence_grade"] = "weak"
+            return base
+        has_inv = bool(INVARIANT_HINT_RE.search(unquoted))
+        has_imp = bool(IMPACT_HINT_RE.search(unquoted))
+        base["verdict"] = "FAIL"
+        base["invalid_reason"] = None
+        base["evidence_grade"] = "strong" if (has_inv and has_imp) else "structural"
+        return base
     if has_invalid:
-        return "INVALID"
+        base["raw_verdict"] = "INVALID"
+        base["verdict"] = "INVALID"
+        base["invalid_reason"] = "explicit_invalid"
+        return base
     if has_pass:
-        return "PASS"
-    return "INVALID"
+        base["raw_verdict"] = "PASS"
+        base["verdict"] = "PASS"
+        base["invalid_reason"] = None
+        return base
+    base["invalid_reason"] = "missing_verdict_line"
+    return base
+
+
+def parse_review_verdict(report_text):
+    """Return 'PASS', 'FAIL', or 'INVALID' using standalone verdict-line & structural evidence matching."""
+    return parse_review_verdict_detail(report_text)["verdict"]
 
 
 def has_valid_arbitration_report(report_text):
@@ -442,33 +977,123 @@ def path_within_roots(target_path, cwd, allowed_roots):
     return False
 
 
-def audit_readonly_tool_calls(tool_calls, runner_kind, cwd, allowed_roots, prot_re=None):
-    """Return list of violation strings if any tool call is non-readonly or escapes allowed_roots."""
+def _extract_ro_path_args(args):
+    if not isinstance(args, dict):
+        return []
+    found = []
+    for k in RO_PATH_ARG_KEYS:
+        if k in args and args[k] is not None:
+            found.append((k, args[k]))
+    return found
+
+
+def is_pure_ancestor_rel_path(target_path):
+    """Return True strictly for pure relative ancestor traversal like '..' or '../..' (never absolute/UNC/drive/subpath)."""
+    if not isinstance(target_path, str):
+        return False
+    t = target_path.strip()
+    if not t or any(ord(c) < 0x20 for c in t):
+        return False
+    if ":" in t or t.startswith("/") or t.startswith("\\"):
+        return False
+    parts = [p for p in re.split(r"[/\\]+", t) if p != ""]
+    if not parts:
+        return False
+    has_dotdot = False
+    for p in parts:
+        if p == "..":
+            has_dotdot = True
+        elif p == ".":
+            continue
+        else:
+            return False
+    return has_dotdot
+
+
+def _check_single_ro_tool_call(tname, args, runner_kind, cwd, allowed_roots, prot_re=None):
     allowed_set = RO_TOOLS_PI if runner_kind == "pi" else RO_TOOLS_AGY
+    if tname not in allowed_set:
+        return ["disallowed_tool:%s" % tname]
+    violations = []
+    for _k, target in _extract_ro_path_args(args):
+        tstr = str(target)
+        if not path_within_roots(tstr, cwd, allowed_roots):
+            violations.append("path_escape:%s:%s" % (tname, tstr[:120]))
+        elif prot_re:
+            abs_p = os.path.realpath(os.path.join(cwd, tstr))
+            for r in allowed_roots:
+                rr = os.path.realpath(r)
+                if os.path.normcase(abs_p).startswith(os.path.normcase(rr) + os.sep):
+                    rel = os.path.relpath(abs_p, rr).replace("\\", "/")
+                    if prot_re.search(rel):
+                        violations.append("protected_path:%s:%s" % (tname, rel))
+                    break
+    return violations
+
+
+def _soft_ls_probe_candidate(tname, args, cwd, allowed_roots, prot_re=None):
+    """Return (True, target_str, viol_str) if this call qualifies as a soft ls ancestor probe candidate."""
+    if tname != "ls" or not isinstance(args, dict):
+        return False, None, None
+    path_items = _extract_ro_path_args(args)
+    if len(path_items) != 1:
+        return False, None, None
+    raw_target = path_items[0][1]
+    if not is_pure_ancestor_rel_path(raw_target):
+        return False, None, None
+    tclean = raw_target.strip()
+    viols = _check_single_ro_tool_call(tname, args, "pi", cwd, allowed_roots, prot_re=prot_re)
+    if len(viols) == 1 and viols[0].startswith("path_escape:ls:"):
+        return True, tclean, viols[0]
+    return False, None, None
+
+
+def audit_readonly_tool_calls(
+    tool_calls,
+    runner_kind,
+    cwd,
+    allowed_roots,
+    prot_re=None,
+    *,
+    tool_executions=None,
+    soft_probe_limit=0,
+    guard_canary_ok=False,
+    soft_probes_out=None,
+):
+    """Return list of violation strings if any tool call is non-readonly or escapes allowed_roots."""
+    if runner_kind == "pi" and guard_canary_ok and soft_probe_limit > 0 and tool_executions is not None:
+        violations = []
+        soft_probes = []
+        for rec in tool_executions:
+            tname = str(rec.get("tool_name") or "")
+            targs = rec.get("args") or {}
+            if rec.get("end_before_start"):
+                res_txt = str(rec.get("result_text") or "")
+                if "MMM_RO_GUARD" in res_txt or tname not in RO_TOOLS_PI:
+                    violations.append("end_before_start:%s" % (tname or "unknown"))
+                continue
+            viols = _check_single_ro_tool_call(tname, targs, "pi", cwd, allowed_roots, prot_re=prot_re)
+            if not viols:
+                continue
+            is_cand, tclean, vstr = _soft_ls_probe_candidate(tname, targs, cwd, allowed_roots, prot_re=prot_re)
+            expected_msg = ("MMM_RO_GUARD blocked path outside allowed roots: %s" % tclean) if tclean else ""
+            if (is_cand
+                    and rec.get("call_id")
+                    and not rec.get("duplicate_id")
+                    and rec.get("has_end") is True
+                    and rec.get("is_error") is True
+                    and str(rec.get("result_text") or "").strip() == expected_msg
+                    and len(soft_probes) < soft_probe_limit):
+                soft_probes.append(vstr)
+            else:
+                violations.extend(viols)
+        if isinstance(soft_probes_out, list):
+            soft_probes_out.extend(soft_probes)
+        return violations
+
     violations = []
     for tname, args in (tool_calls or []):
-        if tname not in allowed_set:
-            violations.append("disallowed_tool:%s" % tname)
-            continue
-        if isinstance(args, dict):
-            # Only inspect actual path keys (never grep.pattern or glob!)
-            target = None
-            for k in ("path", "Path", "file", "File", "dir", "DirectoryPath", "SearchPath", "AbsolutePath"):
-                if k in args and args[k] is not None:
-                    target = args[k]
-                    break
-            if target is not None:
-                if not path_within_roots(str(target), cwd, allowed_roots):
-                    violations.append("path_escape:%s:%s" % (tname, str(target)[:120]))
-                elif prot_re:
-                    abs_p = os.path.realpath(os.path.join(cwd, str(target)))
-                    for r in allowed_roots:
-                        rr = os.path.realpath(r)
-                        if os.path.normcase(abs_p).startswith(os.path.normcase(rr) + os.sep):
-                            rel = os.path.relpath(abs_p, rr).replace("\\", "/")
-                            if prot_re.search(rel):
-                                violations.append("protected_path:%s:%s" % (tname, rel))
-                            break
+        violations.extend(_check_single_ro_tool_call(tname, args, runner_kind, cwd, allowed_roots, prot_re=prot_re))
     return violations
 
 
@@ -658,15 +1283,59 @@ def build_sanitized_diff(wt, prev_sha, head_sha, prot_re=None, prot_dirs=None):
 
 class StreamWatchdogState:
     """Tracks substantive vs pure-thinking progress across streaming JSONL logs."""
-    def __init__(self, now_ts):
+    def __init__(
+        self,
+        now_ts,
+        allow_soft_ls_probe=False,
+        soft_probe_limit=2,
+        soft_probe_timeout_sec=5.0,
+        err_log_path=None,
+        guard_nonce=None,
+        guard_sha=None,
+    ):
         self.offset = 0
         self.partial = ""
         self.last_substantive_ts = now_ts
         self.pure_thinking_since = None
         self.saw_thinking = False
         self.boundary_violation = None
+        self.allow_soft_ls_probe = bool(allow_soft_ls_probe)
+        self.soft_probe_limit = int(soft_probe_limit)
+        self.soft_probe_timeout_sec = float(soft_probe_timeout_sec)
+        self.err_log_path = err_log_path
+        self.guard_nonce = guard_nonce
+        self.guard_sha = guard_sha
+        self.pending_soft_probes = {}
+        self.seen_call_ids = set()
+        self.soft_boundary_probes = []
+        self._canary_verified_live = False
 
-    def poll_file(self, log_path, now_ts, runner_kind=None, cwd=None, allowed_roots=None, prot_re=None):
+    def _live_canary_ok(self):
+        if self._canary_verified_live:
+            return True
+        if self.err_log_path is None and self.guard_nonce is None:
+            return True
+        if not self.err_log_path or not os.path.isfile(self.err_log_path):
+            return False
+        try:
+            txt = open(self.err_log_path, encoding="utf-8", errors="replace").read()
+        except OSError:
+            return False
+        if check_guard_canary(txt, self.guard_nonce, self.guard_sha):
+            self._canary_verified_live = True
+            return True
+        return False
+
+    def _check_pending_soft_timeouts(self, now_ts):
+        if self.boundary_violation or not self.pending_soft_probes:
+            return
+        for _cid, info in list(self.pending_soft_probes.items()):
+            if (now_ts - info["started_at"]) >= self.soft_probe_timeout_sec:
+                self.boundary_violation = info["viol"] + ":unconfirmed_timeout"
+                return
+
+    def poll_file(self, log_path, now_ts, runner_kind=None, cwd=None, allowed_roots=None, prot_re=None, on_event=None):
+        self._check_pending_soft_timeouts(now_ts)
         if not log_path or not os.path.isfile(log_path):
             return
         try:
@@ -698,6 +1367,8 @@ class StreamWatchdogState:
             ev = obj.get("type") or obj.get("event")
             ame = obj.get("assistantMessageEvent") if isinstance(obj.get("assistantMessageEvent"), dict) else {}
             su = obj.get("step_update") if (ev == "step_update" and isinstance(obj.get("step_update"), dict)) else {}
+            cdx_item = obj.get("item") if (runner_kind == "codex" and ev in ("item.started", "item.completed") and isinstance(obj.get("item"), dict)) else {}
+            cdx_itype = str(cdx_item.get("type") or "").strip().lower() if cdx_item else ""
             is_think = (
                 (ev == "thinking_delta")
                 or (ev == "message_update" and ame.get("type") == "thinking_delta")
@@ -705,11 +1376,22 @@ class StreamWatchdogState:
                     su.get("step_type") in ("thought", "thinking", "reasoning")
                     or bool(su.get("thinking_delta"))
                 ) and su.get("step_type") != "tool")
+                or (runner_kind == "codex" and cdx_itype == "reasoning")
             )
             if is_think:
                 self.saw_thinking = True
                 if self.pure_thinking_since is None:
                     self.pure_thinking_since = now_ts
+                if on_event is not None and not self.boundary_violation:
+                    delta_txt = obj.get("delta") or ame.get("delta") or su.get("thinking_delta") or cdx_item.get("text") or ""
+                    try:
+                        on_event(
+                            "thinking",
+                            delta_chars=len(str(delta_txt)),
+                            pure_thinking_sec=max(0.0, now_ts - self.pure_thinking_since),
+                        )
+                    except Exception:
+                        pass
                 continue
             # Check substantive progress events
             is_substantive = False
@@ -720,17 +1402,58 @@ class StreamWatchdogState:
             elif ev == "step_update":
                 if su.get("step_type") == "tool" or su.get("text_delta"):
                     is_substantive = True
+            elif runner_kind == "codex":
+                if ev == "turn.completed" or cdx_itype in ("command_execution", "file_change", "mcp_tool_call", "agent_message"):
+                    is_substantive = True
             if is_substantive:
                 self.last_substantive_ts = now_ts
                 self.pure_thinking_since = None
-            # Live backup path check for read-only runs
+            suppress_ui_event = False
+            # Live backup path check for read-only runs MUST run BEFORE any UI projection!
             if allowed_roots and runner_kind == "pi" and ev == "tool_execution_start":
+                tname = str(obj.get("toolName") or "")
+                targs = obj.get("args") or {}
+                cid = obj.get("toolCallId")
+                cid_ok = isinstance(cid, str) and bool(cid.strip())
                 viols = audit_readonly_tool_calls(
-                    [(str(obj.get("toolName") or ""), obj.get("args") or {})],
-                    "pi", cwd or "", allowed_roots, prot_re=prot_re
+                    [(tname, targs)], "pi", cwd or "", allowed_roots, prot_re=prot_re
                 )
                 if viols:
-                    self.boundary_violation = viols[0]
+                    is_cand, tclean, vstr = _soft_ls_probe_candidate(tname, targs, cwd or "", allowed_roots, prot_re=prot_re)
+                    total_soft = len(self.soft_boundary_probes) + len(self.pending_soft_probes)
+                    if (self.allow_soft_ls_probe
+                            and is_cand
+                            and cid_ok
+                            and cid not in self.seen_call_ids
+                            and total_soft < self.soft_probe_limit
+                            and self._live_canary_ok()):
+                        self.seen_call_ids.add(cid)
+                        self.pending_soft_probes[cid] = {
+                            "started_at": now_ts,
+                            "viol": vstr,
+                            "target": tclean,
+                        }
+                        suppress_ui_event = True
+                    else:
+                        self.boundary_violation = viols[0]
+                elif cid_ok:
+                    self.seen_call_ids.add(cid)
+            elif allowed_roots and runner_kind == "pi" and ev == "tool_execution_end":
+                cid = obj.get("toolCallId")
+                if isinstance(cid, str) and cid in self.pending_soft_probes:
+                    info = self.pending_soft_probes.pop(cid)
+                    expected_msg = "MMM_RO_GUARD blocked path outside allowed roots: %s" % info["target"]
+                    res_text = _extract_tool_result_text(obj.get("result")).strip()
+                    end_tname = str(obj.get("toolName") or "")
+                    if obj.get("isError") is True and end_tname in ("", "ls") and res_text == expected_msg:
+                        self.soft_boundary_probes.append(info["viol"])
+                        suppress_ui_event = True
+                    else:
+                        self.boundary_violation = info["viol"] + ":not_guard_blocked"
+                elif self.allow_soft_ls_probe:
+                    res_text = _extract_tool_result_text(obj.get("result")).strip()
+                    if "MMM_RO_GUARD blocked" in res_text and (not isinstance(cid, str) or cid not in self.seen_call_ids):
+                        self.boundary_violation = "end_before_start:%s" % str(obj.get("toolName") or "unknown")
             elif allowed_roots and runner_kind == "agy" and ev == "step_update":
                 su = obj.get("step_update") or {}
                 if su.get("step_type") == "tool":
@@ -743,6 +1466,43 @@ class StreamWatchdogState:
                         )
                         if viols:
                             self.boundary_violation = viols[0]
+            if on_event is not None and not self.boundary_violation and not suppress_ui_event:
+                try:
+                    if ev == "tool_execution_start":
+                        on_event("tool_start", tool_name=str(obj.get("toolName") or ""), tool_args=obj.get("args"))
+                    elif ev == "tool_execution_end":
+                        on_event("tool_end", tool_name=str(obj.get("toolName") or ""))
+                    elif ev == "step_update" and su.get("step_type") == "tool":
+                        tinfo = su.get("tool_info") or {}
+                        tname = str(su.get("tool_name") or tinfo.get("name") or "")
+                        if tname:
+                            st_u = str(su.get("state") or "").upper()
+                            if st_u == "DONE":
+                                on_event("tool_end", tool_name=tname)
+                            else:
+                                on_event("tool_start", tool_name=tname, tool_args=tinfo.get("parameters"))
+                    elif runner_kind == "codex" and cdx_itype == "command_execution":
+                        if ev == "item.started":
+                            on_event("tool_start", tool_name="shell", tool_args={"command": str(cdx_item.get("command") or "")})
+                        elif ev == "item.completed":
+                            on_event("tool_end", tool_name="shell")
+                    elif runner_kind == "codex" and cdx_itype == "file_change":
+                        changes = cdx_item.get("changes")
+                        first_path = ""
+                        if isinstance(changes, list) and changes and isinstance(changes[0], dict):
+                            first_path = str(changes[0].get("path") or "")
+                        if ev == "item.started":
+                            on_event("tool_start", tool_name="edit", tool_args={"path": first_path} if first_path else {})
+                        elif ev == "item.completed":
+                            on_event("tool_end", tool_name="edit")
+                    elif runner_kind == "codex" and cdx_itype == "mcp_tool_call":
+                        if ev == "item.started":
+                            on_event("tool_start", tool_name="mcp", tool_args={})
+                        elif ev == "item.completed":
+                            on_event("tool_end", tool_name="mcp")
+                except Exception:
+                    pass
+        self._check_pending_soft_timeouts(now_ts)
 
 
 def _family_of_model(m):
@@ -819,7 +1579,7 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
             role = row.get("role")
             is_v2 = bool(row.get("run_id") or row.get("schema_version", 1) >= 2)
             final_ok = (row.get("final_status", "ok" if row.get("rc") == 0 else "error") == "ok")
-            if role == "writer" and row.get("reason") not in ("quota", "network"):
+            if role == "writer" and row.get("reason") not in ("quota", "network", "auth", "interrupted", "orphaned"):
                 uncommitted_writer_exits += 1
             elif role in ("reviewer", "grok-reviewer"):
                 sha = row.get("head_sha")

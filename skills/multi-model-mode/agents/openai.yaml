@@ -1,6 +1,6 @@
 interface:
   display_name: "多模型工作模式 (Multi-Model Mode)"
   short_description: "按额度与专长调度 Gemini、GPT、Grok、Claude：写审异家、先红后绿、沙箱隔离、脚本看门"
-  default_prompt: "使用 $multi-model-mode 先判断任务规模并核对额度：小修改直接完成；正式任务由 Neon (gemini-4-neon) 统筹、Grok 4.7/4.6 写先红测试、Sol/Neon/Terra 实现、Sonnet 视觉精修、Astra/Opus/Neon 异家盲审，通过脚本门槛后合并。"
+  default_prompt: "使用 $multi-model-mode 先判断任务规模并核对额度：小修改直接完成；正式任务由 Neon (gemini-4-neon) 统筹、Grok 4.7/4.6 写先红测试（Windows 高风险块由 Claude/Gemini 分担写测与实现以腾出双审）、Sol/Neon/Terra 实现、Sonnet 视觉精修、pi 强隔离下 Astra/Grok 异家盲审，通过脚本门槛后合并。"
 policy:
   allow_implicit_invocation: true

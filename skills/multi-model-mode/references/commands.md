@@ -1,4 +1,4 @@
-# 调用命令、把关脚本与在用模型清单（v2.2 · Windows PowerShell & Bash 对照）
+# 调用命令、把关脚本与在用模型清单（v2.3 · Windows PowerShell & Bash 对照）
 
 ## 一、环境变量与各家额度查询（Quota & Readiness Check）
 
@@ -9,10 +9,28 @@
 $env:MMM_HOME = if ($env:MMM_HOME) { $env:MMM_HOME } else { "$HOME\.gemini\config\skills\multi-model-mode" }
 $MMM = "$env:MMM_HOME\scripts\mmm-block.cmd"
 
-# 1. 查看 Gemini 4 与 Claude 5.5 精确剩余额度百分比及重置时间
-& "$env:LOCALAPPDATA\agy\bin\agy.exe" --model gemini-4-neon --effort high -p "/usage"
+# 1. 一键查看四家额度与号池明细（推荐！无需锁与 coordDir）：
+#    同时输出 Gemini/Claude (agy /usage) + Codex Cockpit 号池 + Grok sub2api 管理员号池
+& $MMM quota
+& $MMM quota --json           # 结构化 JSON 输出
+& $MMM quota --no-agy         # 仅查 Codex + Grok 号池（秒出）
 
-# 2. 查看 GPT-6 (codex-pool) 与 Grok 4.7/4.6 (grok-pool) 渠道状态
+# 单查 Gemini 4 与 Claude 5.5 精确剩余额度百分比及重置时间：
+& "$env:LOCALAPPDATA\agy\bin\agy.exe" --model gemini-4-neon --effort low -p "/usage"
+
+# sub2api Grok 号池管理员密钥（仅存用户级环境变量，绝不写进配置文件；所有派工子进程会自动剔除该变量）：
+# [Environment]::SetEnvironmentVariable("MMM_SUB2API_ADMIN_KEY", "<你的sub2api管理员密钥>", "User")
+
+# 2. Cockpit Tools Codex 本地网关密钥（默认零配置：mmm-block 与独立 pi 均自动读取 ~/.codex/auth.json 的 agt_codex_* 密钥）
+# 独立 pi 通过本机 ~/.pi/agent/models.json 的 `!node <HOME>/.pi/agent/read-codex-key.mjs`（填入本机绝对路径）动态解析（优先 MMM_CODEX_API_KEY，其次 ~/.codex/auth.json），无需明文写入配置。
+# 仅在需要显式覆盖时才设置环境变量：
+# $env:MMM_CODEX_API_KEY = "agt_codex_<你的密钥>"
+# 可选覆盖：
+# $env:MMM_CODEX_BASE_URL = "http://localhost:60031/v1"
+# $env:MMM_CODEX_MODEL_MAP = "gpt-6.2-sol=gpt-6.1-sol"   # 若需将逻辑模型名映射到 Cockpit 网关其他可用模型 ID
+# $env:MMM_GPT_WRITER_RUNNER = "pi"                      # 如需临时退回 pi 跑 GPT 写手
+
+# 3. 查看 GPT (Cockpit Tools `codex-pool`) 与 Grok (`grok-pool`) 渠道状态
 pi auth check --provider codex-pool
 pi auth check --provider grok-pool
 
@@ -28,13 +46,13 @@ pi auth check --provider codex-pool
 pi auth check --provider grok-pool
 ```
 
-> 注：`mmm-block` 会自动读取 `config/models-policy.json` 与 `~/.pi/agent/models.json` 识别本机配置的 `codex-pool` / `grok-pool`（兼容 `sub2api-codex` / `sub2api-grok`，亦可通过 `MMM_PI_GPT_PROVIDER` / `MMM_PI_GROK_PROVIDER` 覆盖）。
+> 注：`mmm-block` 会自动读取 `config/models-policy.json` 与 `~/.pi/agent/models.json` 识别本机配置的 `codex-pool` / `grok-pool`（兼容 `sub2api-grok`，亦可通过 `MMM_PI_GPT_PROVIDER` / `MMM_PI_GROK_PROVIDER` 覆盖）。
 
 ---
 
 ## 二、`mmm-block` 把关脚本全套命令（PowerShell 统一入口）
 
-脚本路径：`"$HOME\.gemini\config\skills\multi-model-mode\scripts\mmm-block.cmd"`（所有改动类命令均要求持锁并设置 `$env:MMM_COORD_OWNER = "<协调者名>"`；只读查询命令 `status` / `list` / `get` / `show` 与独立执行器 `exec` 无需持锁）。
+脚本路径：`"$HOME\.gemini\config\skills\multi-model-mode\scripts\mmm-block.cmd"`（所有改动类命令均要求持锁并设置 `$env:MMM_COORD_OWNER = "<协调者名>"`；只读查询命令 `quota` / `status` / `list` / `get` / `show` 与独立执行器 `exec` 无需持锁）。
 
 ### 1. 只读全景体检（`status`，开工/续传第一步）
 ```powershell
@@ -43,8 +61,11 @@ $MMM = "$HOME\.gemini\config\skills\multi-model-mode\scripts\mmm-block.cmd"
 # 总览当前锁持有者、所有活跃块与预算概览：
 & $MMM status
 
-# 查看单个块的完整状态（轮次/提交/FAIL 预算、冻结与修订窗口、门禁/盲审缺口、可用独立仲裁者与下一步建议命令）：
+# 查看单个块的完整状态（轮次/提交/FAIL 预算、冻结与修订窗口、门禁/盲审缺口、孤儿 spawn 提示、可用独立仲裁者与下一步建议命令）：
 & $MMM status <block>
+
+# 幂等回收已死亡且缺少 exit 事件的孤儿 spawn（需持锁，绝不触碰存活进程）：
+& $MMM status --reap-orphans [block]
 ```
 
 ### 2. 首次接入初始化、持锁、释放与接管
@@ -155,7 +176,7 @@ $env:MMM_COORD_OWNER = "main-coord"
 ```
 
 ### 7. 独立无 Git 事务执行器（`exec` · Swarm 桥接 & 受限禁建分支仓库专用）
-取代手拼裸 `pi.cmd`，无需锁、无需 `coordDir`、不建分支；自动带 `pi_ro_guard.ts` 前置只读拦截、双轨看门狗与 `4`/`5`/`6`/`8`/`9` 结构化退出码（审计日志写入 `--audit-log` 指定路径，不碰 `$HOME`；严禁冒充常规块的 `review-pass` 凭据）：
+取代手拼裸 `pi.cmd`，无需锁、无需 `coordDir`、不建分支；只读角色在全平台统一强制走 `pi + pi_ro_guard.ts` 前置只读拦截（拒绝无前置守卫的 `agy`；只读白名单仅含 `--cwd` 与单次独立 prompt 子目录，硬拒 `$HOME` 及其祖先目录；覆写已有 `--out` 前加锁校验并自动移入普通目录 `<out_dir>/bak/`；不含 Git 快照与 macOS Seatbelt）、双轨看门狗与 `4`/`5`/`6`/`7`/`8`/`9` 结构化退出码（审计日志写入 `--audit-log` 指定路径，不碰 `$HOME`；严禁冒充常规块的 `review-pass` 凭据）：
 ```powershell
 # 1) GPT (codex-pool) 只读安全/后端盲审：
 & $MMM exec --role reviewer --model gpt-6.2-astra `
@@ -187,14 +208,34 @@ $env:MMM_COORD_OWNER = "main-coord"
 | `4` | `quota`（`no_credits` / `rate_limit`） | 额度用尽或 429 限流，立即换替补或向用户汇报 | **否** |
 | `5` | `timeout` | 超过 `--minutes` 总时长上限 | 是 |
 | `6` | `no_progress` / `thinking_runaway` | 超过 `--idle` 无进展，或纯思考零工具超过 `--max-think-min` | 是 |
-| `8` | `network` | 网络断连/超时，可原地重试 | **否** |
+| `7` | `auth`（`missing_api_key` / `invalid_api_key`） | Cockpit Tools 密钥缺失或 401 失效（检查 `~/.codex/auth.json` 的 `agt_codex_*` 或 `MMM_CODEX_API_KEY`） | **否** |
+| `8` | `network`（含 502/503/504 `upstream_transient`） | 网络断连或上游瞬态故障，连续 >=2 次自动打印冷却与候补建议 | **否** |
 | `9` | `boundary_violation` | 只读守卫金丝雀缺失、工具越权或路径逃逸 | 视角色（立即核查） |
+| `10` | `no_worktree_change`（`test_writer_zero_writes`） | 仅 `run --role test-writer` 零写入假成功拦截（确需纯只读分析可加 `--allow-no-write`；`exec` 无此码） | **否** |
 
 ### 9. 暂停、恢复与元数据记录（`stop / resume / note`）
 ```powershell
 & $MMM stop <block> "暂停原因"
 & $MMM resume <block> "恢复说明"
 & $MMM note <block> writer_model=gpt-6.2-sol risk=high
+```
+
+### 10. Orca 实时透屏看板与双通道常用命令
+```powershell
+# 1) mmm-block run / exec 显式控制 Orca 实时透屏（默认 MMM_ORCA_UI=auto，开着 Orca 自动启用）：
+& $MMM run <block> --role writer --model gpt-6.2-sol --prompt-file ... --orca-ui
+& $MMM exec --role reviewer --model gpt-6.2-astra --cwd <目录> --prompt-file ... --out ... --orca-ui
+# 临时禁用透屏（或设 $env:MMM_ORCA_UI = "off"）：
+& $MMM exec --role reviewer --model gpt-6.2-astra --cwd <目录> --prompt-file ... --out ... --no-orca-ui
+
+# 2) 让 Orca 侧边栏显示 mmm-block new 创建的外部 worktree（按仓库一次性配置）：
+& "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe" repo set --repo "name:<仓库名>" --external-worktree-visibility show --json
+
+# 3) 开放调研 / 多模型赛马（通道 2，严禁冒充高风险正式盲审凭据）：
+# GPT/Codex 优先直调原生 `--agent codex`；Grok 可用 `--agent grok` 或 `--agent pi --model grok-pool/grok-4.7`：
+& "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe" orchestration worker-start `
+  --spec "调研并对比两种方案的边界" --task-title "方案调研" `
+  --worktree current --agent codex --model gpt-6.2-sol --effort high --json
 ```
 
 ---
@@ -208,6 +249,7 @@ $env:MMM_COORD_OWNER = "main-coord"
 - `red_check_regex`：自定义测试失败识别正则（默认 `null`，使用内置全栈多语言正则）
 - `coordinator_model`：协调者直提交自动绑定的写作模型 ID（默认 `"gemini-4-neon"`）
 - `allow_win_agy_audited_review`：是否显式允许 Windows 下无沙箱 `agy` 参与非高风险审计审查（默认 `false`；即便开启仍记 `isolation_verified=false`，不可用于 `risk=high`）
+- `allow_soft_ls_probe`：是否允许非高风险 `pi` 审查员容忍最多 2 次已被 `pi_ro_guard.ts` 执行前拦截的纯祖先相对路径 `ls ..` 探测（默认 `false`，`risk=high` / `arbitrator` / `agy` 永不放宽）
 - `clone_dirs`：`new` 与 `gate` 自动克隆的依赖目录（默认 `["web/node_modules"]`）
 - `gate_commands`：自定义门禁命令数组（默认 `null`）
 - `gate_fe_network`：前端或自定义 `gate` 是否允许访问外网（默认 `false`）
@@ -223,12 +265,13 @@ $env:MMM_COORD_OWNER = "main-coord"
 1. **Gemini 家（通过 `agy.exe`）**
    - `gemini-4-neon`：总管统筹、列测试点、核对测试断言、主力写前端/常规实现、常规块亲审（`--self-review`）。
    - `gemini-4-carbon` / `gemini-4-argon`：Gemini 家同族分流与顺位替补。
-2. **Codex / GPT 家（通过 `pi --provider codex-pool`）**
+2. **Codex / GPT 家（Cockpit Tools `http://localhost:60031/v1`；写手默认走原生 `codex.exe`，只读审查/仲裁强制走 `pi + pi_ro_guard.ts`）**
    - `gpt-6.2-astra`：非 GPT 代码的高风险安全/隐私/删除/并发终审（带 `pi_ro_guard.ts` 强只读隔离）、Claude 不可用时的动态仲裁主力。
-   - `gpt-6.2-sol`：主力写后端代码、日常跨家审查、Grok 限流时的写测试替补。
+   - `gpt-6.2-sol`：主力写后端代码（原生 `codex.exe --sandbox workspace-write`，临时隔离 `CODEX_HOME` 关闭 WebSocket）、日常跨家审查、Grok 限流时的写测试替补。
    - `gpt-6.1-terra`：主力写前端功能与界面代码、写文档与盘点。
-3. **Grok 家（通过 `pi --provider grok-pool`）**
+3. **Grok 家（通过 `pi --provider grok-pool`，上游 `sub2api`）**
    - `grok-4.7` / `grok-4.6`：主力写测试代码（`--role test-writer`，默认 `medium`）、带 `pi_ro_guard.ts` 强只读隔离的异家盲审、代码库盘点与日志筛查。
+   - 日常交互 `pi` 另挂有 `grok-search.ts`（`grok_web_search` + `/grok-search`）与 `grok-x-search.ts`（`grok_x_keyword_search` / `grok_x_semantic_search` / `grok_x_user_search` / `grok_x_thread_fetch` + `/grok-x-search`），走 `mmm-block` 时自动被 `--no-extensions` 隔离。
 4. **Claude 家（通过 `agy.exe`）**
    - `claude-sonnet-5-5`：前端视觉美感与设计原型对齐把关、细腻交互精修。
    - `claude-opus-5-5`：争议拍板仲裁第一顺位（额度为 0% 时通过 `MMM_UNAVAILABLE_FAMILIES=claude` 自动切至动态独立仲裁候选）。

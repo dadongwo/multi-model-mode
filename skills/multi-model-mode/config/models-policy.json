@@ -15,7 +15,18 @@
     },
     "gpt": {
       "runner": "pi",
-      "providers": ["codex-pool", "sub2api-codex"],
+      "writer_runner": "codex",
+      "reviewer_runner": "pi",
+      "codex_gateway": {
+        "provider_id": "cockpit",
+        "base_url": "http://localhost:60031/v1",
+        "env_key": "MMM_CODEX_API_KEY",
+        "wire_api": "responses",
+        "supports_websockets": false,
+        "sandbox": "workspace-write"
+      },
+      "model_aliases": {},
+      "providers": ["codex-pool"],
       "primary": "gpt-6.2-sol",
       "security_reviewer": "gpt-6.2-astra",
       "frontend": "gpt-6.1-terra",

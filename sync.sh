@@ -52,7 +52,7 @@ case "$ACTION" in
     git -C "$REPO_ROOT" status -s || true
     ;;
   test)
-    python3 -m unittest discover -s "$REPO_SKILL/scripts/tests" -p "test_mmm_block.py" -v
+    python3 -m unittest discover -s "$REPO_SKILL/scripts/tests" -p "test_*.py" -v
     ;;
   *)
     echo "Repo root:   $REPO_ROOT"
@@ -62,6 +62,6 @@ case "$ACTION" in
     echo "Usage:"
     echo "  ./sync.sh install     # Backup local config, install skill + rule + Git hooks"
     echo "  ./sync.sh pull-local  # Sync local edits back into this Git repo"
-    echo "  ./sync.sh test        # Run all 27 regression tests"
+    echo "  ./sync.sh test        # Run all regression tests (test_*.py)"
     ;;
 esac
