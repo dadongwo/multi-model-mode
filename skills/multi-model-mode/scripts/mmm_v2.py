@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""multi-model-mode v2.2 core helpers (policy, stream parsing, guard, snapshot, budget)."""
+"""multi-model-mode v2.4 core helpers (policy, stream parsing, guard, snapshot, progress-aware budget)."""
 import hashlib
 import io
 import json
@@ -53,12 +53,14 @@ DEFAULT_POLICY = {
         "max_think_minutes_by_role": {"test-writer": 6, "writer": 8, "reviewer": 10, "grok-reviewer": 10, "arbitrator": 10},
     },
     "round_caps": {
-        "effective_repair_max": 5,
-        "bare_commit_warn": 5,
-        "bare_commit_max": 8,
-        "consec_review_fail_arbitrate": 2,
-        "cum_review_fail_stop": 3,
-        "override_once_bonus": 2,
+        "soft_warn_rounds": 5,
+        "effective_repair_max": 12,
+        "bare_commit_warn": 10,
+        "bare_commit_max": 18,
+        "stagnation_repeat_arbitrate": 2,
+        "non_converging_fail_stop": 4,
+        "consec_gate_fail_arbitrate": 2,
+        "override_once_bonus": 4,
     },
 }
 
@@ -113,13 +115,13 @@ AGY_DEGRADED_RE = re.compile(
 URL_SPAN_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s`\"'<>]+", re.I)
 FILE_LINE_RE = re.compile(
     r"(?:"
-    r"(?<![/:A-Za-z0-9_])[A-Za-z0-9_][A-Za-z0-9_.\-/\\]*\.[A-Za-z0-9_]+(?:[:：]L?\d+|#L\d+)"
+    r"(?<![/:A-Za-z0-9_])[A-Za-z0-9_][A-Za-z0-9_.\-/\\]*\.[A-Za-z0-9_]+(?:[:：]L?\d{1,7}(?!\d)|#L\d{1,7}(?!\d))"
     r"|"
-    r"(?<![/:A-Za-z0-9_])(?:[A-Za-z0-9_.\-]+[/\\])+[A-Za-z0-9_][A-Za-z0-9_.\-]*(?:[:：]L?\d+|#L\d+)"
+    r"(?<![/:A-Za-z0-9_])(?:[A-Za-z0-9_.\-]+[/\\])+[A-Za-z0-9_][A-Za-z0-9_.\-]*(?:[:：]L?\d{1,7}(?!\d)|#L\d{1,7}(?!\d))"
     r"|"
-    r"`?(?<![/:A-Za-z0-9_])[A-Za-z0-9_][A-Za-z0-9_.\-/\\]*\.[A-Za-z0-9_]+`?\s*(?:第\s*\d+\s*行|\(\s*line\s+\d+\s*\)|,\s*line\s+\d+)"
+    r"`?(?<![/:A-Za-z0-9_])[A-Za-z0-9_][A-Za-z0-9_.\-/\\]*\.[A-Za-z0-9_]+`?\s*(?:第\s*\d{1,7}\s*行|\(\s*line\s+\d{1,7}\s*\)|,\s*line\s+\d{1,7}(?!\d))"
     r"|"
-    r"`?(?<![/:A-Za-z0-9_])(?:[A-Za-z0-9_.\-]+[/\\])+[A-Za-z0-9_][A-Za-z0-9_.\-]*`?\s*(?:第\s*\d+\s*行|\(\s*line\s+\d+\s*\)|,\s*line\s+\d+)"
+    r"`?(?<![/:A-Za-z0-9_])(?:[A-Za-z0-9_.\-]+[/\\])+[A-Za-z0-9_][A-Za-z0-9_.\-]*`?\s*(?:第\s*\d{1,7}\s*行|\(\s*line\s+\d{1,7}\s*\)|,\s*line\s+\d{1,7}(?!\d))"
     r")",
     re.I,
 )
@@ -143,7 +145,10 @@ REVIEW_PASS_RE = re.compile(
     r"^\s*(?:[#>*`\-\s]*)(?:VERDICT\s*:\s*PASS|结论\s*[：:]\s*(?:通过|PASS|APPROVE))\s*[`*]*\s*$",
     re.I | re.M,
 )
-ARBITRATION_RE = re.compile(r"(?:^|\n)\s*(?:#+\s*)?(?:ARBITRATION\s*:|仲裁结论\s*[：:])", re.I)
+ARBITRATION_RE = re.compile(
+    r"^[ ]{0,3}(?:>[ ]{0,3})*(?:(?:#{1,6}[ \t]+)?(?:[-*+][ ]{1,4})?[*`_]*)(?:ARBITRATION|仲裁结论)[`*_\t ]*[：:][ \t]*(.*)$",
+    re.I | re.M,
+)
 
 RO_TOOLS_PI = frozenset({"read", "grep", "find", "ls"})
 RO_TOOLS_AGY = frozenset({
@@ -435,6 +440,21 @@ def classify_error_text(text):
     return None, None, 0
 
 
+def _strip_outer_blank_lines(text):
+    """Strip leading/trailing blank lines and trailing whitespace while preserving first-line indentation."""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return ""
+    lines[-1] = lines[-1].rstrip()
+    return "\n".join(lines)
+
+
 def _extract_tool_result_text(result_obj):
     if isinstance(result_obj, str):
         return result_obj
@@ -543,7 +563,7 @@ def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
                         for c in (msg.get("content") or [])
                         if isinstance(c, dict) and c.get("type") == "text"
                     ]
-                    joined = "\n".join(p for p in parts if p).strip()
+                    joined = _strip_outer_blank_lines("\n".join(p for p in parts if p))
                     if joined:
                         last_text = joined
                     if msg.get("stopReason") == "error":
@@ -564,7 +584,7 @@ def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
                                     for c in (last_m.get("content") or [])
                                     if isinstance(c, dict) and c.get("type") == "text"
                                 ]
-                                joined = "\n".join(p for p in parts if p).strip()
+                                joined = _strip_outer_blank_lines("\n".join(p for p in parts if p))
                                 if joined:
                                     last_text = joined
                             if last_m.get("stopReason") == "error":
@@ -695,16 +715,16 @@ def parse_agy_output(stdout_path, stderr_path, out_path):
                 err_reason, err_subtype = r, st
 
     if final_response is not None:
-        clean_text = final_response.strip()
+        clean_text = _strip_outer_blank_lines(final_response)
     elif is_stream_json:
-        clean_text = "".join(text_deltas).strip() if last_event_was_success_result else ""
+        clean_text = _strip_outer_blank_lines("".join(text_deltas)) if last_event_was_success_result else ""
     else:
         # Plain text fallback (strip AGY_ERROR / warning lines)
         clean_lines = [
             ln for ln in stdout_raw.splitlines()
             if not AGY_ERR_RE.search(ln) and not AGY_DEGRADED_RE.search(ln)
         ]
-        clean_text = "\n".join(clean_lines).strip()
+        clean_text = _strip_outer_blank_lines("\n".join(clean_lines))
 
     if out_path:
         with open(out_path, "w", encoding="utf-8", newline="\n") as of:
@@ -852,28 +872,190 @@ def check_guard_canary(stderr_text, expected_nonce, expected_sha=None):
     return False
 
 
+_BQ_PREFIX_RE = re.compile(r"^(?:[ \t]*>[ \t]?)+")
+_ADVISORY_HDR_RE = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]+)?[*_`~]*[ \t]*(?:ADVISORY|NON[- ]?BLOCKING|非阻塞建议|非阻塞|改进建议)[ \t]*[*_`~]*[ \t]*(?:[:：].*)?$",
+    re.I,
+)
+_BLOCKING_HDR_RE = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]+)?[*_`~]*[ \t]*(?:BLOCKING|CRITICAL|MUST[- ]?FIX|阻塞项|阻塞缺陷|阻塞问题)[ \t]*[*_`~]*[ \t]*(?:[:：].*)?$",
+    re.I,
+)
+_ANY_MD_HDR_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+\S")
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_BQ_ONE_RE = re.compile(r"^[ ]{0,3}>([ ]?)")
+_THEMATIC_BREAK_RE = re.compile(r"^[ ]{0,3}(?:(?:\*[ ]*){3,}|(?:-[ ]*){3,}|(?:_[ ]*){3,})$")
+_LIST_ONE_RE = re.compile(r"^([ ]{0,3}(?:[-*+]|\d{1,9}[.)]))([ ]+|$)")
+
+
+def _expand_tabs_from_col(s, start_col=0):
+    """Expand tabs in `s` to spaces using 4-column CommonMark tab stops starting at `start_col`."""
+    if "\t" not in s:
+        return s
+    out = []
+    col = start_col
+    for ch in s:
+        if ch == "\t":
+            n = 4 - (col % 4)
+            out.append(" " * n)
+            col += n
+        else:
+            out.append(ch)
+            col += 1
+    return "".join(out)
+
+
+def _match_containers(raw_line, containers):
+    """Match active CommonMark block containers (('bq',) or ('list', width)) against `raw_line`.
+    Returns (matched_count, remaining_space_expanded_text, is_blank_after_matched)."""
+    rest = _expand_tabs_from_col(raw_line, 0)
+    matched = 0
+    for kind, width in containers:
+        if kind == "bq":
+            m = _BQ_ONE_RE.match(rest)
+            if not m:
+                return matched, rest, (not rest.strip())
+            rest = rest[m.end():]
+            matched += 1
+        else:
+            if not rest.strip():
+                # Blank lines continue list items (but never blockquotes) per CommonMark.
+                matched += 1
+                rest = ""
+                continue
+            lead = len(rest) - len(rest.lstrip(" "))
+            if lead < width:
+                return matched, rest, False
+            rest = rest[width:]
+            matched += 1
+    return matched, rest, (not rest.strip())
+
+
+def _peel_new_containers(rest, containers):
+    """Peel any new blockquote/list containers opening on `rest` and append to `containers`. Returns remaining text."""
+    while True:
+        m_bq = _BQ_ONE_RE.match(rest)
+        if m_bq:
+            containers.append(("bq", 0))
+            rest = rest[m_bq.end():]
+            continue
+        if _THEMATIC_BREAK_RE.match(rest):
+            # CommonMark §4.1: thematic breaks (`- - -`, `* * *`, `_ _ _`) take precedence over list markers.
+            break
+        m_list = _LIST_ONE_RE.match(rest)
+        if m_list:
+            marker, spaces = m_list.group(1), m_list.group(2)
+            # CommonMark §5.2: >=5 spaces after marker starts an indented code block with content indent = len(marker)+1.
+            adv = (len(marker) + 1) if (not spaces or len(spaces) >= 5) else (len(marker) + len(spaces))
+            containers.append(("list", adv))
+            rest = rest[adv:]
+            continue
+        break
+    return rest
+
+
 def _strip_fenced_code_blocks(text):
-    """Remove Markdown fenced code blocks (``` or ~~~) line-by-line so quoted verdicts cannot hijack parsing."""
+    """Remove Markdown fenced code blocks (``` or ~~~) using a CommonMark block-container stack (blockquotes + lists)."""
     if not text:
         return ""
     out_lines = []
+    containers = []
     fence_char = None
     fence_len = 0
+    fence_containers = None
+
     for line in text.splitlines():
-        stripped = line.lstrip(" \t")
-        if fence_char is None:
-            m = re.match(r"^(`{3,}|~{3,})", stripped)
-            if m:
-                fence_char = m.group(1)[0]
-                fence_len = len(m.group(1))
-                continue
+        while True:
+            if fence_char is not None:
+                matched, rest, is_blank = _match_containers(line, fence_containers)
+                if matched < len(fence_containers):
+                    # Enclosing blockquote or list item ended: close the fence and re-evaluate this line outside it.
+                    fence_char = None
+                    fence_len = 0
+                    fence_containers = None
+                    containers = containers[:matched]
+                    continue
+                if not is_blank:
+                    m_close = re.match(
+                        r"^[ ]{0,3}" + re.escape(fence_char) + r"{" + str(fence_len) + r",}[ ]*$",
+                        rest,
+                    )
+                    if m_close:
+                        fence_char = None
+                        fence_len = 0
+                        fence_containers = None
+                        break
+                # Still inside the fenced code block: discard this line.
+                break
+
+            matched, rest, is_blank = _match_containers(line, containers)
+            containers = containers[:matched]
+            if is_blank:
+                out_lines.append(line)
+                break
+            rest = _peel_new_containers(rest, containers)
+            m_open = _FENCE_OPEN_RE.match(rest)
+            if m_open:
+                f_tok, f_info = m_open.group(1), m_open.group(2)
+                if not (f_tok[0] == "`" and "`" in f_info):
+                    fence_char = f_tok[0]
+                    fence_len = len(f_tok)
+                    fence_containers = list(containers)
+                    break
             out_lines.append(line)
-        else:
-            m_close = re.match(r"^(" + re.escape(fence_char) + r"{" + str(fence_len) + r",})\s*$", stripped)
-            if m_close:
-                fence_char = None
-                fence_len = 0
+            break
+
     return "\n".join(out_lines)
+
+
+def _extract_refs_from_text(text, limit=20):
+    no_urls = URL_SPAN_RE.sub(" ", text or "")
+    refs = []
+    for m in FILE_LINE_RE.finditer(no_urls):
+        tok = m.group(0).strip()
+        if tok and len(tok) <= 240 and tok not in refs:
+            refs.append(tok)
+            if len(refs) >= limit:
+                break
+    return refs
+
+
+def _md_heading_level(line):
+    m = re.match(r"^[ \t]*(#{1,6})[ \t]+\S", line or "")
+    return len(m.group(1)) if m else None
+
+
+def _split_review_sections(unquoted_text):
+    """Separate explicit BLOCKING lines and non-ADVISORY lines, preserving parent section across subordinate subheadings."""
+    blocking_lines = []
+    non_advisory_lines = []
+    section = "general"
+    section_level = 0
+    for line in (unquoted_text or "").splitlines():
+        if _ADVISORY_HDR_RE.match(line):
+            section = "advisory"
+            section_level = _md_heading_level(line) or 2
+            continue
+        if _BLOCKING_HDR_RE.match(line):
+            section = "blocking"
+            section_level = _md_heading_level(line) or 2
+            blocking_lines.append(line)
+            non_advisory_lines.append(line)
+            continue
+        if REVIEW_FAIL_RE.match(line) or REVIEW_PASS_RE.match(line) or REVIEW_INVALID_RE.match(line):
+            section = "general"
+            section_level = 0
+        else:
+            h_lvl = _md_heading_level(line)
+            if h_lvl is not None and section != "general" and h_lvl <= section_level:
+                section = "general"
+                section_level = 0
+        if section == "blocking":
+            blocking_lines.append(line)
+            non_advisory_lines.append(line)
+        elif section != "advisory":
+            non_advisory_lines.append(line)
+    return "\n".join(blocking_lines), "\n".join(non_advisory_lines)
 
 
 def _substantive_fail_body_len(unquoted_text):
@@ -905,14 +1087,10 @@ def parse_review_verdict_detail(report_text):
     has_invalid = bool(REVIEW_INVALID_RE.search(unquoted))
     has_pass = bool(REVIEW_PASS_RE.search(unquoted))
 
-    unquoted_no_urls = URL_SPAN_RE.sub(" ", unquoted)
-    refs = []
-    for m in FILE_LINE_RE.finditer(unquoted_no_urls):
-        tok = m.group(0).strip()
-        if tok and tok not in refs:
-            refs.append(tok)
-            if len(refs) >= 20:
-                break
+    blocking_txt, non_adv_txt = _split_review_sections(unquoted)
+    blocking_refs = _extract_refs_from_text(blocking_txt, limit=20)
+    non_adv_refs = _extract_refs_from_text(non_adv_txt, limit=20)
+    refs = blocking_refs if blocking_refs else non_adv_refs
     base["file_line_refs"] = refs
 
     if has_fail:
@@ -954,9 +1132,17 @@ def parse_review_verdict(report_text):
 
 
 def has_valid_arbitration_report(report_text):
-    if not report_text or len(report_text.strip()) < 20:
+    """Return True if report_text has a non-fenced ARBITRATION/仲裁结论 line with a substantive non-punctuation decision."""
+    if not isinstance(report_text, str) or not report_text.strip():
         return False
-    return bool(ARBITRATION_RE.search(report_text))
+    unquoted = _strip_fenced_code_blocks(report_text)
+    expanded = "\n".join(_expand_tabs_from_col(ln, 0) for ln in unquoted.splitlines())
+    for m in ARBITRATION_RE.finditer(expanded):
+        tail = m.group(1).strip()
+        word_chars = re.findall(r"[A-Za-z0-9\u4e00-\u9fff]", tail)
+        if len(word_chars) >= 2:
+            return True
+    return False
 
 
 def _norm_win_path(p):
@@ -1513,38 +1699,214 @@ def _family_of_model(m):
     return "unknown"
 
 
+_REF_COLON_RE = re.compile(r"^(.+?)(?:[:：]L?|#L)(\d{1,9})$", re.I)
+_REF_TEXT_LINE_RE = re.compile(
+    r"^(.+?)\s*(?:第\s*(\d{1,9})\s*行|\(\s*line\s+(\d{1,9})\s*\)|,\s*line\s+(\d{1,9}))$",
+    re.I,
+)
+_TRANSIENT_NON_BILLABLE_REASONS = frozenset({"quota", "network", "auth", "interrupted", "orphaned"})
+
+
+def _normalize_file_line_ref(raw_ref):
+    """Return (norm_file, norm_ref) for canonical defect fingerprinting, safely bounding malformed historical refs."""
+    if not isinstance(raw_ref, str):
+        return None, None
+    s = raw_ref.strip().strip("`").strip()
+    if not s or len(s) > 300:
+        return None, None
+    file_part = None
+    line_num = None
+    m = _REF_COLON_RE.match(s)
+    if m:
+        file_part, line_num = m.group(1), m.group(2)
+    else:
+        m2 = _REF_TEXT_LINE_RE.match(s)
+        if m2:
+            file_part = m2.group(1)
+            line_num = m2.group(2) or m2.group(3) or m2.group(4)
+    if file_part is not None and line_num is not None:
+        nf = _strip_rel_prefix(file_part.strip().strip("`").strip(), convert_backslash=True).lower()
+        ln = line_num.lstrip("0") or "0"
+        if nf:
+            return nf, "%s:%s" % (nf, ln)
+    fallback = _strip_rel_prefix(s, convert_backslash=True).lower()
+    return (fallback, fallback) if fallback else (None, None)
+
+
+def _ordered_shas(sha_order, sha_commit_seq):
+    """Sort reviewed SHAs by commit order first, preserving first-seen order for synthetic uncommitted SHAs."""
+    indexed = list(enumerate(sha_order))
+    indexed.sort(key=lambda pair: (0, sha_commit_seq[pair[1]]) if pair[1] in sha_commit_seq else (1, pair[0]))
+    return [sha for _idx, sha in indexed]
+
+
+def _evaluate_stagnation_epoch(sha_order, sha_outcomes, sha_commit_seq, stagnation_repeat_arb):
+    """Evaluate same-point stagnation repeats inside the post-last-arbitration epoch (in commit order)."""
+    stagnation_repeat_count = 0
+    stagnation_latched = False
+    consec_fail_shas = []
+    prev_fail_refs = None
+    prev_fail_files = None
+    prev_fail_count = None
+    prev_fail_missing_meta = False
+
+    for sha in _ordered_shas(sha_order, sha_commit_seq):
+        rec = sha_outcomes.get(sha)
+        if not rec:
+            continue
+        if rec["has_fail"]:
+            consec_fail_shas.append(sha)
+            cur_refs = rec["fail_refs"]
+            cur_files = rec["fail_files"]
+            cur_missing = rec["fail_missing_refs_meta"] or (len(cur_refs) == 0)
+            cur_count = len(cur_refs)
+
+            if prev_fail_refs is not None:
+                same_ref_overlap = bool(cur_refs & prev_fail_refs)
+                same_file_stagnant = bool(cur_files & prev_fail_files) and (cur_count >= prev_fail_count)
+                if cur_missing or prev_fail_missing_meta or same_ref_overlap or same_file_stagnant:
+                    stagnation_repeat_count = 2 if stagnation_repeat_count == 0 else (stagnation_repeat_count + 1)
+                    if stagnation_repeat_count >= stagnation_repeat_arb:
+                        stagnation_latched = True
+                elif not stagnation_latched:
+                    stagnation_repeat_count = 0
+
+            prev_fail_refs = set(cur_refs)
+            prev_fail_files = set(cur_files)
+            prev_fail_count = cur_count
+            prev_fail_missing_meta = cur_missing
+        elif rec["has_pass"] or rec["has_review_pass"]:
+            if not stagnation_latched:
+                stagnation_repeat_count = 0
+                consec_fail_shas = []
+                prev_fail_refs = None
+                prev_fail_files = None
+                prev_fail_count = None
+                prev_fail_missing_meta = False
+
+    return stagnation_repeat_count, consec_fail_shas
+
+
+def _evaluate_non_converging_history(all_sha_order, all_sha_outcomes, sha_commit_seq, non_converging_fail_limit):
+    """Evaluate block-wide non-converging FAIL streak across arbitrations (in commit order)."""
+    non_converging_streak = 0
+    prev_fail_count = None
+    prev_fail_missing_meta = False
+    seen_fail_refs = set()
+
+    for sha in _ordered_shas(all_sha_order, sha_commit_seq):
+        rec = all_sha_outcomes.get(sha)
+        if not rec:
+            continue
+        if rec["has_fail"]:
+            cur_refs = rec["fail_refs"]
+            cur_missing = rec["fail_missing_refs_meta"] or (len(cur_refs) == 0)
+            cur_count = len(cur_refs)
+            returned_to_seen = bool(cur_refs & seen_fail_refs)
+
+            if prev_fail_count is not None:
+                is_converging = (
+                    (not cur_missing)
+                    and (not prev_fail_missing_meta)
+                    and (cur_count < prev_fail_count)
+                    and (not returned_to_seen)
+                )
+                if not is_converging:
+                    non_converging_streak = 2 if non_converging_streak == 0 else (non_converging_streak + 1)
+                elif non_converging_streak < non_converging_fail_limit:
+                    non_converging_streak = 0
+            elif returned_to_seen:
+                # First failing SHA after a clean PASS counts as 1 failing SHA (retaining historical recurrence evidence without double-counting).
+                non_converging_streak = max(non_converging_streak, 1)
+
+            prev_fail_count = cur_count
+            prev_fail_missing_meta = cur_missing
+            seen_fail_refs.update(cur_refs)
+        elif rec["has_pass"] or rec["has_review_pass"]:
+            if non_converging_streak < non_converging_fail_limit:
+                non_converging_streak = 0
+                prev_fail_count = None
+                prev_fail_missing_meta = False
+
+    return non_converging_streak
+
+
+def _ensure_epoch_sha(sha_order, sha_outcomes, sha):
+    rec = sha_outcomes.get(sha)
+    if rec is None:
+        rec = {
+            "has_fail": False,
+            "has_pass": False,
+            "has_review_pass": False,
+            "fail_refs": set(),
+            "fail_files": set(),
+            "fail_missing_refs_meta": False,
+        }
+        sha_outcomes[sha] = rec
+        sha_order.append(sha)
+    return rec
+
+
+def _record_fail_refs_into(rec, raw_refs):
+    rec["has_fail"] = True
+    if isinstance(raw_refs, list):
+        parsed_any = False
+        for item in raw_refs:
+            nf, nref = _normalize_file_line_ref(item)
+            if nf and nref:
+                rec["fail_files"].add(nf)
+                rec["fail_refs"].add(nref)
+                parsed_any = True
+        if not parsed_any:
+            rec["fail_missing_refs_meta"] = True
+    else:
+        rec["fail_missing_refs_meta"] = True
+
+
 def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0, family_fn=None):
-    """Compute unified round/commit/fail budget for `block_name` from audit_rows."""
+    """Compute progress-aware round/commit/stagnation budget for `block_name` from audit_rows."""
     fam_of = family_fn or _family_of_model
     caps = (policy or DEFAULT_POLICY).get("round_caps") or DEFAULT_POLICY["round_caps"]
-    base_eff_max = int(caps.get("effective_repair_max", 5))
-    bare_warn = int(caps.get("bare_commit_warn", 5))
-    base_bare_max = int(caps.get("bare_commit_max", 8))
-    consec_fail_arb = int(caps.get("consec_review_fail_arbitrate", 2))
-    cum_fail_stop = int(caps.get("cum_review_fail_stop", 3))
-    override_bonus = int(caps.get("override_once_bonus", 2))
+    soft_warn_rounds = int(caps.get("soft_warn_rounds", 5))
+    base_eff_max = int(caps.get("effective_repair_max", 12))
+    bare_warn = int(caps.get("bare_commit_warn", 10))
+    base_bare_max = int(caps.get("bare_commit_max", 18))
+    stagnation_repeat_arb = int(caps.get("stagnation_repeat_arbitrate", caps.get("consec_review_fail_arbitrate", 2)))
+    non_converging_fail_stop = int(caps.get("non_converging_fail_stop", 4))
+    consec_gate_fail_arb = int(caps.get("consec_gate_fail_arbitrate", 2))
+    override_bonus = int(caps.get("override_once_bonus", 4))
 
     event_commits = 0
     committed_shas = []
-    committed_sha_set = set()
+    sha_commit_seq = {}
     gated_or_reviewed_shas = set()
     post_override_shas = set()
+    writer_closed_shas = set()
     override_count = 0
 
     consec_gate_fails = 0
-    # Track reviewer FAIL/PASS per distinct SHA; once latched (>= consec_fail_arb), only valid independent isolated arbitrator unlocks!
-    consec_review_fail_shas = []
+    gate_arb_latched = False
+    # Track stagnation per arbitration epoch, and non-convergence continuously across the block (ordered by commit seq).
+    epoch_sha_order = []
+    epoch_sha_outcomes = {}
+    all_sha_order = []
+    all_sha_outcomes = {}
     cum_review_fail_shas = set()
     last_disputing_reviewer_models = []
     seen_writer_fams = set()
     seen_tw_fams = set()
-    uncommitted_writer_exits = 0
+    pending_ok_since_commit = 0
+    prior_uncommitted_writers = 0
 
     for _ev_file, _lineno, row in audit_rows:
         if row.get("block") != block_name:
             continue
         kind = row.get("event")
-        if kind == "note":
+        if kind == "new":
+            bsha = row.get("base_sha")
+            if bsha and bsha not in sha_commit_seq:
+                sha_commit_seq[bsha] = -1
+        elif kind == "note":
             if row.get("writer_model"):
                 seen_writer_fams.add(fam_of(row["writer_model"]))
             if row.get("test_writer_model"):
@@ -1561,10 +1923,19 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
             sha = row.get("sha")
             if sha:
                 committed_shas.append(sha)
-                committed_sha_set.add(sha)
+                if sha not in sha_commit_seq or sha_commit_seq[sha] < 0:
+                    sha_commit_seq[sha] = len(committed_shas) - 1
                 if override_count > 0:
                     post_override_shas.add(sha)
-            uncommitted_writer_exits = 0
+            # Only a non-coordinator_direct commit can retire a single pending changed writer since the prior commit;
+            # any surplus earlier attempts become permanent prior_uncommitted_writers and never grant future commit discounts.
+            if row.get("writer_mode") != "coordinator_direct" and pending_ok_since_commit > 0:
+                prior_uncommitted_writers += (pending_ok_since_commit - 1)
+                if sha:
+                    writer_closed_shas.add(sha)
+            else:
+                prior_uncommitted_writers += pending_ok_since_commit
+            pending_ok_since_commit = 0
         elif kind == "round_cap_override":
             override_count += 1
         elif kind == "gate":
@@ -1572,70 +1943,99 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
             if sha:
                 gated_or_reviewed_shas.add(sha)
             if row.get("verdict") == "pass":
-                consec_gate_fails = 0
+                if not gate_arb_latched:
+                    consec_gate_fails = 0
             else:
                 consec_gate_fails += 1
+                if consec_gate_fails >= consec_gate_fail_arb:
+                    gate_arb_latched = True
         elif kind == "exit":
             role = row.get("role")
-            is_v2 = bool(row.get("run_id") or row.get("schema_version", 1) >= 2)
             final_ok = (row.get("final_status", "ok" if row.get("rc") == 0 else "error") == "ok")
-            if role == "writer" and row.get("reason") not in ("quota", "network", "auth", "interrupted", "orphaned"):
-                uncommitted_writer_exits += 1
+            reason = row.get("reason")
+            if role == "writer" and reason not in _TRANSIENT_NON_BILLABLE_REASONS:
+                if final_ok and row.get("worktree_changed") is not False:
+                    pending_ok_since_commit += 1
+                else:
+                    prior_uncommitted_writers += 1
             elif role in ("reviewer", "grok-reviewer"):
                 sha = row.get("head_sha")
-                if sha:
+                if sha and final_ok and reason not in _TRANSIENT_NON_BILLABLE_REASONS:
                     gated_or_reviewed_shas.add(sha)
                 verdict = row.get("review_verdict")
                 if verdict == "FAIL" and sha and final_ok:
                     cum_review_fail_shas.add(sha)
-                    if sha not in consec_review_fail_shas:
-                        consec_review_fail_shas.append(sha)
+                    raw_refs = row.get("review_file_line_refs")
+                    _record_fail_refs_into(_ensure_epoch_sha(epoch_sha_order, epoch_sha_outcomes, sha), raw_refs)
+                    _record_fail_refs_into(_ensure_epoch_sha(all_sha_order, all_sha_outcomes, sha), raw_refs)
                     if row.get("model"):
                         last_disputing_reviewer_models.append(row.get("model"))
                 elif verdict == "PASS" and sha and final_ok:
-                    # Only clear non-latched streak; once >= consec_fail_arb, arbitration is latched!
-                    if len(consec_review_fail_shas) < consec_fail_arb:
-                        consec_review_fail_shas = []
+                    _ensure_epoch_sha(epoch_sha_order, epoch_sha_outcomes, sha)["has_pass"] = True
+                    _ensure_epoch_sha(all_sha_order, all_sha_outcomes, sha)["has_pass"] = True
             elif role == "arbitrator":
                 arb_fam = fam_of(row.get("model"))
                 disputing_fams = {fam_of(m) for m in last_disputing_reviewer_models}
                 excluded_now = (seen_writer_fams | seen_tw_fams | disputing_fams) - {"unknown"}
-                arb_ok = (row.get("arbitration_valid") is True) if is_v2 else bool(row.get("arbitration_valid", True))
-                indep_ok = (row.get("arbitrator_independent") is True and arb_fam != "unknown" and arb_fam not in excluded_now) if is_v2 else True
-                iso_ok = (row.get("isolation_verified") is True) if is_v2 else True
-                if final_ok and row.get("reason") in (None, "normal") and arb_ok and indep_ok and iso_ok:
+                arb_ok = (row.get("arbitration_valid") is True)
+                indep_ok = (
+                    row.get("arbitrator_independent") is True
+                    and arb_fam != "unknown"
+                    and arb_fam not in excluded_now
+                )
+                iso_ok = (row.get("isolation_verified") is True)
+                if final_ok and reason in (None, "normal") and arb_ok and indep_ok and iso_ok:
                     consec_gate_fails = 0
-                    consec_review_fail_shas = []
+                    gate_arb_latched = False
+                    epoch_sha_order = []
+                    epoch_sha_outcomes = {}
         elif kind == "review_pass":
             sha = row.get("sha")
             if sha:
                 gated_or_reviewed_shas.add(sha)
-            if len(consec_review_fail_shas) < consec_fail_arb:
-                consec_review_fail_shas = []
+                _ensure_epoch_sha(epoch_sha_order, epoch_sha_outcomes, sha)["has_review_pass"] = True
+                _ensure_epoch_sha(all_sha_order, all_sha_outcomes, sha)["has_review_pass"] = True
 
-    raw_commits = max(event_commits, int(git_commit_count or 0))
-    ungated_post_override = len(post_override_shas - gated_or_reviewed_shas)
-    effective_rounds_for_commit = len(gated_or_reviewed_shas) + ungated_post_override
-    effective_rounds = effective_rounds_for_commit + uncommitted_writer_exits
     effective_limit = base_eff_max + (override_bonus if override_count > 0 else 0)
     bare_limit = base_bare_max + (override_bonus if override_count > 0 else 0)
-    cum_fail_limit = cum_fail_stop + (override_bonus if override_count > 0 else 0)
+    non_converging_fail_limit = non_converging_fail_stop + (override_bonus if override_count > 0 else 0)
+
+    stagnation_repeat_count, consec_review_fail_shas = _evaluate_stagnation_epoch(
+        epoch_sha_order, epoch_sha_outcomes, sha_commit_seq, stagnation_repeat_arb
+    )
+    non_converging_streak = _evaluate_non_converging_history(
+        all_sha_order, all_sha_outcomes, sha_commit_seq, non_converging_fail_limit
+    )
+
+    raw_commits = max(event_commits, int(git_commit_count or 0))
+    accounted_shas = gated_or_reviewed_shas | post_override_shas | writer_closed_shas
+    surplus_pending_ok = max(0, pending_ok_since_commit - 1)
+    effective_rounds_for_commit = len(accounted_shas) + prior_uncommitted_writers + surplus_pending_ok
+    effective_rounds = len(accounted_shas) + prior_uncommitted_writers + pending_ok_since_commit
 
     return {
         "raw_commits": raw_commits,
         "committed_shas": committed_shas,
         "effective_rounds": effective_rounds,
         "effective_rounds_for_commit": effective_rounds_for_commit,
+        "soft_warn_rounds": soft_warn_rounds,
         "effective_limit": effective_limit,
         "bare_warn": bare_warn,
         "bare_limit": bare_limit,
         "override_count": override_count,
+        "override_bonus": override_bonus,
         "consec_gate_fails": consec_gate_fails,
-        "consec_review_fail_count": len(consec_review_fail_shas),
+        "consec_gate_fail_arbitrate": consec_gate_fail_arb,
+        "gate_arbitration_latched": gate_arb_latched,
+        "stagnation_repeat_count": stagnation_repeat_count,
+        "stagnation_repeat_arbitrate": stagnation_repeat_arb,
+        "non_converging_streak": non_converging_streak,
+        "non_converging_fail_limit": non_converging_fail_limit,
+        "consec_review_fail_count": stagnation_repeat_count,
         "consec_review_fail_shas": list(consec_review_fail_shas),
-        "consec_fail_arb": consec_fail_arb,
+        "consec_fail_arb": stagnation_repeat_arb,
         "cum_review_fail_count": len(cum_review_fail_shas),
-        "cum_review_fail_limit": cum_fail_limit,
+        "cum_review_fail_limit": non_converging_fail_limit,
         "disputing_reviewers": sorted(set(last_disputing_reviewer_models)),
     }
 

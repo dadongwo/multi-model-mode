@@ -1,11 +1,11 @@
 ---
 name: multi-model-mode
-description: 用户的默认多模型工程工作模式（v2.3，含原生 Codex 双轨、Orca 透屏、四家号池查询与 Swarm 联合编排规范）。处理开发、调试、架构设计、技术调研、代码审查或启用 @[plugin:swarm] 并行协作时，由当前主模型担任统筹，按账号额度（Gemini > GPT > Grok > Claude）与模型专长调度多模型分工协作，严格执行「写审异家、测试先红后绿、前置只读隔离、统一轮次熔断、脚本把关」。简单问答或单点小改直接完成。
+description: 用户的默认多模型工程工作模式（v2.4，含进度感知熔断、原生 Codex 双轨、Orca 透屏、四家号池查询与 Swarm 联合编排规范）。处理开发、调试、架构设计、技术调研、代码审查或启用 @[plugin:swarm] 并行协作时，由当前主模型担任统筹，按账号额度（Gemini > GPT > Grok > Claude）与模型专长调度多模型分工协作，严格执行「写审异家、测试先红后绿、前置只读隔离、进度感知熔断、脚本把关」。简单问答或单点小改直接完成。
 ---
 
-# 多模型协作模式（Multi-Model Mode v2.3 · Windows / macOS 跨平台版）
+# 多模型协作模式（Multi-Model Mode v2.4 · Windows / macOS 跨平台版）
 
-核心原则：**先对齐再开工、不做过度设计、按额度与专长派活、写测试/写代码/审代码跨家隔离、先写测试真跑红并冻结再写代码跑绿、Windows 只读盲审前置守卫、统一 5 轮/连挂 2 次仲裁/累计 3 次 FAIL 熔断、用 `mmm-block`（Windows 下 `mmm-block.cmd`）脚本做硬性把关**。
+核心原则：**先对齐再开工、不做过度设计、按额度与专长派活、写测试/写代码/审代码跨家隔离、先写测试真跑红并冻结再写代码跑绿、Windows 只读盲审前置守卫、进度感知熔断（5 轮软提醒 / 同点停滞 2 轮交仲裁 / 不收敛 4 轮硬停 / 12 轮安全硬顶）、用 `mmm-block`（Windows 下 `mmm-block.cmd`）脚本做硬性把关**。
 
 > 策略单一事实源：`config/models-policy.json`（四家路由优先级、角色默认思考档位、双轨看门狗超时、轮次熔断与动态仲裁候选）。
 
@@ -43,7 +43,7 @@ description: 用户的默认多模型工程工作模式（v2.3，含原生 Codex
   - `5` = 总时长超时（默认 `30 分钟`）
   - `6` = 进展停滞（`no_progress`，默认 `10 分钟`）或纯思考零工具空转（`thinking_runaway`，默认 `test-writer 6m` / `writer 8m` / `reviewer 10m`）
   - `7` = 认证/密钥缺失或失效（`auth`：`missing_api_key` / `invalid_api_key`，请核对 `~/.codex/auth.json` 中的 `agt_codex_*` 或 `MMM_CODEX_API_KEY`，**不计入修复轮数**）
-  - `8` = 网络抖动/断连或上游 502/503/504 瞬态故障（`network` / `upstream_transient`，连续 >=2 次自动打印冷却与候补建议，**不计入修复轮数**）
+  - `8` = 网络抖动/断连或上游 502/503/504 瞬态故障（`network` / `upstream_transient`，连续 >=2 次自动打印冷却与候补建议并附带 Grok/GPT 号池实时诊断，**不计入修复轮数**）
   - `9` = 隔离边界违规（`boundary_violation`，如 `pi_ro_guard.ts` 金丝雀缺失或越界路径访问）
   - `10` = `run --role test-writer` 零写入假成功拦截（`no_worktree_change` / `test_writer_zero_writes`，**不计入修复轮数**；确需纯只读分析可显式加 `--allow-no-write`；无 Git 工作树的 `exec` 不含退出码 `10`）
 
@@ -51,7 +51,7 @@ description: 用户的默认多模型工程工作模式（v2.3，含原生 Codex
 
 ---
 
-## 三、核心铁律（`mmm-block` v2.3 脚本与前置只读守卫强制执行）
+## 三、核心铁律（`mmm-block` v2.4 脚本与前置只读守卫强制执行）
 
 1. **Windows 真实只读隔离（不造假、不降级偷放行）**
    - **`pi` 只读角色（`reviewer` / `grok-reviewer` / `arbitrator`）**：强制从受信任绝对路径加载 `scripts/pi_ro_guard.ts`（`--offline --no-approve --no-extensions -e <abs>/pi_ro_guard.ts --tools read,grep,find,ls`），工作目录指向剥离全部符号链接/重解析点与禁区路径的**临时只读快照**，启动时校验 `MMM_RO_GUARD_ACTIVE nonce=<随机串> sha256=<哈希>` 金丝雀，退出后复核工具调用记录，全过才记 `isolation_verified=true`。
@@ -70,13 +70,15 @@ description: 用户的默认多模型工程工作模式（v2.3，含原生 Codex
    - **只读沙箱边界自动防呆**：所有只读角色派工（`run` 与 `exec`）自动在提示词顶部注入标准只读沙箱边界提醒（`run` 的脱敏快照还会附带顶层文件清单），从源头防止模型 `ls ..` 误触发越界；`project.json` 默认严格零容忍（可选配置 `"allow_soft_ls_probe": true` 仅对非高风险 `pi` 审查员放宽至最多 2 次已被 `pi_ro_guard.ts` 预拦截的纯祖先相对路径 `ls ..`）。
    - **结构化 `VERDICT: FAIL` 裁决（取消死板词表误杀）**：独立行 `VERDICT: FAIL`（自动剥离 Markdown 代码块引用防劫持）只需包含至少 1 处具体 `文件:行号`（兼容 `a.py:12` / `a.py：12` / `a.py:L12` / `a.py#L12` / `` `a.md` 第 12 行 `` / `a.py (line 12)`）及 >=20 折叠字符的实质缺陷说明即判有效 `FAIL`（并计入连续/累计 FAIL 熔断预算）；原「契约/不变量 + 运行期后果」提示模板仍保留在审查提示词中，并在审计日志记录 `review_evidence_grade`（`strong`/`structural`/`weak`）。缺少 `文件:行号` 或空话否定仍判 `INVALID`（`fail_missing_file_line` / `fail_body_too_short`）。
    - **同 SHA 防重掷骰子洗白**：凡同一 `head_sha` 出现过原始 `VERDICT: FAIL`（`raw_review_verdict=="FAIL"`，含旧日志 `review_verdict=="FAIL"`），`review-pass` 与 `merge`/`finish`/`done`（含合并提交第二父提交）均硬拒绝原地重跑刷 `PASS`——必须修改代码提交新 SHA，或先对同一 SHA 完成一次有效、独立家族、通过隔离验证的 `arbitrator` 仲裁解锁（注：当前仲裁解锁校验 `ARBITRATION:` 标记、家族独立性与只读隔离，不语义解析仲裁立场）。
-   - **R1 基线导航 & R2+ 增量聚焦审查**：R1 首审自动注入脱敏的 `base_sha..head_sha` 变更文件清单、基线 diff（触碰受保护路径时自动整段脱敏省略不中止审查）与宿主门禁摘要，并要求一次性列全全部阻塞项；R2+ 自动注入校验过 `out_sha256`（防同名 `--out` 覆盖污染）的同家族上轮 `FAIL` 报告与增量 diff。审查派工建议省略 `--out` 或使用带轮次/run_id 的独立文件名。
-5. **统一轮次熔断、孤儿回收与防无限返工闸门（覆盖 `writer` 与协调者直提交）**
-   - **有效修复上限 5 轮**：完成第 5 轮提交后仍可正常 `gate / review-pass / finish` 收尾，但禁止发起第 6 轮写入或提交；单块裸提交满 **5 次告警**、满 **8 次硬熔断**；因 `quota`、`auth`、`network`、`interrupted`、`orphaned` 中断的 `writer` 退出**不扣修复轮数**。
+   - **R1 基线导航 & R2+ 增量聚焦审查**：R1 首审自动注入脱敏的 `base_sha..head_sha` 变更文件清单、基线 diff（触碰受保护路径时自动整段脱敏省略不中止审查）与宿主门禁摘要，并明确要求区分 **`BLOCKING`**（生产可达缺陷/安全/不变量违规，须一次性列全）与 **`ADVISORY`**（非阻塞建议）；R2+ 自动注入校验过 `out_sha256`（防同名 `--out` 覆盖污染）的同家族上轮 `FAIL` 报告与增量 diff，规定新增 `BLOCKING` 缺陷必须提供**生产可达调用路径与代码证据**，理论/假设或未触及的旧代码建议一律归 `ADVISORY`（非阻塞）。审查派工建议省略 `--out` 或使用带轮次/run_id 的独立文件名。
+5. **进度感知熔断、孤儿回收与防死循环闸门（覆盖 `writer` 与协调者直提交，不误杀正常收敛修复）**
+   - **三层渐进式熔断（看「有没有在收敛」，不搞小死数频繁打断）**：
+     1. **软提醒不打断**：有效修复满 **5 轮**（或裸提交满 **10 次**）时，仅在 `stderr` 打印 `[软提醒]` 进度提示，只要仍在持续收敛就**自动继续推进**，绝不强行停机打扰用户。
+     2. **真卡死才交独立仲裁（同点停滞 2 轮 / 连续 2 次 `gate` 失败）**：脚本自动持久化每次审查 `FAIL` 的 `review_file_line_refs` 缺陷指纹并按 SHA 聚合多审查员裁决（同一 SHA 任一审查 `FAIL` 不受另一审查 `PASS` 覆盖）；仅当连续 **2 个修复 SHA 在同一 `文件:行号` 或同一文件未缩减缺陷数停滞**，或连续 **2 次 `gate` 失败** 时，才锁定并要求跑通一次有效独立隔离 `arbitrator`（支持 Plain 与 Markdown 包裹如 `**ARBITRATION: APPROVE**`、`> **ARBITRATION: REJECT**`、`## ARBITRATION: ...`、`` `ARBITRATION: ...` ``、`仲裁结论：...`，拒绝空结论与代码块内伪造标记；手工 `note` 无法解锁）。若问题持续向不同模块收敛递减（如 `3 -> 2 -> 1`），**不会**触发机械式仲裁！
+     3. **不收敛连败 4 轮硬停 & 高安全硬顶**：若连续 **4 个修复 SHA** 缺陷数未缩减或反复回潮至历史已见 `文件:行号`（`non_converging_streak >= 4`），或触及高安全防失控硬顶（**12 轮有效修复** / **18 次裸提交**），立即硬停向用户汇报拆块或拍板。
+   - **瞬态故障零扣轮**：因 `quota`、`auth`、`network`、`interrupted`、`orphaned` 失败的 `writer` **与 `reviewer`** 退出均**不计入有效修复轮数**。
    - **孤儿 `spawn` 预防与回收**：`run`/`exec` 异常中断时 `finally` 自动补写 `exit` 并收口 Orca 看板；历史被强杀遗留的死亡孤儿 `spawn` 会在 `status` 中只读提示，可执行 `mmm-block status --reap-orphans [块名]` 幂等回收。
-   - **连挂 2 次交独立仲裁**：同一块连续 **2 次 `gate` 失败** 或 **连续 2 个不同修复 SHA 被审查判 `FAIL`**（注意：`gate` 通过不会清空审查 `FAIL` 计数，手工 `note finding=opus-arbitrated` 也无法解锁！），必须跑通一次有效 `arbitrator`（正文含 `ARBITRATION:` 或 `仲裁结论：`）才能继续修复。
-   - **累计 3 个不同修复 SHA 判 `FAIL`**：硬停机并立刻向用户汇报拆块或拍板。
-   - **一次性续杯**：经用户明确批准后，可在 `run` / `commit` 加 `--override-round-cap --reason "<批准说明>"` 扩展 `+2` 轮（单块最多使用 1 次，严禁无限续杯）。
+   - **一次性续杯**：经用户明确批准后，可在 `run` / `commit` 加 `--override-round-cap --reason "<批准说明>"` 扩展 `+4` 轮（有效修复 `12 -> 16`、裸提交 `18 -> 22`、不收敛上限 `4 -> 8`；单块最多使用 1 次，严禁无限续杯）。
 
 ---
 
@@ -85,7 +87,7 @@ description: 用户的默认多模型工程工作模式（v2.3，含原生 Codex
 1. **随时看全貌（`status`）**：开工、断点续传或排查卡点前先跑 `mmm-block.cmd status [块名]`，一眼看清锁持有者、轮次预算、冻结/修订状态、门禁与盲审缺口、可用独立仲裁者及下一步可执行命令。
 2. **首次接入与持锁建块（`init` / `lock` + `new`）**：`init` 一键配目录/钩子/基线；`lock <协调者>` 持锁；`new <块> --branch <分支> --base integration [--risk normal|high]` 建独立工作树（自动记录不可变 `base_sha`）。
 3. **测试先红后冻结（`test-writer` + `red-check` + `freeze-tests` / `no-tdd`）**：Grok 4.7（默认 `medium`）写测 → `red-check` 验证真跑红 → `freeze-tests` 锁定（块内补测走 `amend-tests` + `red-check --verify-red-on <旧SHA>` + `freeze-tests`）。
-4. **实现与提交（`writer` + `commit`）**：后端派 `gpt-6.2-sol`，前端派 `gemini-4-neon` 或 `gpt-6.1-terra`；统一走 `commit` 提交（受 5/8 轮次熔断与冻结测试全量检查约束）。
+4. **实现与提交（`writer` + `commit`）**：后端派 `gpt-6.2-sol`，前端派 `gemini-4-neon` 或 `gpt-6.1-terra`；统一走 `commit` 提交（受进度感知熔断：5 轮软提醒 / 同点停滞 2 轮交仲裁 / 不收敛 4 轮硬停 / 12 轮与 18 次安全硬顶，及冻结测试全量检查约束）。
 5. **门禁 + 强隔离异家盲审 + 一键收尾（`gate` + `reviewer` + `review-pass` + `finish`）**：先 `gate --full` → 派强隔离 `reviewer`（输出 `VERDICT: PASS` 或结构化 `VERDICT: FAIL`，硬性要求至少 1 处精确 `文件:行号` 与 >=20 折叠字符实质缺陷说明，并推荐补齐契约/不变量与运行期后果三要素）→ `review-pass` 核验登记 → `finish [--ff-main]` 原子合入与失败自动回滚。
 
 ---

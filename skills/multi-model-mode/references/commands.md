@@ -1,4 +1,4 @@
-# 调用命令、把关脚本与在用模型清单（v2.3 · Windows PowerShell & Bash 对照）
+# 调用命令、把关脚本与在用模型清单（v2.4 · Windows PowerShell & Bash 对照）
 
 ## 一、环境变量与各家额度查询（Quota & Readiness Check）
 
@@ -138,7 +138,7 @@ $env:MMM_COORD_OWNER = "main-coord"
   --prompt-file <coordDir>\blocks\<block>\work\TASK.md `
   --out <coordDir>\blocks\<block>\work\OUT.md
 
-# 连挂 2 次 gate 或连续 2 个 SHA 审查 FAIL 时，按 status 推荐的独立可用仲裁者跑仲裁（报告须含 ARBITRATION: 或 仲裁结论：）：
+# 连挂 2 次 gate 或连续 2 个修复 SHA 同点停滞被判 FAIL 时，按 status 推荐的独立可用仲裁者跑仲裁（报告须含非空 ARBITRATION: 或 仲裁结论：，兼容 Markdown 加粗/引用/标题包裹）：
 & $MMM run <block> `
   --role arbitrator --model gpt-6.2-astra `
   --prompt-file <coordDir>\blocks\<block>\work\ARBITRATE.md `
@@ -147,12 +147,12 @@ $env:MMM_COORD_OWNER = "main-coord"
 
 ### 6. 提交、门槛、异家盲审登记与一键收尾
 ```powershell
-# 1) 核对 TDD/豁免、未处于 amend-tests 窗口、轮次/提交/FAIL 预算、allowed.txt 及全部 test_globs 冻结哈希后提交：
+# 1) 核对 TDD/豁免、未处于 amend-tests 窗口、进度感知熔断预算（5 轮软提醒 / 同点停滞 2 轮仲裁 / 不收敛 4 轮硬停 / 12 轮与 18 次安全硬顶）、allowed.txt 及全部 test_globs 冻结哈希后提交：
 & $MMM commit <block> `
   -m "<块名>: <简明说明>" --author "coordinator <coord@local>"
 
-# [用户批准一次性续杯 +2 轮，单块最多 1 次]：
-& $MMM commit <block> --override-round-cap --reason "用户批准最后 2 轮收尾" `
+# [用户批准一次性续杯 +4 轮（有效 12->16 / 裸提交 18->22 / 不收敛 4->8），单块最多 1 次]：
+& $MMM commit <block> --override-round-cap --reason "用户批准最后 4 轮收尾" `
   -m "<块名>: 修复最后阻塞项" --author "coordinator <coord@local>"
 
 # 2) 在干净 git archive 副本中跑全套门禁：
@@ -209,7 +209,7 @@ $env:MMM_COORD_OWNER = "main-coord"
 | `5` | `timeout` | 超过 `--minutes` 总时长上限 | 是 |
 | `6` | `no_progress` / `thinking_runaway` | 超过 `--idle` 无进展，或纯思考零工具超过 `--max-think-min` | 是 |
 | `7` | `auth`（`missing_api_key` / `invalid_api_key`） | Cockpit Tools 密钥缺失或 401 失效（检查 `~/.codex/auth.json` 的 `agt_codex_*` 或 `MMM_CODEX_API_KEY`） | **否** |
-| `8` | `network`（含 502/503/504 `upstream_transient`） | 网络断连或上游瞬态故障，连续 >=2 次自动打印冷却与候补建议 | **否** |
+| `8` | `network`（含 502/503/504 `upstream_transient`） | 网络断连或上游瞬态故障，连续 >=2 次自动打印冷却、候补建议及号池实时诊断 | **否** |
 | `9` | `boundary_violation` | 只读守卫金丝雀缺失、工具越权或路径逃逸 | 视角色（立即核查） |
 | `10` | `no_worktree_change`（`test_writer_zero_writes`） | 仅 `run --role test-writer` 零写入假成功拦截（确需纯只读分析可加 `--allow-no-write`；`exec` 无此码） | **否** |
 

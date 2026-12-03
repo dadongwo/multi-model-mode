@@ -85,11 +85,13 @@
     }
   },
   "round_caps": {
-    "effective_repair_max": 5,
-    "bare_commit_warn": 5,
-    "bare_commit_max": 8,
-    "consec_review_fail_arbitrate": 2,
-    "cum_review_fail_stop": 3,
-    "override_once_bonus": 2
+    "soft_warn_rounds": 5,
+    "effective_repair_max": 12,
+    "bare_commit_warn": 10,
+    "bare_commit_max": 18,
+    "stagnation_repeat_arbitrate": 2,
+    "non_converging_fail_stop": 4,
+    "consec_gate_fail_arbitrate": 2,
+    "override_once_bonus": 4
   }
 }

@@ -1,4 +1,4 @@
-# Multi-Model Mode (`v2.3.0`)
+# Multi-Model Mode (`v2.4.0`)
 
 跨平台（Windows / macOS / Linux）多模型工程协作框架与把关脚本，配合 Antigravity (`agy`)、原生 Codex CLI (`codex`)、Pi (`pi`)、Orca 桌面端及原生 Swarm 看板使用，强制落实：
 
@@ -7,9 +7,9 @@
 - **测写异家、写审异家、高风险四家强隔离双审**：防止同家自写自审；高风险块严禁 `--self-review`，Windows 下明确要求四家全强隔离双审组合（凑不齐即硬停汇报，绝不降级单审）。
 - **先红后绿 + 冻结闭环 + 零写入防空转 + 受控块内补测**：先写测试真实跑红并冻结 SHA256；`test-writer` 零写入假成功拦截（退出码 `10`）；支持 `amend-tests` + `red-check --verify-red-on <旧SHA>` 在隔离快照上合规补测并作废旧审查票。
 - **Windows 真实前置只读隔离与 `exec` 安全发布**：`pi` 只读角色强制挂 [pi_ro_guard.ts](skills/multi-model-mode/scripts/pi_ro_guard.ts) 前置路径/符号链接/NTFS 联接点拦截 + 脱敏只读快照 + 随机 `nonce` / SHA256 启动金丝雀（缺失即退码 `9`）；`mmm-block exec` 全平台拒绝无守卫 `agy`、硬拒 `$HOME` 及其祖先目录、白名单仅放行 `--cwd` 与独立单次 prompt 子目录，覆写 `--out` 前先绑定目录再加目录级发布锁并自动备份至 `bak/`（POSIX `dir_fd` 原子重命名 / Windows 非可删内核目录句柄防改名替换）。
-- **严格盲审凭据 + 同 SHA 防洗白 + R1/R2 增量聚焦注入**：结构化 `VERDICT: FAIL` 支持含路径的无后缀脚本引用（如 `scripts/mmm-block:6603`）并自动剥离 URL 误匹配；同 SHA 出现过 `FAIL` 禁止原地重跑刷 `PASS`；R1 自动注入基线清单与脱敏 diff，R2+ 注入核验过哈希的同家族上轮报告。
+- **严格盲审凭据 + 同 SHA 防洗白 + R1/R2 阻塞/建议分级注入**：结构化 `VERDICT: FAIL` 自动持久化 `review_file_line_refs` 缺陷指纹（支持无后缀脚本路径如 `scripts/mmm-block:6603` 并剥离 URL 误匹配）；同 SHA 出现过 `FAIL` 禁止原地重跑刷 `PASS`；R1 自动注入基线清单、脱敏 diff 与 `BLOCKING` / `ADVISORY` 分级要求，R2+ 注入核验过哈希的同家族上轮报告，要求新增 `BLOCKING` 必须具备生产可达证据、理论假设归 `ADVISORY`。
 - **Orca 实时透屏看板（双通道协同）**：开着 Orca 桌面端时自动将脱敏后的白名单过程事件实时投屏到 `MMM Live` 单窗格（完全 fail-open，绝不影响退出码或隔离边界）。
-- **统一轮次熔断与结构化退出码**：覆盖 `writer`、协调者直提交与裸提交——有效修复上限 5 轮、裸提交 5 告警 / 8 硬顶；连续 2 个 SHA `FAIL` 强制独立仲裁，累计 3 次硬停；完整结构化退出码 `4`（限流）/ `5`（超时）/ `6`（停滞或纯思考空转）/ `7`（认证密钥缺失或失效）/ `8`（网络抖动）/ `9`（隔离越界）/ `10`（`test-writer` 零写入拦截）。
+- **进度感知熔断与结构化退出码**：取消低阈值小死数打断，改为看「是否仍在收敛」——有效修复 **5 轮软提醒**不打断、**12 轮安全硬顶**（裸提交 **10 软提醒 / 18 硬顶**）；仅当连续 **2 个 SHA 同点停滞** 或连续 **2 次 `gate` 失败** 才交独立仲裁（兼容 Markdown 包裹 `ARBITRATION:` 标记）；连续 **4 个 SHA 不收敛或回潮** 触发硬停机；`writer` 与 `reviewer` 瞬态错误（`4`/`7`/`8`）均零扣轮，连续 `>=2` 次瞬态失败自动附带号池实时诊断；一次性 `--override-round-cap` 扩展 `+4` 轮（单块限 1 次）。
 
 ---
 
@@ -19,27 +19,28 @@
 multi-model-mode/
 ├── skills/
 │   └── multi-model-mode/           # Antigravity Skill 本体（安装到 ~/.gemini/config/skills/multi-model-mode）
-│       ├── SKILL.md                # 核心协作协议（v2.3）
+│       ├── SKILL.md                # 核心协作协议（v2.4）
 │       ├── agents/openai.yaml      # 元数据声明
-│       ├── config/models-policy.json # 四家路由、Codex 网关、默认思考档、看门狗与熔断策略
+│       ├── config/models-policy.json # 四家路由、Codex 网关、默认思考档、看门狗与进度感知熔断策略
 │       ├── references/commands.md  # Windows PowerShell & Bash 完整命令参考
 │       ├── scripts/
 │       │   ├── mmm-block           # 主控把关脚本（Python 3）
 │       │   ├── mmm-block.cmd       # Windows 包装入口
-│       │   ├── mmm_v2.py           # 核心模块（策略、流解析、Codex 网关、快照、看门狗、预算、仲裁）
-│       │   ├── mmm_quota.py        # 统一四家额度与号池只读查询模块（agy + Cockpit + sub2api）
+│       │   ├── mmm_v2.py           # 核心模块（策略、流解析、Codex 网关、快照、看门狗、进度感知预算、仲裁）
+│       │   ├── mmm_quota.py        # 统一四家额度与号池只读查询及冷却诊断模块（agy + Cockpit + sub2api）
 │       │   ├── mmm_orca.py         # Orca Live-UI 实时透屏桥接模块（fail-open）
 │       │   ├── mmm_live_view.py    # Orca 终端透屏渲染器
 │       │   ├── mmm_retire.py       # 测试退役 / XPASS 核验模块
 │       │   ├── pi_ro_guard.ts      # Pi 前置只读路径 / 联接点 / 工具守卫扩展
 │       │   ├── hooks/              # Git 守卫钩子（mmm-hook / reference-transaction）
-│       │   └── tests/              # 211 条标准库离线回归测试（6 个测试套件）
+│       │   └── tests/              # 248 条标准库离线回归测试（7 个测试套件）
 │       │       ├── test_mmm_block.py
 │       │       ├── test_mmm_orca_and_exec.py
 │       │       ├── test_mmm_p0p1_upgrade.py
 │       │       ├── test_mmm_codex_cockpit.py
 │       │       ├── test_mmm_polish_cleanup.py
-│       │       └── test_mmm_quota.py
+│       │       ├── test_mmm_quota.py
+│       │       └── test_mmm_v24_budget.py
 │       └── templates/              # BRIEF / HANDOFF / project.json 模板
 ├── rules/
 │   └── machine-safety.md           # 全局常驻安全禁令与任务分流规则（安装到 ~/.gemini/config/rules/machine-safety.md）
@@ -57,7 +58,7 @@ multi-model-mode/
 # 1. 安装到本机 Antigravity 目录（自动先备份旧版到 ~/Backups/，并同步安装 Git 守卫钩子）
 .\sync.ps1 install
 
-# 2. 运行全量 211 条标准库离线回归测试（仅需 Python 3.10+ 与 Node.js 22+）
+# 2. 运行全量 248 条标准库离线回归测试（仅需 Python 3.10+ 与 Node.js 22+）
 .\sync.ps1 test
 
 # 3. 本机调优 Skill 或规则后，反向拉回本仓库准备提交（自动做隐私/密钥扫描）
@@ -110,6 +111,13 @@ $env:MMM_COORD_OWNER = "main-coord"
 ---
 
 ## 更新日志
+
+### v2.4.0 (2026-12-03)
+- **进度感知防死循环熔断（取代小死数频繁打断）**：将 `models-policy.json` 与 `mmm_v2.DEFAULT_POLICY` 升级为三层渐进式熔断——有效修复 **5 轮软提醒**（仅 stderr 提示，收敛中自动续跑不打扰用户）、**12 轮安全硬顶**（裸提交 **10 软提醒 / 18 硬顶**）；仅当连续 **2 个修复 SHA 在同一 `文件:行号` 或同一文件未缩减缺陷停滞** 或连续 **2 次 `gate` 失败** 时触发独立仲裁，正常收敛修复（如缺陷数 `3 -> 2 -> 1`）不误杀；连续 **4 个 SHA 不收敛或回潮** 触发硬停机；一次性 `--override-round-cap` 扩展 `+4` 轮（单块仍严格限用 1 次）。
+- **审查缺陷指纹持久化与多审按 SHA 聚合修复**：`mmm-block run` 审查退出事件持久化 `review_file_line_refs`；`compute_block_budget()` 改为按 SHA 聚合所有有效审查结果（同一 SHA 上另一审查员 `PASS` 绝不覆盖同 SHA `FAIL`，彻底消除事件到达顺序敏感 Bug），且 `reviewer` 瞬态失败（`network`/`quota`/`auth`/`interrupted`/`orphaned`）不再虚耗有效修复轮数。
+- **修复 `ARBITRATION:` Markdown 包裹误拒 Bug**：`has_valid_arbitration_report()` 先剥离 fenced code blocks，再兼容 `**ARBITRATION: APPROVE**`、`> **ARBITRATION: REJECT**`、`## ARBITRATION: ...`、`` `ARBITRATION: ...` ``、`仲裁结论：...` 等真实模型输出格式，同时严拒空结论与代码块内伪造标记。
+- **强化 R1/R2+ 盲审口径防审查范围漂移**：R1 提示词明确要求显式拆分 `BLOCKING` 与 `ADVISORY` 并一次性列全阻塞项；R2+ 增量审查要求新增 `BLOCKING` 必须附带**生产可达调用路径与代码证据**，理论/假设性意见或未改动旧代码建议一律归 `ADVISORY`（非阻塞）。
+- **瞬态失败号池诊断增强**：新增 `mmm_quota.format_pool_cooldown_hint()`，连续 `>=2` 次 `quota`/`network` 瞬态退出时 fail-open 附加 Grok（可用数与最早解封本地时间）或 GPT 号池概览（测试/离线模式自动静默跳过）；非回环 `sub2api` 管理员请求强制要求 HTTPS（回环 HTTP 显式绕过环境代理防凭据泄露）；新增 `scripts/tests/test_mmm_v24_budget.py` 37 条回归测试（全量 248 条标准库离线回归测试全绿）。
 
 ### v2.3.0 (2026-12-03)
 - **原生 Codex CLI + Cockpit Tools 混合双轨**：GPT `writer` / `test-writer` 默认切换至原生 `codex`（隔离非 `%TEMP%` `CODEX_HOME`、`supports_websockets = false`、Windows `unelevated` 沙箱、`stdin` 传提示词，自动复用 `~/.codex/auth.json`），GPT 只读审查/仲裁硬锁在 `pi + pi_ro_guard.ts`；新增认证退出码 `7` 与 `MMM_GPT_WRITER_RUNNER=pi` 回切开关（60 条专项测试）。

@@ -23,7 +23,7 @@
   amend-tests <块> (--reason "<原因>" | --abort)   受控打开/撤销块内测试修订窗口（窗口打开期间禁止提交/审/合）
   no-tdd <块> --reason "<原因>"                    针对纯文档/纯重构/纯样式块登记受审计的 TDD 豁免（高风险块须带 --approved-direction）
   run <块> --role test-writer|writer|reviewer|arbitrator --model <id> --prompt-file <f> [--out <f>] [--minutes 30] [--idle 10] [--max-think-min N] [--override-round-cap --reason "..."]
-    Windows 下 pi 盲审启用前置拦截钩子 pi_ro_guard.ts + 无符号链接只读快照 + nonce 金丝雀；强制测写/写审异家与 5 轮/连挂 2 次仲裁/累计 3 次 FAIL 熔断
+    Windows 下 pi 盲审启用前置拦截钩子 pi_ro_guard.ts + 无符号链接只读快照 + nonce 金丝雀；强制测写/写审异家与进度感知熔断（5 轮软提醒 / 同点停滞 2 轮交仲裁 / 不收敛 4 轮硬停 / 12 轮安全硬顶）
   exec --role ... --model <id> --cwd <目录> --prompt-file <f> --out <f> [--audit-log <f>] [--minutes 30] [--idle 10] [--max-think-min N]
     无 Git 事务独立执行器（供 Swarm 桥接与受限仓库使用，自带错误码分类与只读守卫，严禁充当块 review-pass 凭据）
   quota [--json] [--no-agy] [--timeout 25]
@@ -1338,9 +1338,13 @@ def cmd_status(a):
         print("块：%s | 状态：%s | risk=%s" % (b, st, risk))
         print("协调者锁：%s" % owner_str)
         print("分支：%s | HEAD：%s" % (", ".join(brs) or "（未绑定）", head_sha[:12] if head_sha else "（无）"))
-        print("轮次与提交：有效修复轮 %d/%d | 裸提交 %d/%d | 连续审查FAIL=%d | 累计审查FAIL=%d/%d | 连续gate失败=%d" % (
-            bud["effective_rounds"], bud["effective_limit"], bud["raw_commits"], bud["bare_limit"],
-            bud["consec_review_fail_count"], bud["cum_review_fail_count"], bud["cum_review_fail_limit"], bud["consec_gate_fails"]))
+        print("轮次与提交：有效修复轮 %d/%d（软提醒 %d） | 裸提交 %d/%d | 同点停滞=%d/%d | 不收敛连败=%d/%d | 累计审查FAIL=%d | 连续gate失败=%d/%d" % (
+            bud["effective_rounds"], bud["effective_limit"], bud["soft_warn_rounds"],
+            bud["raw_commits"], bud["bare_limit"],
+            bud["stagnation_repeat_count"], bud["stagnation_repeat_arbitrate"],
+            bud["non_converging_streak"], bud["non_converging_fail_limit"],
+            bud["cum_review_fail_count"],
+            bud["consec_gate_fails"], bud["consec_gate_fail_arbitrate"]))
         print("测试冻结：%s（version=%s, digest=%s, 补测窗口=%s）" % (
             "已冻结" if has_frozen_tests(b) else ("已豁免no-tdd" if has_no_tdd(b) else "未冻结"),
             fmeta.get("version", 1 if has_frozen_tests(b) else 0),
@@ -1356,12 +1360,14 @@ def cmd_status(a):
             print("动态仲裁候选：%s（已排除家族：%s）" % (arb_model, sorted(arb_excl)))
         else:
             print("动态仲裁候选：独立仲裁家族不足（已排除/不可用家族：%s），需停机向用户汇报" % sorted(arb_excl))
-        # Recommend exact next command
+        # Recommend exact next command (hard stops before arbitration; round-limit allows closing current HEAD)
         if amend_open:
             nxt = "mmm-block red-check %s -- <测试命令> && mmm-block freeze-tests %s" % (b, b)
         elif tprob:
             nxt = "mmm-block red-check %s -- <测试命令> （或 mmm-block no-tdd %s --reason \"...\"）" % (b, b)
-        elif bud["consec_review_fail_count"] >= bud["consec_fail_arb"] or bud["consec_gate_fails"] >= 2:
+        elif bud["non_converging_streak"] >= bud["non_converging_fail_limit"] or bud["raw_commits"] > bud["bare_limit"] or bud["effective_rounds_for_commit"] > bud["effective_limit"]:
+            nxt = "已触及不收敛/安全硬顶，请先向用户汇报拆块，或经批准后一次性加 --override-round-cap --reason \"...\""
+        elif bud["stagnation_repeat_count"] >= bud["stagnation_repeat_arbitrate"] or bud["consec_gate_fails"] >= bud["consec_gate_fail_arbitrate"]:
             if arb_model:
                 nxt = "mmm-block run %s --role arbitrator --model %s --prompt-file <ARBITRATE.md>" % (b, arb_model)
             else:
@@ -1372,6 +1378,8 @@ def cmd_status(a):
             nxt = "mmm-block review-pass %s %s --model <异家模型> --file <报告>" % (b, head_sha[:12])
         elif head_sha:
             nxt = "mmm-block finish %s %s" % (b, head_sha[:12])
+        elif bud["effective_rounds"] >= bud["effective_limit"] or bud["raw_commits"] >= bud["bare_limit"]:
+            nxt = "已触及写入/提交安全硬顶，请先向用户汇报拆块，或经批准后一次性加 --override-round-cap --reason \"...\""
         else:
             nxt = "mmm-block commit %s -m \"<说明>\" --author \"coordinator <coord@local>\"" % b
         print("下一步建议：%s" % nxt)
@@ -1874,6 +1882,31 @@ def cmd_amend_tests(a):
     reason = _sanitize_single_line(o.reason)
     rec = {"block": b, "reason": reason, "prev_digest": current_frozen_digest(b), "opened_at": now()}
     _atomic_write_no_symlink(ap, (json.dumps(rec, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    if _IS_WIN:
+        try:
+            with _block_budget_flock(b):
+                live_owners = _win_read_live_frozen_owners(b)
+                still_held = {
+                    os.path.normcase(os.path.realpath(p))
+                    for info in live_owners.values()
+                    if isinstance(info, dict)
+                    for p in (info.get("files") or [])
+                    if isinstance(p, str)
+                }
+                br_am = branches_of(b)
+                wt_am = worktree_of(br_am[0]) if br_am else None
+                fp_am = os.path.join(block_dir(b), "frozen-tests.json")
+                if wt_am and os.path.isfile(fp_am):
+                    fmap_am = json.load(open(fp_am, encoding="utf-8")) or {}
+                    for rel_p in sorted(fmap_am.keys()):
+                        abs_f = os.path.join(os.path.realpath(wt_am), os.path.normpath(rel_p))
+                        if os.path.normcase(os.path.realpath(abs_f)) in still_held:
+                            continue
+                        if os.path.isfile(abs_f) and not os.path.islink(abs_f):
+                            try: os.chmod(abs_f, stat.S_IREAD | stat.S_IWRITE)
+                            except OSError: pass
+        except Exception:
+            pass
     with open(state_file(b), "a", encoding="utf-8") as f:
         f.write("tests_amend_open: reason=%s  [%s]\n" % (reason, now()))
     event("tests_amend_open", block=b, reason=reason, prev_digest=rec["prev_digest"])
@@ -2801,10 +2834,14 @@ def _append_r2_incremental_context(b, wt, head_sha, isolated_prompt, cfg, review
         "\n\n---\n## R2+ Incremental Review Context (auto-injected by mmm-block)\n",
         "- Previous FAIL commit: `%s`\n" % prev_sha[:12],
         "- Current candidate commit: `%s`\n" % head_sha[:12],
-        "- Scope: verify prior blocking items are resolved and check ONLY for regressions in the incremental diff below; do NOT block on style/naming nitpicks.\n",
+        "- Scope: verify prior `BLOCKING` items are resolved and check ONLY for regressions introduced by the incremental diff below.\n",
+        "- New `BLOCKING` rule: any new `BLOCKING` finding in R2+ MUST include concrete production-reachable evidence (新增 `BLOCKING` 缺陷必须提供生产可达的调用路径与代码证据，才可判 FAIL).\n",
+        "- `ADVISORY` rule: classify style/naming nitpicks, untouched legacy concerns, and theoretical/hypothetical edge cases as `ADVISORY` (non-blocking / 非阻塞理论建议，不得作为 FAIL 依据).\n",
     ]
     if prev_report_snippet:
         section.append("\n### Prior FAIL Report\n```markdown\n%s\n```\n" % prev_report_snippet.strip())
+    else:
+        section.append("- Note: prior verified FAIL report text was omitted (hash mismatch or unavailable); inspect the snapshot directly alongside the incremental diff below.\n")
     section.append("\n### Sanitized Incremental Diff (`%s..%s`)\n```diff\n%s\n```\n" % (prev_sha[:12], head_sha[:12], diff_txt.strip()))
     with open(isolated_prompt, "a", encoding="utf-8", newline="\n") as pf:
         pf.write("".join(section))
@@ -2841,7 +2878,8 @@ def _append_r1_baseline_context(b, wt, head_sha, isolated_prompt, cfg):
         section.append(
             "- Guidance: The diff below is navigation only (仅作导航) — your audit scope is the entire snapshot (整份快照).\n"
             "- Guidance: This read-only snapshot has no test runner; do NOT fail solely because you cannot re-run tests (勿仅因无法重跑测试而判 FAIL) when host gate results are shown above.\n"
-            "- Guidance: List ALL blocking defects in one pass (请一次性列全所有阻塞缺陷); do not stop after the first 1–2 findings.\n"
+            "- Guidance: Classify findings explicitly into `BLOCKING` (production-reachable bugs, security/data-loss/invariant violations) vs `ADVISORY` (non-blocking polish, theoretical edge cases, or out-of-scope suggestions).\n"
+            "- Guidance: List ALL `BLOCKING` defects in one pass (请一次性列全所有阻塞缺陷，并将非阻塞建议归入 `ADVISORY`); do not stop after the first 1–2 findings.\n"
         )
         # Check changed files and build sanitized diff (omit entire diff+manifest if protected paths are touched!)
         raw_ns = subprocess.check_output(["git", "diff", "--name-status", "-z", base_sha, head_sha], cwd=wt)
@@ -3019,54 +3057,228 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
     else:
         die("不支持的模型家族：%s（仅支持 gpt-* / grok-* / gemini-* / claude-*）" % model)
 
-def enforce_block_budget(b, override=False, reason=None, action_label="派工/提交", is_commit=False):
-    """统一轮次熔断与防无限返工闸门（覆盖 writer 派工、协调者直提交、连续审查 FAIL、累计审查 FAIL 与裸提交硬顶）。"""
+@contextlib.contextmanager
+def _block_budget_flock(b):
+    """Per-block exclusive flock serializing writer admission, override recording, and budget checks."""
+    bd = block_dir(b)
+    os.makedirs(bd, exist_ok=True)
+    flk_p = os.path.join(bd, ".budget.flock")
+    if os.path.islink(flk_p):
+        die("拒绝使用符号链接预算锁文件：%s" % flk_p)
+    fd = os.open(flk_p, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
+    try:
+        _flock(fd, LOCK_EX)
+        yield
+    finally:
+        try:
+            _flock(fd, LOCK_UN)
+        except OSError:
+            pass
+        _close_lock_fd(fd)
+
+
+def _win_frozen_lock_path(b):
+    return os.path.join(block_dir(b), ".win-frozen-locks.json")
+
+
+def _win_read_live_frozen_owners(b):
+    lp = _win_frozen_lock_path(b)
+    if not os.path.isfile(lp) or os.path.islink(lp):
+        return {}
+    try:
+        raw = json.load(open(lp, encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    alive = {}
+    for rid, info in raw.items():
+        if not isinstance(info, dict):
+            continue
+        sup_alive = _is_pid_still_running(info.get("pid"), info.get("ct"))
+        child_alive = _is_pid_still_running(info.get("child_pid"), info.get("child_ct")) if info.get("child_pid") else False
+        if sup_alive or child_alive:
+            alive[str(rid)] = info
+    return alive
+
+
+def _win_acquire_frozen_ro(b, wt, run_id, owner_pid, owner_ct):
+    """Under _block_budget_flock(b), set frozen tests read-only and register run_id as per-path owner."""
+    if not _IS_WIN:
+        return []
+    fp_frz = os.path.join(block_dir(b), "frozen-tests.json")
+    if not os.path.isfile(fp_frz):
+        return []
+    locked = []
+    try:
+        with open(fp_frz, encoding="utf-8") as ff_frz:
+            fmap_frz = json.load(ff_frz) or {}
+        for rel_p in sorted(fmap_frz.keys()):
+            abs_f = os.path.join(os.path.realpath(wt), os.path.normpath(rel_p))
+            if os.path.isfile(abs_f) and not os.path.islink(abs_f):
+                os.chmod(abs_f, stat.S_IREAD)
+                locked.append(abs_f)
+        if locked:
+            owners = _win_read_live_frozen_owners(b)
+            owners[str(run_id)] = {
+                "pid": int(owner_pid), "ct": owner_ct,
+                "child_pid": None, "child_ct": None,
+                "files": list(locked),
+            }
+            _atomic_write_no_symlink(_win_frozen_lock_path(b), (json.dumps(owners, ensure_ascii=False) + "\n").encode("utf-8"))
+    except Exception:
+        pass
+    return locked
+
+
+def _win_update_frozen_owner_child(b, run_id, child_pid, child_ct):
+    """Under _block_budget_flock(b), attach spawned child PID/creation-time to run_id's lock record."""
+    if not _IS_WIN or not child_pid:
+        return
+    try:
+        owners = _win_read_live_frozen_owners(b)
+        rec = owners.get(str(run_id))
+        if isinstance(rec, dict):
+            rec["child_pid"] = int(child_pid)
+            rec["child_ct"] = child_ct
+            _atomic_write_no_symlink(_win_frozen_lock_path(b), (json.dumps(owners, ensure_ascii=False) + "\n").encode("utf-8"))
+    except Exception:
+        pass
+
+
+def _win_release_frozen_ro(b, run_id, fallback_files=None):
+    """Under _block_budget_flock(b), drop run_id ownership and restore write permission per-path for every path no remaining live owner holds."""
+    if not _IS_WIN:
+        return
+    try:
+        with _block_budget_flock(b):
+            owners = _win_read_live_frozen_owners(b)
+            mine = owners.pop(str(run_id), None)
+            lp = _win_frozen_lock_path(b)
+            if owners:
+                _atomic_write_no_symlink(lp, (json.dumps(owners, ensure_ascii=False) + "\n").encode("utf-8"))
+            elif os.path.isfile(lp) and not os.path.islink(lp):
+                try: os.unlink(lp)
+                except OSError: pass
+            still_held = {
+                os.path.normcase(os.path.realpath(p))
+                for info in owners.values()
+                if isinstance(info, dict)
+                for p in (info.get("files") or [])
+                if isinstance(p, str)
+            }
+            targets = set(fallback_files or [])
+            if isinstance(mine, dict) and isinstance(mine.get("files"), list):
+                targets.update(mine["files"])
+            for abs_f in sorted(targets):
+                if os.path.normcase(os.path.realpath(abs_f)) in still_held:
+                    continue
+                try:
+                    if os.path.isfile(abs_f) and not os.path.islink(abs_f):
+                        os.chmod(abs_f, stat.S_IREAD | stat.S_IWRITE)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+def _count_live_writer_spawns(rows, block, exclude_run_id=None):
+    """Count currently live in-flight writer spawns for `block` (no exit yet and PID still alive)."""
+    exited = set()
+    spawns = []
+    for _ef, _ln, row in rows:
+        if row.get("source") == "standalone_exec" or row.get("block") != block:
+            continue
+        ev = row.get("event")
+        rid = row.get("run_id")
+        if not rid:
+            continue
+        if ev == "exit":
+            exited.add(rid)
+        elif ev == "spawn" and row.get("role") == "writer":
+            spawns.append(row)
+    live = 0
+    seen = set()
+    for sp in spawns:
+        rid = sp["run_id"]
+        if rid in exited or rid in seen or (exclude_run_id and rid == exclude_run_id):
+            continue
+        seen.add(rid)
+        alive = False
+        for pval, ckey in ((sp.get("pgid"), "pgid_create_time"), (sp.get("parent_pid"), "parent_create_time")):
+            try:
+                pi = int(pval)
+            except (TypeError, ValueError):
+                pi = 0
+            if pi > 0 and _is_pid_still_running(pi, sp.get(ckey)):
+                alive = True
+                break
+        if alive:
+            live += 1
+    return live
+
+
+def enforce_block_budget(b, override=False, reason=None, action_label="派工/提交", is_commit=False, dry_run=False):
+    """进度感知轮次熔断与防无限返工闸门（软提醒 + 同点停滞仲裁 + 不收敛硬停 + 高安全硬顶）。"""
     rows = _read_audit_events()
     git_cnt = _block_git_commit_count(b)
     bud = v2_mod.compute_block_budget(b, rows, MODELS_POLICY, git_commit_count=git_cnt, family_fn=model_family)
+    bonus = bud["override_bonus"]
     if override:
         if not reason or len(_sanitize_single_line(reason)) < 6:
             die("使用 --override-round-cap 必须同时传 --reason \"<不少于6字的用户批准说明>\"！")
         if bud["override_count"] >= 1:
-            die("拒绝续杯：块 %s 已使用过一次 --override-round-cap（+2 轮），严禁无限续杯！请拆块或重新建块。" % b)
-        rsn = _sanitize_single_line(reason)
-        event("round_cap_override", block=b, reason=rsn,
-              prev_effective_rounds=bud["effective_rounds"], prev_raw_commits=bud["raw_commits"])
-        rows = _read_audit_events()
-        bud = v2_mod.compute_block_budget(b, rows, MODELS_POLICY, git_commit_count=git_cnt, family_fn=model_family)
+            die("拒绝续杯：块 %s 已使用过一次 --override-round-cap（+%d 轮），严禁无限续杯！请拆块或重新建块。" % (b, bonus))
+        if dry_run:
+            # Simulate the single-use override in memory without mutating events.jsonl during preview/dry-run.
+            sim_rows = list(rows) + [("dry-run", 0, {"event": "round_cap_override", "block": b, "schema_version": 2})]
+            bud = v2_mod.compute_block_budget(b, sim_rows, MODELS_POLICY, git_commit_count=git_cnt, family_fn=model_family)
+        else:
+            rsn = _sanitize_single_line(reason)
+            event("round_cap_override", block=b, reason=rsn,
+                  prev_effective_rounds=bud["effective_rounds"], prev_raw_commits=bud["raw_commits"])
+            rows = _read_audit_events()
+            bud = v2_mod.compute_block_budget(b, rows, MODELS_POLICY, git_commit_count=git_cnt, family_fn=model_family)
 
-    if bud["consec_gate_fails"] >= 2:
+    if bud["consec_gate_fails"] >= bud["consec_gate_fail_arbitrate"]:
         risk, writers, tws, _revs = _read_validated_block_security(b)
         arb, excl = v2_mod.select_arbitrator(writers, tws, bud["disputing_reviewers"], model_family, MODELS_POLICY)
         hint = ("mmm-block run %s --role arbitrator --model %s ..." % (b, arb)) if arb else ("独立仲裁家族不足（已排除 %s），请立即停下向用户汇报" % sorted(excl))
-        die("触发『连挂 2 次 gate 交仲裁』铁律：块 %s 连续 %d 次 gate 失败！请先完成有效仲裁（%s），禁止继续 %s。" % (b, bud["consec_gate_fails"], hint, action_label))
+        die("触发『连挂 %d 次 gate 交仲裁』铁律：块 %s 连续 %d 次 gate 失败！请先完成有效仲裁（%s），禁止继续 %s。" % (
+            bud["consec_gate_fail_arbitrate"], b, bud["consec_gate_fails"], hint, action_label))
 
-    if bud["consec_review_fail_count"] >= bud["consec_fail_arb"]:
+    if bud["stagnation_repeat_count"] >= bud["stagnation_repeat_arbitrate"]:
         risk, writers, tws, _revs = _read_validated_block_security(b)
         arb, excl = v2_mod.select_arbitrator(writers, tws, bud["disputing_reviewers"], model_family, MODELS_POLICY)
         hint = ("mmm-block run %s --role arbitrator --model %s ..." % (b, arb)) if arb else ("独立仲裁家族不足（已排除 %s），请立即停下向用户汇报" % sorted(excl))
-        die("触发『连续 2 轮审查驳回交仲裁』铁律：块 %s 已有连续 %d 个修复 SHA 被审查判 FAIL！请先跑独立仲裁（%s），纯文本 note 无法解锁。" % (b, bud["consec_review_fail_count"], hint))
+        die("触发『同点停滞连续 %d 轮交仲裁』铁律：块 %s 已有连续 %d 个修复 SHA 在同一问题点停滞被审查判 FAIL！请先跑独立仲裁（%s），纯文本 note 无法解锁。" % (
+            bud["stagnation_repeat_arbitrate"], b, bud["stagnation_repeat_count"], hint))
 
-    if bud["cum_review_fail_count"] >= bud["cum_review_fail_limit"]:
-        die("触发『累计 %d 轮审查驳回硬停机』铁律：块 %s 已有 %d 个不同修复 SHA 被驳回！请立即停下向用户汇报拆块或拍板（用户明确批准后最多可一次性加 --override-round-cap --reason 扩展 +2 轮）。" % (
-            bud["cum_review_fail_limit"], b, bud["cum_review_fail_count"]))
+    if bud["non_converging_streak"] >= bud["non_converging_fail_limit"]:
+        die("触发『连续 %d 轮审查不收敛硬停机』铁律：块 %s 已有连续 %d 个修复 SHA 缺陷数未收敛或反复回潮！请立即停下向用户汇报拆块或拍板（用户明确批准后最多可一次性加 --override-round-cap --reason 扩展 +%d 轮）。" % (
+            bud["non_converging_fail_limit"], b, bud["non_converging_streak"], bonus))
 
-    eff_used = bud["effective_rounds_for_commit"] if is_commit else bud["effective_rounds"]
+    live_writers = 0 if is_commit else _count_live_writer_spawns(rows, b)
+    eff_used = bud["effective_rounds_for_commit"] if is_commit else (bud["effective_rounds"] + live_writers)
     if eff_used >= bud["effective_limit"]:
-        die("触发『%d 轮有效修复上限』铁律：块 %s 已完成 %d 轮有效修复仍未收尾（第 %d 轮本身仍可继续 commit/gate/review/finish，但禁止发起下一轮写入/提交）！请立即停下向用户汇报，或经批准后一次性使用 --override-round-cap --reason 扩展 +2 轮。" % (
-            bud["effective_limit"], b, eff_used, bud["effective_limit"]))
+        die("触发『%d 轮有效修复安全硬顶』铁律：块 %s 已完成 %d 轮有效修复仍未收尾（第 %d 轮本身仍可继续 commit/gate/review/finish，但禁止发起下一轮写入/提交）！请立即停下向用户汇报，或经批准后一次性使用 --override-round-cap --reason 扩展 +%d 轮。" % (
+            bud["effective_limit"], b, eff_used, bud["effective_limit"], bonus))
 
     if bud["raw_commits"] >= bud["bare_limit"]:
-        die("触发『单块 %d 次提交硬熔断』铁律：块 %s 已累计提交 %d 次！请停下向用户汇报或拆块。" % (
-            bud["bare_limit"], b, bud["raw_commits"]))
+        die("触发『单块 %d 次提交安全硬顶』铁律：块 %s 已累计提交 %d 次！请停下向用户汇报或拆块（用户明确批准后最多可一次性加 --override-round-cap --reason 扩展 +%d 次）。" % (
+            bud["bare_limit"], b, bud["raw_commits"], bonus))
 
-    if bud["raw_commits"] >= bud["bare_warn"]:
-        print("[告警] 块 %s 累计已提交 %d/%d 次（有效修复轮 %d/%d），请注意控制块粒度或考虑拆块。" % (
+    if eff_used >= bud["soft_warn_rounds"]:
+        print("[软提醒] 块 %s 已完成 %d/%d 轮有效修复（累计提交 %d/%d 次，不收敛连败 %d/%d），若仍持续收敛可继续推进，无需停机打断。" % (
+            b, eff_used, bud["effective_limit"], bud["raw_commits"], bud["bare_limit"],
+            bud["non_converging_streak"], bud["non_converging_fail_limit"]), file=sys.stderr)
+    elif bud["raw_commits"] >= bud["bare_warn"]:
+        print("[软提醒] 块 %s 累计已提交 %d/%d 次（有效修复轮 %d/%d），请注意控制块粒度或考虑拆块。" % (
             b, bud["raw_commits"], bud["bare_limit"], eff_used, bud["effective_limit"]), file=sys.stderr)
     return bud
 
-def check_attempt_and_arbitration_limits(b, override=False, reason=None):
-    return enforce_block_budget(b, override=override, reason=reason, action_label="派工 writer", is_commit=False)
+def check_attempt_and_arbitration_limits(b, override=False, reason=None, dry_run=False):
+    return enforce_block_budget(b, override=override, reason=reason, action_label="派工 writer", is_commit=False, dry_run=dry_run)
 
 def extract_pi_final_text(jsonl_path, out_path):
     last_text = ""
@@ -3143,6 +3355,15 @@ def _maybe_print_cooldown_advice(block, model, reason):
         if consec >= 2:
             print("冷却建议：%s 在块 %s 已连续 %d 次命中瞬态错误（%s），建议冷却 60s 或切换候补模型（%s）" % (
                 model, block, consec, reason, _fallback_models_hint(model)))
+            if not (os.environ.get("MMM_SKIP_QUOTA_HINT") or os.environ.get("MMM_PI_BIN") or os.environ.get("MMM_NO_WIN_REG_KEY")):
+                fam = model_family(model)
+                pool_hint = ""
+                if fam == "grok":
+                    pool_hint = quota_mod.format_pool_cooldown_hint("grok", quota_mod.collect_grok_pool(timeout=4))
+                elif fam == "gpt":
+                    pool_hint = quota_mod.format_pool_cooldown_hint("gpt", quota_mod.collect_codex_pool())
+                if pool_hint:
+                    print("号池诊断：%s" % pool_hint)
     except Exception:
         pass
 
@@ -3217,7 +3438,8 @@ def cmd_run(a):
         tprob = tdd_problem(o.block)
         if tprob:
             die("拒绝派工 writer：%s" % tprob)
-        check_attempt_and_arbitration_limits(o.block, override=o.override_round_cap, reason=o.reason)
+        # Pre-validate without mutating events.jsonl; real atomic admission + override recording runs under _block_budget_flock right before spawn.
+        check_attempt_and_arbitration_limits(o.block, override=o.override_round_cap, reason=o.reason, dry_run=True)
         for tw in block_test_writers(o.block):
             tfam = model_family(tw)
             if tfam == fam and not o.allow_same_family_test:
@@ -3302,10 +3524,7 @@ def cmd_run(a):
         if snap_dir:
             v2_mod.make_dir_writable_and_rmtree(snap_dir)
         die("拒绝启动盲审：派工准备后工作树存在未提交改动 %s，确保审查内容与提交 SHA 完全一致" % sorted(pre_dirty)[:10])
-    if o.role == "writer":
-        with open(state_file(o.block), "a", encoding="utf-8") as f:
-            f.write("writer_model: %s  [%s]\n" % (o.model, now()))
-    elif o.role == "test-writer":
+    if o.role == "test-writer":
         with open(state_file(o.block), "a", encoding="utf-8") as f:
             f.write("test_writer_model: %s  [%s]\n" % (o.model, now()))
     actual_prompt_file = run_meta.get("isolated_prompt") or o.prompt_file
@@ -3349,19 +3568,6 @@ def cmd_run(a):
     _atomic_write_no_symlink(pgid_file, json.dumps({"pgid": None, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
     _atomic_write_no_symlink(pgid_compat, json.dumps({"pgid": None, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
     win_locked_frozen = []
-    if _IS_WIN and o.role == "writer":
-        fp_frz = os.path.join(bd, "frozen-tests.json")
-        if os.path.isfile(fp_frz):
-            try:
-                with open(fp_frz, encoding="utf-8") as ff_frz:
-                    fmap_frz = json.load(ff_frz) or {}
-                for rel_p in sorted(fmap_frz.keys()):
-                    abs_f = os.path.join(os.path.realpath(wt), os.path.normpath(rel_p))
-                    if os.path.isfile(abs_f) and not os.path.islink(abs_f):
-                        os.chmod(abs_f, stat.S_IREAD)
-                        win_locked_frozen.append(abs_f)
-            except Exception:
-                pass
     proc = None
     start = time.time(); last_wt_ts = start; last_wt_sig = None; last_git_poll = start; why = None
     soft_ls_allowed = (
@@ -3389,24 +3595,32 @@ def cmd_run(a):
         if runner_kind == "codex" and codex_home:
             v2_mod.write_isolated_codex_home(codex_home, gw_eff)
             prompt_stdin_f = open(actual_prompt_file, "rb")
-        orca_sess.start(
-            run_id=run_id, role=o.role, model=o.model, source="block_run",
-            block=o.block, family=fam, parent_pid=parent_pid,
-            isolation_requested=(iso_level if read_only else None),
-            max_think_min=max_think_min,
-        )
-        proc = subprocess.Popen(_normalize_exec_argv(cmd, env=runner_env), cwd=sub_cwd, env=runner_env,
-                                stdin=(prompt_stdin_f if prompt_stdin_f is not None else subprocess.DEVNULL),
-                                stdout=lf, stderr=ef, start_new_session=True)
-        child_ct = orca_mod._pid_create_time(proc.pid)
-        _atomic_write_no_symlink(pgid_file, json.dumps({"pgid": proc.pid, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
-        _atomic_write_no_symlink(pgid_compat, json.dumps({"pgid": proc.pid, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
-        event("spawn", block=o.block, run_id=run_id, role=o.role, model=o.model, family=fam,
-              prompt_sha256=prompt_sha, frozen_digest=f_digest, isolation_level=iso_level,
-              input_sha=pre_head, pgid=proc.pid, pgid_create_time=child_ct,
-              parent_pid=parent_pid, parent_create_time=parent_ct,
-              log=log, stderr_log=err_log, out=out, cwd=sub_cwd)
-        spawn_emitted = True
+        with (_block_budget_flock(o.block) if o.role == "writer" else contextlib.nullcontext()):
+            if o.role == "writer":
+                check_attempt_and_arbitration_limits(o.block, override=o.override_round_cap, reason=o.reason, dry_run=False)
+                with open(state_file(o.block), "a", encoding="utf-8") as f:
+                    f.write("writer_model: %s  [%s]\n" % (o.model, now()))
+                win_locked_frozen.extend(_win_acquire_frozen_ro(o.block, wt, run_id, parent_pid, parent_ct))
+            orca_sess.start(
+                run_id=run_id, role=o.role, model=o.model, source="block_run",
+                block=o.block, family=fam, parent_pid=parent_pid,
+                isolation_requested=(iso_level if read_only else None),
+                max_think_min=max_think_min,
+            )
+            proc = subprocess.Popen(_normalize_exec_argv(cmd, env=runner_env), cwd=sub_cwd, env=runner_env,
+                                    stdin=(prompt_stdin_f if prompt_stdin_f is not None else subprocess.DEVNULL),
+                                    stdout=lf, stderr=ef, start_new_session=True)
+            child_ct = orca_mod._pid_create_time(proc.pid)
+            if win_locked_frozen:
+                _win_update_frozen_owner_child(o.block, run_id, proc.pid, child_ct)
+            _atomic_write_no_symlink(pgid_file, json.dumps({"pgid": proc.pid, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
+            _atomic_write_no_symlink(pgid_compat, json.dumps({"pgid": proc.pid, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
+            event("spawn", block=o.block, run_id=run_id, role=o.role, model=o.model, family=fam,
+                  prompt_sha256=prompt_sha, frozen_digest=f_digest, isolation_level=iso_level,
+                  input_sha=pre_head, pgid=proc.pid, pgid_create_time=child_ct,
+                  parent_pid=parent_pid, parent_create_time=parent_ct,
+                  log=log, stderr_log=err_log, out=out, cwd=sub_cwd)
+            spawn_emitted = True
         while proc.poll() is None:
             try:
                 proc.wait(timeout=0.5)
@@ -3467,12 +3681,8 @@ def cmd_run(a):
                         exit_emitted = True
                     except Exception:
                         pass
-            for abs_f in win_locked_frozen:
-                try:
-                    if os.path.isfile(abs_f) and not os.path.islink(abs_f):
-                        os.chmod(abs_f, stat.S_IREAD | stat.S_IWRITE)
-                except OSError:
-                    pass
+            if win_locked_frozen and cleaned_ok:
+                _win_release_frozen_ro(o.block, run_id, win_locked_frozen)
             lf.close()
             ef.close()
             if prompt_stdin_f is not None:
@@ -3649,6 +3859,7 @@ def cmd_run(a):
     raw_review_verdict = None
     review_invalid_reason = None
     review_evidence_grade = None
+    review_file_line_refs = None
     arb_valid = None
     arb_independent = None
     wt_changed = None
@@ -3664,6 +3875,7 @@ def cmd_run(a):
         raw_review_verdict = v_detail["raw_verdict"]
         review_invalid_reason = v_detail["invalid_reason"]
         review_evidence_grade = v_detail["evidence_grade"]
+        review_file_line_refs = list(v_detail.get("file_line_refs") or [])
         with open(state_file(o.block), "a", encoding="utf-8") as f:
             f.write("reviewer_model: %s  [%s]\n" % (o.model, now()))
     elif o.role == "arbitrator" and final_status == "ok":
@@ -3689,6 +3901,8 @@ def cmd_run(a):
         worktree_changed=wt_changed,
         log=log, stderr_log=err_log, out=out, out_sha256=out_sha, head_sha=post_head,
     )
+    if review_file_line_refs is not None:
+        exit_kw["review_file_line_refs"] = review_file_line_refs
     if soft_probes_list:
         exit_kw["soft_boundary_probes"] = list(soft_probes_list)
     event("exit", **exit_kw)
@@ -4026,7 +4240,8 @@ def _cmd_commit_std(a):
     if get_state(o.block) != "in_progress": die("块不是 in_progress")
     tprob = tdd_problem(o.block)
     if tprob: die("拒绝提交：%s" % tprob)
-    enforce_block_budget(o.block, override=o.override_round_cap, reason=o.reason, action_label="commit", is_commit=True)
+    with _block_budget_flock(o.block):
+        enforce_block_budget(o.block, override=o.override_round_cap, reason=o.reason, action_label="commit", is_commit=True)
     br = branches_of(o.block); wt = worktree_of(br[0]) if br else None
     if not wt: die("块没有工作树")
     entries = iter(retire_mod.git_bytes("status", "--porcelain", "--untracked-files=all", "-z", cwd=wt).split(b"\x00"))
@@ -4084,7 +4299,8 @@ def cmd_commit(a):
     if get_state(o.block) != "in_progress": die("块不是 in_progress")
     tprob = tdd_problem(o.block)
     if tprob: die("拒绝提交：%s" % tprob)
-    enforce_block_budget(o.block, override=o.override_round_cap, reason=o.reason, action_label="commit", is_commit=True)
+    with _block_budget_flock(o.block):
+        enforce_block_budget(o.block, override=o.override_round_cap, reason=o.reason, action_label="commit", is_commit=True)
     br = branches_of(o.block); wt = worktree_of(br[0]) if br else None
     if not wt: die("块没有工作树")
     data, detail = retire_mod.load_retire(path, git, cwd=wt); detail["errors"] += errors
@@ -5123,16 +5339,15 @@ def _same_sha_unreconciled_fail_problem(b, target_shas, audit_rows):
                 if rfam != "unknown":
                     disputing_fams_by_sha.setdefault(hsha, set()).add(rfam)
         elif role == "arbitrator":
-            is_v2 = bool(row.get("run_id") or row.get("schema_version", 1) >= 2)
             arb_fam = model_family(row.get("model"))
             excluded_now = (seen_writer_fams | seen_tw_fams | disputing_fams_by_sha.get(hsha, set())) - {"unknown"}
-            arb_ok = (row.get("arbitration_valid") is True) if is_v2 else bool(row.get("arbitration_valid", True))
+            arb_ok = (row.get("arbitration_valid") is True)
             indep_ok = (
                 row.get("arbitrator_independent") is True
                 and arb_fam != "unknown"
                 and arb_fam not in excluded_now
-            ) if is_v2 else True
-            iso_ok = (row.get("isolation_verified") is True) if is_v2 else True
+            )
+            iso_ok = (row.get("isolation_verified") is True)
             if final_ok and row.get("reason") in (None, "normal") and arb_ok and indep_ok and iso_ok:
                 unreconciled.pop(hsha, None)
     if unreconciled:
@@ -5360,6 +5575,7 @@ def require_done_gates(b):
     tprob = tdd_problem(b)
     if tprob:
         die("拒绝将块 %s 设为 done：%s" % (b, tprob))
+    _check_not_over_budget_for_merge(b)
     branches = branches_of(b)
     if not branches: die("拒绝将块 %s 设为 done：没有绑定分支，无法核对当前头的全量门槛" % b)
     for branch in branches:
@@ -5388,12 +5604,15 @@ def _precheck_merge(a):
 def _check_not_over_budget_for_merge(b):
     rows = _read_audit_events()
     bud = v2_mod.compute_block_budget(b, rows, MODELS_POLICY, git_commit_count=_block_git_commit_count(b), family_fn=model_family)
+    if bud["non_converging_streak"] >= bud["non_converging_fail_limit"]:
+        die("拒绝合并/收尾：块 %s 连续 %d 个修复 SHA 审查不收敛（上限 %d），请先向用户汇报拍板或经批准使用 --override-round-cap！" % (
+            b, bud["non_converging_streak"], bud["non_converging_fail_limit"]))
     if bud["raw_commits"] > bud["bare_limit"]:
         die("拒绝合并/收尾：块 %s 实际提交数（%d）已超过上限 %d（疑似绕过 mmm-block commit 直接提交），请拆块或走批准流程！" % (
             b, bud["raw_commits"], bud["bare_limit"]))
-    if bud["effective_rounds_for_commit"] > bud["effective_limit"]:
+    if bud["effective_rounds"] > bud["effective_limit"]:
         die("拒绝合并/收尾：块 %s 有效修复轮数（%d）已超过上限 %d，请拆块或走批准流程！" % (
-            b, bud["effective_rounds_for_commit"], bud["effective_limit"]))
+            b, bud["effective_rounds"], bud["effective_limit"]))
 
 @_with_coord_guard(exclusive=False, pre_validate=_precheck_merge)
 def cmd_merge(a):

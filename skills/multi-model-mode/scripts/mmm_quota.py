@@ -447,26 +447,37 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _default_fetch_json(url, headers, timeout):
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    handlers = [_NoRedirectHandler()]
+    try:
+        # Loopback HTTP origins MUST bypass all ambient HTTP proxies so credentials never leave loopback in cleartext.
+        if urllib.parse.urlparse(str(url or "")).scheme.lower() == "http":
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+    except Exception:
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     req = urllib.request.Request(url, headers=headers)
     with opener.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
 def _validate_http_origin(origin):
+    """Allow https origins for any host, and http ONLY for loopback hosts so admin keys never cross cleartext networks."""
     if not origin or not isinstance(origin, str):
         return False
     try:
         parsed = urllib.parse.urlparse(origin.strip())
     except ValueError:
         return False
-    return (
-        parsed.scheme.lower() in ("http", "https")
-        and bool(parsed.netloc)
-        and not parsed.params
-        and not parsed.query
-        and not parsed.fragment
-    )
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not parsed.netloc or not host or parsed.params or parsed.query or parsed.fragment:
+        return False
+    if scheme == "https":
+        return True
+    return scheme == "http" and host in _LOOPBACK_HOSTS
 
 
 def _same_http_destination(url_a, url_b):
@@ -807,3 +818,58 @@ def format_quota_report(report):
         lines.append("   - 状态：%s" % (gp.get("error") or "不可用"))
 
     return "\n".join(lines)
+
+
+def _is_real_int(val):
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def format_pool_cooldown_hint(family, pool_res):
+    """Return a concise Chinese pool-status diagnostic string for cooldown advice, or '' on failure/malformed data."""
+    try:
+        fam = str(family or "").strip().lower()
+        if fam not in ("grok", "gpt") or not isinstance(pool_res, dict) or pool_res.get("ok") is not True:
+            return ""
+        if fam == "grok":
+            total = pool_res.get("total")
+            avail = pool_res.get("available_count")
+            if not (_is_real_int(total) and _is_real_int(avail)) or total < 0 or avail < 0 or avail > total:
+                return ""
+            details = []
+            rl = pool_res.get("rate_limited_count")
+            unavail = pool_res.get("unavailable_count")
+            if _is_real_int(rl) and rl >= 0:
+                details.append("限流冷却 %d" % rl)
+            if _is_real_int(unavail) and unavail >= 0:
+                details.append("不可用 %d" % unavail)
+            earliest_ts = None
+            raw_accs = pool_res.get("accounts")
+            if isinstance(raw_accs, list):
+                for acc in raw_accs:
+                    if not isinstance(acc, dict):
+                        continue
+                    for key in ("rate_limit_reset_at", "temp_unschedulable_until"):
+                        ts = _parse_iso_ts(acc.get(key))
+                        if ts is not None and (earliest_ts is None or ts < earliest_ts):
+                            earliest_ts = ts
+            if earliest_ts is not None:
+                details.append("预计最早解封 %s" % _fmt_local_time(earliest_ts))
+            suffix = ("（%s）" % "，".join(details)) if details else ""
+            return "Grok 号池当前可用 %d/%d%s" % (avail, total, suffix)
+
+        pool_count = pool_res.get("pool_count")
+        if not _is_real_int(pool_count) or pool_count < 0:
+            return ""
+        parts = []
+        for key, label in (("plus", "PLUS"), ("team", "TEAM")):
+            sub = pool_res.get(key)
+            if isinstance(sub, dict) and _is_real_int(sub.get("count")) and sub["count"] >= 0:
+                s5 = sub.get("5h_sum")
+                if isinstance(s5, (int, float)) and not isinstance(s5, bool):
+                    parts.append("%s %d（5h 合计 %s%%）" % (label, sub["count"], int(s5) if float(s5).is_integer() else s5))
+                else:
+                    parts.append("%s %d" % (label, sub["count"]))
+        suffix = ("（%s）" % "，".join(parts)) if parts else ""
+        return "GPT 号池当前在池 %d 个账号%s" % (pool_count, suffix)
+    except Exception:
+        return ""

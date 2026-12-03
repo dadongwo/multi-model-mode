@@ -577,13 +577,13 @@ class TestUnifiedRoundCapAndAntiR53Breaker(RepoFixture):
         self.assertNotEqual(again.returncode, 0, _show(again))
         self.assertRegex((again.stdout or "") + (again.stderr or ""), r"仲裁")
 
-    def test_fifth_round_can_close_sixth_blocked_until_one_plus_two(self):
-        block = "cap-five"
+    def test_twelfth_round_can_close_thirteenth_blocked_until_one_plus_four(self):
+        block = "cap-twelve"
         wt = self.new_block(block)
         self.no_tdd(block)
         self.note_writer(block, "grok-4.7")
         sha = None
-        for i in range(1, 5):
+        for i in range(1, 12):
             self.mutate(wt)
             committed = self.commit(block, "round %d" % i)
             self.assertEqual(committed.returncode, 0, _show(committed))
@@ -591,8 +591,8 @@ class TestUnifiedRoundCapAndAntiR53Breaker(RepoFixture):
             gated = self.gate(block, sha)
             self.assertEqual(gated.returncode, 0, _show(gated))
         self.mutate(wt)
-        fifth = self.commit(block, "round 5")
-        self.assertEqual(fifth.returncode, 0, _show(fifth))
+        twelfth = self.commit(block, "round 12")
+        self.assertEqual(twelfth.returncode, 0, _show(twelfth))
         sha = self.head(wt)
         self.assertEqual(self.gate(block, sha).returncode, 0)
         reviewed, out = self.run_role(block, "reviewer", "gpt-6.2-astra", "pass")
@@ -600,37 +600,38 @@ class TestUnifiedRoundCapAndAntiR53Breaker(RepoFixture):
         signed = self.mmm(["review-pass", block, sha, "--model", "gpt-6.2-astra", "--file", out])
         self.assertEqual(signed.returncode, 0, _show(signed))
         self.mutate(wt)
-        sixth = self.commit(block, "round 6")
-        self.assertNotEqual(sixth.returncode, 0, _show(sixth))
+        thirteenth = self.commit(block, "round 13")
+        self.assertNotEqual(thirteenth.returncode, 0, _show(thirteenth))
         self.mutate(wt)
-        bumped = self.commit(block, "round 6 override",
-                             extra=["--override-round-cap", "--reason", "user approved two more rounds"])
+        bumped = self.commit(block, "round 13 override",
+                             extra=["--override-round-cap", "--reason", "user approved four more rounds"])
         self.assertEqual(bumped.returncode, 0, _show(bumped))
         blob = json.dumps(self.events(block), ensure_ascii=False)
         self.assertIn("round_cap_override", blob)
+        for i in range(14, 17):
+            self.mutate(wt)
+            extra_round = self.commit(block, "round %d" % i)
+            self.assertEqual(extra_round.returncode, 0, _show(extra_round))
         self.mutate(wt)
-        seventh = self.commit(block, "round 7")
-        self.assertEqual(seventh.returncode, 0, _show(seventh))
-        self.mutate(wt)
-        eighth = self.commit(block, "round 8",
-                             extra=["--override-round-cap", "--reason", "second extension is forbidden"])
-        self.assertNotEqual(eighth.returncode, 0, _show(eighth))
+        seventeenth = self.commit(block, "round 17",
+                                  extra=["--override-round-cap", "--reason", "second extension is forbidden"])
+        self.assertNotEqual(seventeenth.returncode, 0, _show(seventeenth))
 
-    def test_ninth_bare_commit_is_hard_blocked(self):
+    def test_nineteenth_bare_commit_is_hard_blocked(self):
         block = "cap-bare"
         wt = self.new_block(block)
         self.no_tdd(block)
         codes = []
-        for i in range(1, 9):
+        for i in range(1, 19):
             self.mutate(wt)
             proc = self.commit(block, "bare %d" % i)
             codes.append(proc.returncode)
             if proc.returncode != 0:
                 self.fail("bare commit %d should stay under the hard cap\n%s" % (i, _show(proc)))
-        self.assertEqual(codes, [0] * 8)
+        self.assertEqual(codes, [0] * 18)
         self.mutate(wt)
-        ninth = self.commit(block, "bare 9")
-        self.assertNotEqual(ninth.returncode, 0, _show(ninth))
+        nineteenth = self.commit(block, "bare 19")
+        self.assertNotEqual(nineteenth.returncode, 0, _show(nineteenth))
 
 
 class TestFrozenTestsLoopholeAndAmendTests(RepoFixture):
