@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""multi-model-mode v2.4 core helpers (policy, stream parsing, guard, snapshot, progress-aware budget)."""
+"""multi-model-mode v2.4.1 core helpers (policy, stream parsing, guard, snapshot, progress-aware budget)."""
 import hashlib
 import io
 import json
@@ -40,7 +40,7 @@ DEFAULT_POLICY = {
             "high_risk_reviewers": ["gpt-6.2-astra", "gpt-6-astra"],
             "default_effort": {"writer": "high", "test-writer": "medium", "reviewer": "high", "arbitrator": "high"},
         },
-        "grok": {"runner": "pi", "providers": ["grok-pool", "sub2api-grok"], "primary": "grok-4.7", "fallbacks": ["grok-4.7", "grok-4.6"], "high_risk_reviewers": [], "default_effort": {"test-writer": "medium", "reviewer": "high", "writer": "high", "arbitrator": "high"}},
+        "grok": {"runner": "pi", "providers": ["grok-pool", "sub2api-grok"], "primary": "grok-4.7", "fallbacks": ["grok-4.7", "grok-4.6"], "high_risk_reviewers": [], "max_concurrency": 1, "slot_wait_seconds": 180, "default_effort": {"test-writer": "medium", "reviewer": "high", "writer": "high", "arbitrator": "high"}},
         "claude": {"runner": "agy", "primary": "claude-sonnet-5-5", "arbitrator": "claude-opus-5-5", "fallbacks": ["claude-opus-5-5", "claude-sonnet-5-5"], "high_risk_reviewers": ["claude-opus-5-5"], "default_effort": {"writer": "high", "reviewer": "high", "arbitrator": "high"}},
     },
     "routing": {
@@ -50,6 +50,8 @@ DEFAULT_POLICY = {
     "watchdog_defaults": {
         "minutes": 30,
         "idle_minutes": 10,
+        "ro_transient_retries": 2,
+        "ro_retry_base_seconds": 4.0,
         "max_think_minutes_by_role": {"test-writer": 6, "writer": 8, "reviewer": 10, "grok-reviewer": 10, "arbitrator": 10},
     },
     "round_caps": {
@@ -68,14 +70,20 @@ NO_CREDITS_RE = re.compile(
     r"(?:no credits remaining|insufficient_quota|out of credits|add credits to continue|billing[_ ]hard[_ ]limit)",
     re.I,
 )
+CONCURRENCY_LIMIT_RE = re.compile(
+    r"(?:gateway_concurrency_limit|Concurrency limit exceeded)",
+    re.I,
+)
 RATE_LIMIT_RE = re.compile(
     r"(?:RESOURCE_EXHAUSTED|Individual quota reached|quota[ _]exceeded|usage[ _]limit|rate[ _]limit|"
     r"HTTP[/ ]1\.[01][\" ]+429|status[=: ]+429|error[=: ]+429|\"error_code\"\s*:\s*429|\(code 429\))",
     re.I,
 )
 NETWORK_ERR_RE = re.compile(
-    r"(?:Connection error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|TLS handshake timeout|"
-    r"network issue connecting|socket hang up|unexpected EOF|fetch failed|streamGenerateContent.*timeout)",
+    r"(?:Connection error|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EPIPE|EAI_AGAIN|"
+    r"TLS handshake timeout|Upstream stream disconnected|peer closed connection|TLS close_notify|close_notify|"
+    r"connection reset by peer|network issue connecting|socket hang up|unexpected EOF|fetch failed|"
+    r"streamGenerateContent.*timeout)",
     re.I,
 )
 TRANSIENT_UPSTREAM_RE = re.compile(
@@ -146,8 +154,44 @@ REVIEW_PASS_RE = re.compile(
     re.I | re.M,
 )
 ARBITRATION_RE = re.compile(
-    r"^[ ]{0,3}(?:>[ ]{0,3})*(?:(?:#{1,6}[ \t]+)?(?:[-*+][ ]{1,4})?[*`_]*)(?:ARBITRATION|仲裁结论)[`*_\t ]*[：:][ \t]*(.*)$",
+    r"^[ ]{0,3}(?:>[ ]{0,3})*(?:(?:#{1,6}[ \t]+)?(?:[-*+][ ]{1,4})?[*`_]*)"
+    r"(?:ARBITRATION(?:[ \t]+(?:RULING|DECISION|VERDICT|RESULT))?|仲裁(?:结论|裁决|结果)?)"
+    r"[`*_\t ]*[：:][ \t]*(.*)$",
     re.I | re.M,
+)
+_ARB_TEMPLATE_PLACEHOLDER_RE = re.compile(
+    r"(?:\||<[^>\n]+>|\{\{[^}\n]+\}\}|\[[^\]\n]*(?:decision|verdict|ruling|approve|reject)[^\]\n]*\])",
+    re.I,
+)
+_ARB_NON_DECISION_RE = re.compile(
+    r"^(?:pending|tbd|todo|none|null|n/a|na|unknown|undecided|"
+    r"待定|待确认|未定|无|略|暂无|尚不能|尚未|暂不能|暂未|无法决定|不能决定|未能决定|不确定|待进一步|是否)"
+    r"(?:[\s.,;:!！。，\-—–]|$|[\u4e00-\u9fff])",
+    re.I,
+)
+_ARB_WITHHELD_RE = re.compile(
+    r"(?:^[A-Za-z0-9_]+[ \t]*\?|"
+    r"与否|尚未决定|尚不能决定|暂未决定|暂不能决定|无法决定|不能决定|未能决定|"
+    r"未作决定|未做决定|尚无定论|暂不裁决|不予裁决|尚未裁决|结论待定|裁决待定|决定待定|"
+    r"\b(?:ruling|decision|verdict|arbitration)\s+"
+    r"(?:(?:is|are|was|were|remains?|stays?)\s+)?"
+    r"(?:(?:still|currently|presently|as\s+yet|temporarily)\s+)?"
+    r"(?:pending|tbd|undecided|unclear|unsettled|deferred|withheld|not\s+yet\s+(?:decided|final|made|determined))\b|"
+    r"\bpending\s+(?:decision|ruling|verdict|arbitration|further\s+review|final\s+ruling|final\s+decision)\b|"
+    r"\b(?:undecided|to\s+be\s+determined|cannot\s+decide|not\s+yet\s+decided|no\s+ruling|withhold(?:ing)?\s+(?:a\s+)?ruling)\b)",
+    re.I,
+)
+_ARB_DECISION_OK_RE = re.compile(
+    r"^(?:(?:APPROVE(?:_[A-Z0-9]+)?|REJECT(?:_[A-Z0-9]+)?|ESCALATE(?:_[A-Z0-9]+)?|"
+    r"CONTINUE(?:_[A-Z0-9]+)?|PROCEED(?:_[A-Z0-9]+)?|STOP(?:_[A-Z0-9]+)?|BLOCK(?:_[A-Z0-9]+)?|"
+    r"REWORK(?:_[A-Z0-9]+)?|SPLIT(?:_[A-Z0-9]+)?|UPHOLD(?:_[A-Z0-9]+)?|OVERTURN(?:_[A-Z0-9]+)?|"
+    r"SUSTAIN(?:_[A-Z0-9]+)?|DISMISS(?:_[A-Z0-9]+)?|ACCEPT(?:_[A-Z0-9]+)?|DENY(?:_[A-Z0-9]+)?|"
+    r"ALLOW(?:_[A-Z0-9]+)?|UNLOCK(?:_[A-Z0-9]+)?|KEEP(?:_[A-Z0-9]+)?|ADOPT(?:_[A-Z0-9]+)?|"
+    r"REVERT(?:_[A-Z0-9]+)?|ROLLBACK(?:_[A-Z0-9]+)?|WAIVE(?:_[A-Z0-9]+)?|PASS|FAIL)\b|"
+    r"(?:同意|建议|决定|裁决|结论[：:]?)?"
+    r"(?:允许|批准|通过|继续|推进|驳回|拒绝|停止|暂停|升级|拆块|重写|回滚|保留|维持|修改|支持|推翻|解封|放行)|"
+    r"按.{0,12}(?:继续|推进|修复|执行))",
+    re.I,
 )
 
 RO_TOOLS_PI = frozenset({"read", "grep", "find", "ls"})
@@ -429,6 +473,8 @@ def classify_error_text(text):
         return None, None, 0
     if NO_CREDITS_RE.search(text):
         return "quota", "no_credits", 4
+    if CONCURRENCY_LIMIT_RE.search(text):
+        return "network", "concurrency_limit", 8
     if RATE_LIMIT_RE.search(text):
         return "quota", "rate_limit", 4
     if AUTH_ERR_RE.search(text):
@@ -490,6 +536,7 @@ def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
     exec_by_id = {}
     seen_exec_ids = set()
     raw_tail_lines = []
+    non_json_lines = []
 
     if os.path.isfile(jsonl_path):
         with open(jsonl_path, encoding="utf-8", errors="replace") as fh:
@@ -501,15 +548,23 @@ def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
                 if len(raw_tail_lines) > 80:
                     raw_tail_lines.pop(0)
                 if not line.startswith("{"):
+                    non_json_lines.append(line)
+                    if len(non_json_lines) > 40:
+                        non_json_lines.pop(0)
                     continue
                 try:
                     obj = json.loads(line)
                 except Exception:
+                    non_json_lines.append(line)
+                    if len(non_json_lines) > 40:
+                        non_json_lines.pop(0)
                     continue
                 if not isinstance(obj, dict):
                     continue
                 ev_type = obj.get("type")
                 if ev_type == "tool_execution_start":
+                    # Any assistant progress text before a tool execution is intermediate, never the final answer.
+                    last_text = ""
                     tname = str(obj.get("toolName") or "")
                     targs = obj.get("args") or {}
                     tool_calls.append((tname, targs))
@@ -532,6 +587,7 @@ def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
                     if cid_ok and not dup:
                         exec_by_id[cid] = rec
                 elif ev_type == "tool_execution_end":
+                    last_text = ""
                     cid = obj.get("toolCallId")
                     tname = str(obj.get("toolName") or "")
                     is_err = obj.get("isError")
@@ -555,7 +611,7 @@ def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
                             "is_error": bool(is_err) if is_err is not None else False,
                             "result_text": res_text,
                         })
-                # Extract assistant text
+                # Extract assistant text (always update so an empty final turn clears earlier progress text)
                 msg = obj.get("message")
                 if isinstance(msg, dict) and msg.get("role") == "assistant":
                     parts = [
@@ -563,9 +619,7 @@ def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
                         for c in (msg.get("content") or [])
                         if isinstance(c, dict) and c.get("type") == "text"
                     ]
-                    joined = _strip_outer_blank_lines("\n".join(p for p in parts if p))
-                    if joined:
-                        last_text = joined
+                    last_text = _strip_outer_blank_lines("\n".join(p for p in parts if p))
                     if msg.get("stopReason") == "error":
                         saw_error = True
                         err_msg = str(msg.get("errorMessage") or err_msg or "assistant error")
@@ -584,9 +638,9 @@ def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
                                     for c in (last_m.get("content") or [])
                                     if isinstance(c, dict) and c.get("type") == "text"
                                 ]
-                                joined = _strip_outer_blank_lines("\n".join(p for p in parts if p))
-                                if joined:
-                                    last_text = joined
+                                last_text = _strip_outer_blank_lines("\n".join(p for p in parts if p))
+                            else:
+                                last_text = ""
                             if last_m.get("stopReason") == "error":
                                 saw_error = True
                                 err_msg = str(last_m.get("errorMessage") or err_msg or "agent_end message error")
@@ -595,19 +649,19 @@ def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
                         saw_error = True
                         err_msg = str(obj.get("finalError") or err_msg or "auto_retry_end failed")
 
-    # Classify error text
-    probe_text = "\n".join([err_msg or ""] + raw_tail_lines[-20:])
+    # Classify error text ONLY from structured error fields and non-JSON runtime diagnostics (never JSON event/tool/prose bodies).
+    non_json_tail = "\n".join(non_json_lines[-15:])
     if saw_error:
-        r, st, _ = classify_error_text(err_msg or probe_text)
+        r, st, _ = classify_error_text((err_msg or "") + ("\n" + non_json_tail if not err_msg else ""))
         err_reason = r or "provider_error"
         err_subtype = st or "provider_error"
     else:
-        # Even if stopReason not emitted, check raw stderr/stdout for structured error
-        r, st, _ = classify_error_text("\n".join(raw_tail_lines[-10:]))
+        # Even if stopReason not emitted, check raw non-JSON CLI/runtime diagnostics (never serialized JSON tool/message bodies).
+        r, st, _ = classify_error_text(non_json_tail)
         if r and not last_text:
             saw_error = True
             err_reason, err_subtype = r, st
-            err_msg = "\n".join(raw_tail_lines[-3:])
+            err_msg = "\n".join(non_json_lines[-3:])
 
     if write_out and last_text and out_path:
         with open(out_path, "w", encoding="utf-8", newline="\n") as of:
@@ -628,9 +682,8 @@ def parse_agy_output(stdout_path, stderr_path, out_path):
     """Parse agy --output-format stream-json (or plain fallback) cleanly."""
     stdout_raw = open(stdout_path, encoding="utf-8", errors="replace").read() if os.path.isfile(stdout_path) else ""
     stderr_raw = open(stderr_path, encoding="utf-8", errors="replace").read() if os.path.isfile(stderr_path) else ""
-    combined = stdout_raw + "\n" + stderr_raw
 
-    degraded = bool(AGY_DEGRADED_RE.search(combined))
+    degraded = bool(AGY_DEGRADED_RE.search(stderr_raw))
     saw_error = False
     last_event_was_success_result = False
     err_reason = None
@@ -640,24 +693,34 @@ def parse_agy_output(stdout_path, stderr_path, out_path):
     text_deltas = []
     tool_calls = []
     is_stream_json = False
+    non_json_stdout_lines = []
 
     for raw in stdout_raw.splitlines():
         line = raw.strip()
         if not line:
             continue
-        m_err = AGY_ERR_RE.search(line)
-        if m_err:
-            saw_error = True
-            last_event_was_success_result = False
-            err_msg = m_err.group(1)
-            continue
-        if not line.startswith("{"):
-            continue
-        try:
-            obj = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(obj, dict) or "event" not in obj:
+        # Decode structured stream-json events BEFORE scanning raw CLI error prefixes so assistant prose
+        # quoting "AGY_ERROR: ..." inside a JSON event is never misinterpreted as a runtime error!
+        obj = None
+        if line.startswith("{"):
+            try:
+                parsed_obj = json.loads(line)
+                if isinstance(parsed_obj, dict) and "event" in parsed_obj:
+                    obj = parsed_obj
+            except Exception:
+                obj = None
+        if obj is None:
+            if AGY_DEGRADED_RE.search(line):
+                degraded = True
+            m_err = AGY_ERR_RE.search(line)
+            if m_err:
+                saw_error = True
+                last_event_was_success_result = False
+                err_msg = m_err.group(1)
+                continue
+            non_json_stdout_lines.append(line)
+            if len(non_json_stdout_lines) > 40:
+                non_json_stdout_lines.pop(0)
             continue
         is_stream_json = True
         ev = obj.get("event")
@@ -699,8 +762,10 @@ def parse_agy_output(stdout_path, stderr_path, out_path):
         saw_error = True
         err_msg = err_msg or "incomplete stream-json (missing terminal result SUCCESS)"
 
+    diag_tail = stderr_raw[-4000:] + ("\n" + "\n".join(non_json_stdout_lines[-20:]) if (non_json_stdout_lines and is_stream_json) else "")
     if saw_error:
-        r, st, _ = classify_error_text((err_msg or "") + "\n" + combined[-4000:])
+        # Classify ONLY typed error messages, stderr, and non-JSON diagnostics (never stream-json text_deltas/tool payloads).
+        r, st, _ = classify_error_text((err_msg or "") + "\n" + diag_tail)
         err_reason = r or "provider_error"
         err_subtype = st or "provider_error"
     else:
@@ -708,9 +773,9 @@ def parse_agy_output(stdout_path, stderr_path, out_path):
         if r_err and not (last_event_was_success_result and final_response is not None):
             saw_error = True
             err_reason, err_subtype = r_err, st_err
-        else:
-            r, st, _ = classify_error_text(combined[-4000:])
-            if r and not final_response and not stdout_raw.strip():
+        elif not is_stream_json and not final_response and not stdout_raw.strip():
+            r, st, _ = classify_error_text(stderr_raw[-4000:])
+            if r:
                 saw_error = True
                 err_reason, err_subtype = r, st
 
@@ -754,6 +819,7 @@ def parse_codex_jsonl_file(jsonl_path, stderr_path, out_path, last_msg_path=None
     item_err_msg = None
     tool_calls = []
     raw_tail_lines = []
+    non_json_lines = []
 
     if jsonl_path and os.path.isfile(jsonl_path):
         with open(jsonl_path, encoding="utf-8", errors="replace") as fh:
@@ -765,10 +831,16 @@ def parse_codex_jsonl_file(jsonl_path, stderr_path, out_path, last_msg_path=None
                 if len(raw_tail_lines) > 80:
                     raw_tail_lines.pop(0)
                 if not line.startswith("{"):
+                    non_json_lines.append(line)
+                    if len(non_json_lines) > 40:
+                        non_json_lines.pop(0)
                     continue
                 try:
                     obj = json.loads(line)
                 except Exception:
+                    non_json_lines.append(line)
+                    if len(non_json_lines) > 40:
+                        non_json_lines.pop(0)
                     continue
                 if not isinstance(obj, dict):
                     continue
@@ -828,9 +900,12 @@ def parse_codex_jsonl_file(jsonl_path, stderr_path, out_path, last_msg_path=None
         except OSError:
             stderr_raw = ""
 
-    probe_text = "\n".join([err_msg or ""] + raw_tail_lines[-20:] + [stderr_raw[-2000:]])
+    # Classify ONLY typed error fields, non-JSON runtime lines, and stderr (never JSON tool/message payloads).
+    probe_text = "\n".join([err_msg or ""] + non_json_lines[-15:] + [stderr_raw[-2000:]])
     if saw_error:
-        r, st, _ = classify_error_text(err_msg or probe_text)
+        r, st, _ = classify_error_text(err_msg or "")
+        if not r:
+            r, st, _ = classify_error_text(probe_text)
         err_reason = r or "provider_error"
         err_subtype = st or "provider_error"
     else:
@@ -1025,35 +1100,169 @@ def _md_heading_level(line):
     return len(m.group(1)) if m else None
 
 
+_LABEL_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*)$")
+_LABEL_LIST_RE = re.compile(r"^(?:[-*+]|\d{1,9}[.)])[ \t]+(.*)$")
+_LABEL_TOKEN_RE = re.compile(
+    r"^(?:"
+    r"(?P<adv>ADVISORY|NON[- ]?BLOCKING|NONBLOCKING|非阻塞建议|非阻塞|改进建议|NIT)"
+    r"|"
+    r"(?P<blk>BLOCKING|CRITICAL|MUST[- ]?FIX|阻塞项|阻塞缺陷|阻塞问题)"
+    r")(?![A-Za-z0-9]|_(?=[A-Za-z0-9]))(.*)$",
+    re.I,
+)
+_LABEL_BOUNDARY_RE = re.compile(r"^(?:[*_`~]|[ \t]*(?:$|[:：—–\[(（/\-]))")
+_HEADING_SECTION_NOUN_RE = re.compile(
+    r"^[ \t]+(?:issues?|findings?|defects?|bugs?|items?|notes?|suggestions?|comments?|remarks?|nits?|problems?)"
+    r"[*_`~ \t]*(?:$|[:：—–\[(（/\-])",
+    re.I,
+)
+
+
+def _peel_blockquote_and_indent(raw_line):
+    """Expand tabs, peel leading blockquote prefixes, and return (indent, stripped_text)."""
+    rest = _expand_tabs_from_col(raw_line or "", 0)
+    while True:
+        m_bq = _BQ_ONE_RE.match(rest)
+        if not m_bq:
+            break
+        rest = rest[m_bq.end():]
+    indent = len(rest) - len(rest.lstrip(" "))
+    return indent, rest.lstrip(" ")
+
+
+def _parse_review_label(raw_line):
+    """Detect a BLOCKING/ADVISORY section header or inline item label at line start.
+    Returns (kind, scope_kind, indent, h_lvl) or None.
+    scope_kind is 'section', 'list_item', or 'para_item'.
+    """
+    indent, s = _peel_blockquote_and_indent(raw_line)
+    if not s:
+        return None
+    h_lvl = None
+    is_list = False
+    m_h = _LABEL_HEADING_RE.match(s)
+    if m_h:
+        h_lvl = len(m_h.group(1))
+        s = m_h.group(2).lstrip()
+    else:
+        m_l = _LABEL_LIST_RE.match(s)
+        if m_l:
+            is_list = True
+            s = m_l.group(1).lstrip()
+
+    s_no_emph = s.lstrip("*_`~")
+    had_emph = (len(s_no_emph) < len(s))
+    s_tok = s_no_emph.lstrip(" \t")
+    m_tok = _LABEL_TOKEN_RE.match(s_tok)
+    if not m_tok:
+        return None
+
+    kind = "advisory" if m_tok.group("adv") else "blocking"
+    after = m_tok.group(3)
+    # Require explicit label delimiter/closing-emphasis boundary EVEN inside Markdown headings (allowing
+    # only standalone section nouns like "## BLOCKING Findings" / "## Advisory Notes"), so descriptive
+    # subheadings like "### Blocking calls in the parser" under ## ADVISORY never open a blocking section.
+    if not _LABEL_BOUNDARY_RE.match(after):
+        if not (h_lvl is not None and _HEADING_SECTION_NOUN_RE.match(after)):
+            return None
+    if not had_emph and after and after[0] in "*_`~":
+        return None
+
+    if is_list:
+        return kind, "list_item", indent, h_lvl
+
+    no_urls = URL_SPAN_RE.sub(" ", raw_line or "")
+    if FILE_LINE_RE.search(no_urls):
+        return kind, "para_item", indent, h_lvl
+    if h_lvl is not None:
+        return kind, "section", indent, h_lvl
+
+    # Non-heading, non-list: classify as a section header ONLY when (a) entire line is wrapped in a single
+    # emphasis span (e.g. **BLOCKING — [HIGH] Title.** or **ADVISORY / 其余核验**), or (b) the label stands
+    # alone / has only an optional parenthetical subtitle or trailing colon. Inline prose after closing emphasis
+    # (e.g. "**ADVISORY [LOW]** Consider renaming later.") is scoped to the paragraph only so it cannot swallow
+    # subsequent general findings after a blank line.
+    s_trim = s.strip()
+    is_whole_wrapped = bool(
+        had_emph and (
+            (s_trim.startswith("**") and s_trim.endswith("**") and len(s_trim) > 4 and "**" not in s_trim[2:-2])
+            or (s_trim.startswith("__") and s_trim.endswith("__") and len(s_trim) > 4 and "__" not in s_trim[2:-2])
+            or (s_trim.startswith("*") and not s_trim.startswith("**") and s_trim.endswith("*") and len(s_trim) > 2 and "*" not in s_trim[1:-1])
+            or (s_trim.startswith("_") and not s_trim.startswith("__") and s_trim.endswith("_") and len(s_trim) > 2 and "_" not in s_trim[1:-1])
+        )
+    )
+    if is_whole_wrapped:
+        return kind, "section", indent, h_lvl
+    rem = after.lstrip("*_`~").strip()
+    rem_no_paren = re.sub(r"^(?:\([^)\n]{0,120}\)|（[^）\n]{0,120}）)[*_`~ \t]*", "", rem).strip()
+    if not rem_no_paren or rem_no_paren in (":", "："):
+        return kind, "section", indent, h_lvl
+    return kind, "para_item", indent, h_lvl
+
+
 def _split_review_sections(unquoted_text):
-    """Separate explicit BLOCKING lines and non-ADVISORY lines, preserving parent section across subordinate subheadings."""
+    """Separate explicit BLOCKING lines and non-ADVISORY lines, distinguishing section headings from inline items."""
     blocking_lines = []
     non_advisory_lines = []
-    section = "general"
-    section_level = 0
+    parent_section = "general"
+    parent_level = 0
+    inline_mode = None   # None, 'list_item', or 'para_item'
+    inline_kind = None
+    inline_indent = -1
+
     for line in (unquoted_text or "").splitlines():
-        if _ADVISORY_HDR_RE.match(line):
-            section = "advisory"
-            section_level = _md_heading_level(line) or 2
-            continue
-        if _BLOCKING_HDR_RE.match(line):
-            section = "blocking"
-            section_level = _md_heading_level(line) or 2
-            blocking_lines.append(line)
-            non_advisory_lines.append(line)
-            continue
         if REVIEW_FAIL_RE.match(line) or REVIEW_PASS_RE.match(line) or REVIEW_INVALID_RE.match(line):
-            section = "general"
-            section_level = 0
+            parent_section = "general"
+            parent_level = 0
+            inline_mode = None
+            inline_kind = None
+            inline_indent = -1
+            non_advisory_lines.append(line)
+            continue
+
+        if not line.strip():
+            if inline_mode == "para_item":
+                inline_mode = None
+                inline_kind = None
+                inline_indent = -1
+            continue
+
+        parsed = _parse_review_label(line)
+        if parsed is not None:
+            kind, scope_kind, indent, h_lvl = parsed
+            if scope_kind == "section":
+                parent_section = kind
+                parent_level = h_lvl or 2
+                inline_mode = None
+                inline_kind = None
+                inline_indent = -1
+                effective = kind
+            else:
+                inline_mode = scope_kind
+                inline_kind = kind
+                inline_indent = indent
+                effective = kind
         else:
-            h_lvl = _md_heading_level(line)
-            if h_lvl is not None and section != "general" and h_lvl <= section_level:
-                section = "general"
-                section_level = 0
-        if section == "blocking":
+            cur_indent, cur_text = _peel_blockquote_and_indent(line)
+            m_h = _LABEL_HEADING_RE.match(cur_text)
+            h_lvl = len(m_h.group(1)) if m_h else None
+            if h_lvl is not None:
+                inline_mode = None
+                inline_kind = None
+                inline_indent = -1
+                if parent_section != "general" and h_lvl <= parent_level:
+                    parent_section = "general"
+                    parent_level = 0
+            elif inline_mode == "list_item" and cur_indent <= inline_indent:
+                inline_mode = None
+                inline_kind = None
+                inline_indent = -1
+            effective = inline_kind if inline_mode else parent_section
+
+        if effective == "blocking":
             blocking_lines.append(line)
             non_advisory_lines.append(line)
-        elif section != "advisory":
+        elif effective != "advisory":
             non_advisory_lines.append(line)
     return "\n".join(blocking_lines), "\n".join(non_advisory_lines)
 
@@ -1132,15 +1341,17 @@ def parse_review_verdict(report_text):
 
 
 def has_valid_arbitration_report(report_text):
-    """Return True if report_text has a non-fenced ARBITRATION/仲裁结论 line with a substantive non-punctuation decision."""
+    """Return True if report_text has a non-fenced ARBITRATION/仲裁结论 line with a concrete non-template decision."""
     if not isinstance(report_text, str) or not report_text.strip():
         return False
     unquoted = _strip_fenced_code_blocks(report_text)
     expanded = "\n".join(_expand_tabs_from_col(ln, 0) for ln in unquoted.splitlines())
     for m in ARBITRATION_RE.finditer(expanded):
-        tail = m.group(1).strip()
+        tail = m.group(1).strip().strip("*_`~").strip()
+        if not tail or _ARB_TEMPLATE_PLACEHOLDER_RE.search(tail) or _ARB_NON_DECISION_RE.match(tail) or _ARB_WITHHELD_RE.search(tail):
+            continue
         word_chars = re.findall(r"[A-Za-z0-9\u4e00-\u9fff]", tail)
-        if len(word_chars) >= 2:
+        if len(word_chars) >= 2 and _ARB_DECISION_OK_RE.match(tail):
             return True
     return False
 
@@ -1878,6 +2089,11 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
 
     event_commits = 0
     committed_shas = []
+    committed_sha_set = set()
+    base_shas = set()
+    merged_integration_shas = set()
+    saw_merge = False
+    post_merge_block_activity = False
     sha_commit_seq = {}
     gated_or_reviewed_shas = set()
     post_override_shas = set()
@@ -1904,8 +2120,10 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
         kind = row.get("event")
         if kind == "new":
             bsha = row.get("base_sha")
-            if bsha and bsha not in sha_commit_seq:
-                sha_commit_seq[bsha] = -1
+            if bsha:
+                base_shas.add(bsha)
+                if bsha not in sha_commit_seq:
+                    sha_commit_seq[bsha] = -1
         elif kind == "note":
             if row.get("writer_model"):
                 seen_writer_fams.add(fam_of(row["writer_model"]))
@@ -1914,15 +2132,20 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
         elif kind == "spawn":
             if row.get("role") == "writer" and row.get("model"):
                 seen_writer_fams.add(fam_of(row["model"]))
+                if saw_merge:
+                    post_merge_block_activity = True
             elif row.get("role") == "test-writer" and row.get("model"):
                 seen_tw_fams.add(fam_of(row["model"]))
         elif kind == "commit":
             event_commits += 1
+            if saw_merge:
+                post_merge_block_activity = True
             if row.get("writer_mode") == "coordinator_direct" and row.get("coordinator_model"):
                 seen_writer_fams.add(fam_of(row["coordinator_model"]))
             sha = row.get("sha")
             if sha:
                 committed_shas.append(sha)
+                committed_sha_set.add(sha)
                 if sha not in sha_commit_seq or sha_commit_seq[sha] < 0:
                     sha_commit_seq[sha] = len(committed_shas) - 1
                 if override_count > 0:
@@ -1938,9 +2161,29 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
             pending_ok_since_commit = 0
         elif kind == "round_cap_override":
             override_count += 1
+        elif kind == "merge":
+            saw_merge = True
+            post_merge_block_activity = False
+            integ_sha = row.get("integration")
+            if integ_sha:
+                merged_integration_shas.add(integ_sha)
         elif kind == "gate":
             sha = row.get("sha")
-            if sha:
+            gscope = str(row.get("gate_scope") or "").strip().lower()
+            if gscope in ("integration", "baseline", "post_merge"):
+                exclude_gate = True
+            elif gscope == "block":
+                exclude_gate = False
+            else:
+                is_post_merge_gate = bool(
+                    sha and (
+                        sha in merged_integration_shas
+                        or (saw_merge and not post_merge_block_activity and sha not in committed_sha_set)
+                    )
+                )
+                is_baseline_gate = bool(sha and sha in base_shas and sha not in committed_sha_set)
+                exclude_gate = is_post_merge_gate or is_baseline_gate
+            if sha and not exclude_gate:
                 gated_or_reviewed_shas.add(sha)
             if row.get("verdict") == "pass":
                 if not gate_arb_latched:

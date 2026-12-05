@@ -45,6 +45,8 @@
       "primary": "grok-4.7",
       "fallbacks": ["grok-4.7", "grok-4.6"],
       "high_risk_reviewers": [],
+      "max_concurrency": 1,
+      "slot_wait_seconds": 180,
       "default_effort": {
         "test-writer": "medium",
         "reviewer": "high",
@@ -76,6 +78,8 @@
   "watchdog_defaults": {
     "minutes": 30,
     "idle_minutes": 10,
+    "ro_transient_retries": 2,
+    "ro_retry_base_seconds": 4.0,
     "max_think_minutes_by_role": {
       "test-writer": 6,
       "writer": 8,

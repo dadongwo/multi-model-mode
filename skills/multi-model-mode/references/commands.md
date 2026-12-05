@@ -1,4 +1,4 @@
-# 调用命令、把关脚本与在用模型清单（v2.4 · Windows PowerShell & Bash 对照）
+# 调用命令、把关脚本与在用模型清单（v2.4.1 · Windows PowerShell & Bash 对照）
 
 ## 一、环境变量与各家额度查询（Quota & Readiness Check）
 
@@ -61,7 +61,7 @@ $MMM = "$HOME\.gemini\config\skills\multi-model-mode\scripts\mmm-block.cmd"
 # 总览当前锁持有者、所有活跃块与预算概览：
 & $MMM status
 
-# 查看单个块的完整状态（轮次/提交/FAIL 预算、冻结与修订窗口、门禁/盲审缺口、孤儿 spawn 提示、可用独立仲裁者与下一步建议命令）：
+# 查看单个块的完整状态（轮次/提交/FAIL 预算、冻结与修订窗口、门禁/盲审缺口、孤儿 spawn 与已合并未 finish 提示、可用独立仲裁者与下一步建议命令）：
 & $MMM status <block>
 
 # 幂等回收已死亡且缺少 exit 事件的孤儿 spawn（需持锁，绝不触碰存活进程）：
@@ -121,7 +121,8 @@ $env:MMM_COORD_OWNER = "main-coord"
 ### 5. 隔离派工实现、异家盲审与动态仲裁（`run`）
 `mmm-block run` 统一默认：`--minutes 30`、`--idle 10`、纯思考零工具上限按角色读取 `config/models-policy.json`（`test-writer 6m` / `writer 8m` / `reviewer 10m`，可用 `--max-think-min` 覆盖）。
 
-- Windows 下 `pi` 只读角色自动启用 **受信任绝对路径 `pi_ro_guard.ts` 前置路径拦截 + 无符号链接只读快照 `cwd` + `MMM_RO_GUARD_NONCE` 与 SHA256 金丝雀**。
+- Windows 下 `pi` 只读角色自动启用 **受信任绝对路径 `pi_ro_guard.ts` 前置路径拦截 + 无符号链接只读快照 `cwd` + `MMM_RO_GUARD_NONCE` 与 SHA256 金丝雀**，并内置最多 2 次瞬态网络/503/并发错误带抖动退避重试（每次重建快照与 canary，写手/测试手绝不自动重试）；Grok 通道另启用本机跨进程并发=1 槽位锁（`MMM_GROK_SLOT_WAIT_SEC` 可覆写等待上限，默认 180s）。
+- `test-writer` 自动在提示词顶部注入边界前言（显式列出 `allowed.txt ∩ test_globs` 交集，禁止写生产代码与 `work/OUT.md`）；原生 `codex` 写手/测试手自动在工作树 `.mmm-tmp/<run_tag>/` 分配私有临时目录与 `pytest --basetemp`（写入本地 `.git/info/exclude`，退出自动清理）。
 - Windows 下 `agy`（`gemini-*` / `claude-*`）因无只读沙箱，默认**禁止**作为 `--role reviewer`（除非项目显式配置 `allow_win_agy_audited_review: true` 且仅限非高风险审计）。
 
 ```powershell
@@ -138,7 +139,7 @@ $env:MMM_COORD_OWNER = "main-coord"
   --prompt-file <coordDir>\blocks\<block>\work\TASK.md `
   --out <coordDir>\blocks\<block>\work\OUT.md
 
-# 连挂 2 次 gate 或连续 2 个修复 SHA 同点停滞被判 FAIL 时，按 status 推荐的独立可用仲裁者跑仲裁（报告须含非空 ARBITRATION: 或 仲裁结论：，兼容 Markdown 加粗/引用/标题包裹）：
+# 连挂 2 次 gate 或连续 2 个修复 SHA 同点停滞被判 FAIL 时，按 status 推荐的独立可用仲裁者跑仲裁（报告须含非空 ARBITRATION [RULING|DECISION|VERDICT|RESULT]: 或 仲裁结论/裁决/结果：，兼容 Markdown 包裹，拒绝模板占位符 | / <...>）：
 & $MMM run <block> `
   --role arbitrator --model gpt-6.2-astra `
   --prompt-file <coordDir>\blocks\<block>\work\ARBITRATE.md `
@@ -176,7 +177,7 @@ $env:MMM_COORD_OWNER = "main-coord"
 ```
 
 ### 7. 独立无 Git 事务执行器（`exec` · Swarm 桥接 & 受限禁建分支仓库专用）
-取代手拼裸 `pi.cmd`，无需锁、无需 `coordDir`、不建分支；只读角色在全平台统一强制走 `pi + pi_ro_guard.ts` 前置只读拦截（拒绝无前置守卫的 `agy`；只读白名单仅含 `--cwd` 与单次独立 prompt 子目录，硬拒 `$HOME` 及其祖先目录；覆写已有 `--out` 前加锁校验并自动移入普通目录 `<out_dir>/bak/`；不含 Git 快照与 macOS Seatbelt）、双轨看门狗与 `4`/`5`/`6`/`7`/`8`/`9` 结构化退出码（审计日志写入 `--audit-log` 指定路径，不碰 `$HOME`；严禁冒充常规块的 `review-pass` 凭据）：
+取代手拼裸 `pi.cmd`，无需锁、无需 `coordDir`、不建分支；只读角色在全平台统一强制走 `pi + pi_ro_guard.ts` 前置只读拦截（拒绝无前置守卫的 `agy`；只读白名单仅含 `--cwd` 与单次独立 prompt 子目录，硬拒 `$HOME` 及其祖先目录；内置与 `run` 一致的 Grok 跨进程并发=1 槽位锁及最多 2 次瞬态网络/503/并发退避重试，每次刷新 `guard_nonce` 且在单一总时限内完成；仅最终非越界结果原子发布 `--out`，覆写前加锁校验并自动移入普通目录 `<out_dir>/bak/`；不含 Git 快照与 macOS Seatbelt）、双轨看门狗与 `4`/`5`/`6`/`7`/`8`/`9` 结构化退出码（审计日志写入 `--audit-log` 指定路径，不碰 `$HOME`；严禁冒充常规块的 `review-pass` 凭据）：
 ```powershell
 # 1) GPT (codex-pool) 只读安全/后端盲审：
 & $MMM exec --role reviewer --model gpt-6.2-astra `
@@ -209,7 +210,7 @@ $env:MMM_COORD_OWNER = "main-coord"
 | `5` | `timeout` | 超过 `--minutes` 总时长上限 | 是 |
 | `6` | `no_progress` / `thinking_runaway` | 超过 `--idle` 无进展，或纯思考零工具超过 `--max-think-min` | 是 |
 | `7` | `auth`（`missing_api_key` / `invalid_api_key`） | Cockpit Tools 密钥缺失或 401 失效（检查 `~/.codex/auth.json` 的 `agt_codex_*` 或 `MMM_CODEX_API_KEY`） | **否** |
-| `8` | `network`（含 502/503/504 `upstream_transient`） | 网络断连或上游瞬态故障，连续 >=2 次自动打印冷却、候补建议及号池实时诊断 | **否** |
+| `8` | `network`（含 TLS 断流、502/503/504 `upstream_transient`、`concurrency_limit`） | 网络断连、上游瞬态故障或并发限流（只读角色自动带抖动退避重试最多 2 次；Grok 自带跨进程并发=1 槽位锁；前序连续 >=2 次逻辑失败跳过自动重试并附带冷却与号池实时诊断） | **否** |
 | `9` | `boundary_violation` | 只读守卫金丝雀缺失、工具越权或路径逃逸 | 视角色（立即核查） |
 | `10` | `no_worktree_change`（`test_writer_zero_writes`） | 仅 `run --role test-writer` 零写入假成功拦截（确需纯只读分析可加 `--allow-no-write`；`exec` 无此码） | **否** |
 

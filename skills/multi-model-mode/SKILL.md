@@ -1,9 +1,9 @@
 ---
 name: multi-model-mode
-description: 用户的默认多模型工程工作模式（v2.4，含进度感知熔断、原生 Codex 双轨、Orca 透屏、四家号池查询与 Swarm 联合编排规范）。处理开发、调试、架构设计、技术调研、代码审查或启用 @[plugin:swarm] 并行协作时，由当前主模型担任统筹，按账号额度（Gemini > GPT > Grok > Claude）与模型专长调度多模型分工协作，严格执行「写审异家、测试先红后绿、前置只读隔离、进度感知熔断、脚本把关」。简单问答或单点小改直接完成。
+description: 用户的默认多模型工程工作模式（v2.4.1，含进度感知熔断、Grok 并发锁与只读退避重试、Codex 沙箱私有临时目录、原生 Codex 双轨、Orca 透屏、四家号池查询与 Swarm 联合编排规范）。处理开发、调试、架构设计、技术调研、代码审查或启用 @[plugin:swarm] 并行协作时，由当前主模型担任统筹，按账号额度（Gemini > GPT > Grok > Claude）与模型专长调度多模型分工协作，严格执行「写审异家、测试先红后绿、前置只读隔离、进度感知熔断、脚本把关」。简单问答或单点小改直接完成。
 ---
 
-# 多模型协作模式（Multi-Model Mode v2.4 · Windows / macOS 跨平台版）
+# 多模型协作模式（Multi-Model Mode v2.4.1 · Windows / macOS 跨平台版）
 
 核心原则：**先对齐再开工、不做过度设计、按额度与专长派活、写测试/写代码/审代码跨家隔离、先写测试真跑红并冻结再写代码跑绿、Windows 只读盲审前置守卫、进度感知熔断（5 轮软提醒 / 同点停滞 2 轮交仲裁 / 不收敛 4 轮硬停 / 12 轮安全硬顶）、用 `mmm-block`（Windows 下 `mmm-block.cmd`）脚本做硬性把关**。
 
@@ -43,7 +43,7 @@ description: 用户的默认多模型工程工作模式（v2.4，含进度感知
   - `5` = 总时长超时（默认 `30 分钟`）
   - `6` = 进展停滞（`no_progress`，默认 `10 分钟`）或纯思考零工具空转（`thinking_runaway`，默认 `test-writer 6m` / `writer 8m` / `reviewer 10m`）
   - `7` = 认证/密钥缺失或失效（`auth`：`missing_api_key` / `invalid_api_key`，请核对 `~/.codex/auth.json` 中的 `agt_codex_*` 或 `MMM_CODEX_API_KEY`，**不计入修复轮数**）
-  - `8` = 网络抖动/断连或上游 502/503/504 瞬态故障（`network` / `upstream_transient`，连续 >=2 次自动打印冷却与候补建议并附带 Grok/GPT 号池实时诊断，**不计入修复轮数**）
+  - `8` = 网络抖动/断连（含 TLS `close_notify` / `Upstream stream disconnected`）、上游 502/503/504 瞬态故障或并发限流（`network`：`connection` / `upstream_transient` / `concurrency_limit`；只读角色内置最多 2 次带抖动自动退避重试且每次重建只读快照与 canary，Grok 通道另带跨进程并发=1 槽位锁防撞车；连续 >=2 次自动打印冷却与候补建议并附带 Grok/GPT 号池实时诊断，**不计入修复轮数**；写手/测试手绝不自动重放）
   - `9` = 隔离边界违规（`boundary_violation`，如 `pi_ro_guard.ts` 金丝雀缺失或越界路径访问）
   - `10` = `run --role test-writer` 零写入假成功拦截（`no_worktree_change` / `test_writer_zero_writes`，**不计入修复轮数**；确需纯只读分析可显式加 `--allow-no-write`；无 Git 工作树的 `exec` 不含退出码 `10`）
 
@@ -51,7 +51,7 @@ description: 用户的默认多模型工程工作模式（v2.4，含进度感知
 
 ---
 
-## 三、核心铁律（`mmm-block` v2.4 脚本与前置只读守卫强制执行）
+## 三、核心铁律（`mmm-block` v2.4.1 脚本与前置只读守卫强制执行）
 
 1. **Windows 真实只读隔离（不造假、不降级偷放行）**
    - **`pi` 只读角色（`reviewer` / `grok-reviewer` / `arbitrator`）**：强制从受信任绝对路径加载 `scripts/pi_ro_guard.ts`（`--offline --no-approve --no-extensions -e <abs>/pi_ro_guard.ts --tools read,grep,find,ls`），工作目录指向剥离全部符号链接/重解析点与禁区路径的**临时只读快照**，启动时校验 `MMM_RO_GUARD_ACTIVE nonce=<随机串> sha256=<哈希>` 金丝雀，退出后复核工具调用记录，全过才记 `isolation_verified=true`。
@@ -60,8 +60,9 @@ description: 用户的默认多模型工程工作模式（v2.4，含进度感知
 2. **测写异家、写审异家、协调者直提交归属与高风险禁亲审**
    - 协调者直接修改工作树并 `mmm-block commit` 时，脚本自动标记 `writer_mode="coordinator_direct"` 并绑定 `coordinator_model`（默认 `gemini-4-neon`）为 `writer_model`，后续无法再由 Gemini 自己 `--self-review` 自写自审。
    - **高风险块（`--risk high`）**：严禁豁免测写异家，**严禁 `--self-review`**（无论登记还是 `merge/finish/set done` 消费侧均硬拒绝），必须有 2 份不同家族的独立子进程 `isolation_verified=true` 盲审通过记录（含至少 1 位安全终审模型）。
-3. **测试先红后绿、堵死新增测试漏网、防写测零写入空转、支持受控块内修订（`amend-tests`）**
-   - `test-writer` 派工自动核验工作树内容指纹与提交变动；若未改动任何文件（零写入空转）且未传 `--allow-no-write`，脚本直接以退出码 `10`（`no_worktree_change`）拦截而不静默放行 `rc=0`。
+3. **测试先红后绿、边界自动防呆、堵死新增测试漏网、支持受控块内修订（`amend-tests`）**
+   - `test-writer` 派工自动在提示词顶部注入边界前言（显式列出 `allowed.txt ∩ test_globs` 交集，禁止写生产代码、禁止在工作树建 `work/OUT.md` 等报告文件），事后仍硬校验并自动回滚越界文件；若未改动任何文件（零写入空转）且未传 `--allow-no-write`，脚本直接以退出码 `10`（`no_worktree_change`）拦截而不静默放行 `rc=0`。
+   - 原生 `codex` 写手/测试手在工作树内自动分配私有 `.mmm-tmp/<run_tag>/` 临时目录并写入 `.git/info/exclude`（同步注入 `TMP`/`TEMP`/`TMPDIR`/`PYTEST_DEBUG_TEMPROOT`/`PYTHONDONTWRITEBYTECODE=1` 与 `PYTEST_ADDOPTS="-p no:cacheprovider --basetemp=..."`），彻底解决 Windows 沙箱下 `pytest` 临时目录 ACL 报错，退出后自动清理零残留。
    - `red-check` 覆盖全栈测试失败正则（Python / Vitest / Jest / Node `node --test` TAP 与 spec / Go / Rust / Maven / Gradle，亦可在 `project.json` 配 `red_check_regex`）。
    - `commit` 与 `gate` 核对自块 `base_sha` 以来**全部**新增/修改的 `test_globs` 文件，任何未冻结的新测试文件一律拦截（堵死绕过冻结漏洞）。
    - 块内确需补充/修正测试时，严禁直接删 `frozen-tests.json`：走 `amend-tests <块> --reason "..."` 打开修订窗口（期间禁止 `writer/commit/review-pass/merge/finish/done`）→ 修改测试 → `red-check <块> --verify-red-on <旧SHA> -- <命令>`（在隔离快照上跑红，零污染工作树）→ `freeze-tests <块>`（旧映射归档到 `bak/frozen-tests.vN.json`，保持扁平 `frozen-tests.json` 兼容钩子，更新 `frozen-meta.json` 摘要使旧版盲审自动失效）。放弃修订可运行 `amend-tests <块> --abort`。
@@ -74,9 +75,9 @@ description: 用户的默认多模型工程工作模式（v2.4，含进度感知
 5. **进度感知熔断、孤儿回收与防死循环闸门（覆盖 `writer` 与协调者直提交，不误杀正常收敛修复）**
    - **三层渐进式熔断（看「有没有在收敛」，不搞小死数频繁打断）**：
      1. **软提醒不打断**：有效修复满 **5 轮**（或裸提交满 **10 次**）时，仅在 `stderr` 打印 `[软提醒]` 进度提示，只要仍在持续收敛就**自动继续推进**，绝不强行停机打扰用户。
-     2. **真卡死才交独立仲裁（同点停滞 2 轮 / 连续 2 次 `gate` 失败）**：脚本自动持久化每次审查 `FAIL` 的 `review_file_line_refs` 缺陷指纹并按 SHA 聚合多审查员裁决（同一 SHA 任一审查 `FAIL` 不受另一审查 `PASS` 覆盖）；仅当连续 **2 个修复 SHA 在同一 `文件:行号` 或同一文件未缩减缺陷数停滞**，或连续 **2 次 `gate` 失败** 时，才锁定并要求跑通一次有效独立隔离 `arbitrator`（支持 Plain 与 Markdown 包裹如 `**ARBITRATION: APPROVE**`、`> **ARBITRATION: REJECT**`、`## ARBITRATION: ...`、`` `ARBITRATION: ...` ``、`仲裁结论：...`，拒绝空结论与代码块内伪造标记；手工 `note` 无法解锁）。若问题持续向不同模块收敛递减（如 `3 -> 2 -> 1`），**不会**触发机械式仲裁！
+     2. **真卡死才交独立仲裁（同点停滞 2 轮 / 连续 2 次 `gate` 失败）**：脚本自动持久化每次审查 `FAIL` 的 `review_file_line_refs` 缺陷指纹（支持章节标题与 `- **BLOCKING**` / `**ADVISORY [LOW]**` 等行内单条作用域切分，避免建议项泄漏进阻塞统计）并按 SHA 聚合多审查员裁决（同一 SHA 任一审查 `FAIL` 不受另一审查 `PASS` 覆盖）；仅当连续 **2 个修复 SHA 在同一 `文件:行号` 或同一文件未缩减缺陷数停滞**，或连续 **2 次 `gate` 失败** 时，才锁定并要求跑通一次有效独立隔离 `arbitrator`（支持 Plain 与 Markdown 包裹及白名单修饰词如 `**ARBITRATION RULING: APPROVE_DIRECTION**`、`ARBITRATION DECISION:`、`ARBITRATION VERDICT:`、`ARBITRATION RESULT:`、`仲裁结论/裁决/结果：...`，拒绝模板占位符 `|` / `<...>`、空结论与代码块内伪造标记；手工 `note` 无法解锁）。若问题持续向不同模块收敛递减（如 `3 -> 2 -> 1`），**不会**触发机械式仲裁！
      3. **不收敛连败 4 轮硬停 & 高安全硬顶**：若连续 **4 个修复 SHA** 缺陷数未缩减或反复回潮至历史已见 `文件:行号`（`non_converging_streak >= 4`），或触及高安全防失控硬顶（**12 轮有效修复** / **18 次裸提交**），立即硬停向用户汇报拆块或拍板。
-   - **瞬态故障零扣轮**：因 `quota`、`auth`、`network`、`interrupted`、`orphaned` 失败的 `writer` **与 `reviewer`** 退出均**不计入有效修复轮数**。
+   - **瞬态故障零扣轮 & 精确轮次归属**：因 `quota`、`auth`、`network`（含 `concurrency_limit`）、`interrupted`、`orphaned` 失败的 `writer` **与 `reviewer`** 退出均**不计入有效修复轮数**；合并后的集成 `gate` 与纯 `base_sha` 基线 `gate` 不虚增修复轮数；`status` 检测到已合并但仍为 `in_progress` 的块会主动提醒执行 `finish` 收尾（不自动改状态）。
    - **孤儿 `spawn` 预防与回收**：`run`/`exec` 异常中断时 `finally` 自动补写 `exit` 并收口 Orca 看板；历史被强杀遗留的死亡孤儿 `spawn` 会在 `status` 中只读提示，可执行 `mmm-block status --reap-orphans [块名]` 幂等回收。
    - **一次性续杯**：经用户明确批准后，可在 `run` / `commit` 加 `--override-round-cap --reason "<批准说明>"` 扩展 `+4` 轮（有效修复 `12 -> 16`、裸提交 `18 -> 22`、不收敛上限 `4 -> 8`；单块最多使用 1 次，严禁无限续杯）。
 

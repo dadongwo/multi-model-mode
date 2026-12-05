@@ -1,4 +1,4 @@
-# Multi-Model Mode (`v2.4.0`)
+# Multi-Model Mode (`v2.4.1`)
 
 跨平台（Windows / macOS / Linux）多模型工程协作框架与把关脚本，配合 Antigravity (`agy`)、原生 Codex CLI (`codex`)、Pi (`pi`)、Orca 桌面端及原生 Swarm 看板使用，强制落实：
 
@@ -19,7 +19,7 @@
 multi-model-mode/
 ├── skills/
 │   └── multi-model-mode/           # Antigravity Skill 本体（安装到 ~/.gemini/config/skills/multi-model-mode）
-│       ├── SKILL.md                # 核心协作协议（v2.4）
+│       ├── SKILL.md                # 核心协作协议（v2.4.1）
 │       ├── agents/openai.yaml      # 元数据声明
 │       ├── config/models-policy.json # 四家路由、Codex 网关、默认思考档、看门狗与进度感知熔断策略
 │       ├── references/commands.md  # Windows PowerShell & Bash 完整命令参考
@@ -33,14 +33,15 @@ multi-model-mode/
 │       │   ├── mmm_retire.py       # 测试退役 / XPASS 核验模块
 │       │   ├── pi_ro_guard.ts      # Pi 前置只读路径 / 联接点 / 工具守卫扩展
 │       │   ├── hooks/              # Git 守卫钩子（mmm-hook / reference-transaction）
-│       │   └── tests/              # 248 条标准库离线回归测试（7 个测试套件）
+│       │   └── tests/              # 307 条标准库离线回归测试（8 个测试套件）
 │       │       ├── test_mmm_block.py
 │       │       ├── test_mmm_orca_and_exec.py
 │       │       ├── test_mmm_p0p1_upgrade.py
 │       │       ├── test_mmm_codex_cockpit.py
 │       │       ├── test_mmm_polish_cleanup.py
 │       │       ├── test_mmm_quota.py
-│       │       └── test_mmm_v24_budget.py
+│       │       ├── test_mmm_v24_budget.py
+│       │       └── test_mmm_v241_hotfix.py
 │       └── templates/              # BRIEF / HANDOFF / project.json 模板
 ├── rules/
 │   └── machine-safety.md           # 全局常驻安全禁令与任务分流规则（安装到 ~/.gemini/config/rules/machine-safety.md）
@@ -58,7 +59,7 @@ multi-model-mode/
 # 1. 安装到本机 Antigravity 目录（自动先备份旧版到 ~/Backups/，并同步安装 Git 守卫钩子）
 .\sync.ps1 install
 
-# 2. 运行全量 248 条标准库离线回归测试（仅需 Python 3.10+ 与 Node.js 22+）
+# 2. 运行全量 307 条标准库离线回归测试（仅需 Python 3.10+ 与 Node.js 22+）
 .\sync.ps1 test
 
 # 3. 本机调优 Skill 或规则后，反向拉回本仓库准备提交（自动做隐私/密钥扫描）
@@ -111,6 +112,15 @@ $env:MMM_COORD_OWNER = "main-coord"
 ---
 
 ## 更新日志
+
+### v2.4.1 (2026-12-05)
+- **行内/列表 `BLOCKING` / `ADVISORY` 精准作用域切分**：升级 `_split_review_sections()`，改为先剥行首引用/列表/加粗再认标签，严格区分章节标题与单条行内项（`- **ADVISORY** ...`、`ADVISORY [LOW]`、`BLOCKING — [HIGH]`、`ADVISORY（核验结论）`、`ADVISORY / 其余核验`），一条行内建议只管本条及缩进续行、绝不吞掉后续阻塞项；纯 `ADVISORY` 的 `FAIL` 报告仍硬判 `INVALID`，普通英文句首 `Blocking ...` 与 `## ADVISORY` 下描述性子标题（如 `### Blocking calls in the parser`）均不误切回阻塞。
+- **仲裁正则白名单与模板防呆**：`ARBITRATION_RE` 新增白名单修饰词（`RULING` / `DECISION` / `VERDICT` / `RESULT` 及中文 `仲裁裁决` / `仲裁结果`），修复 `**ARBITRATION RULING: APPROVE_DIRECTION**` 误拒；同时拦截照抄提示词模板的 `|` / `<...>` / `{{...}}` 占位符、无实质裁决（如 `pending`/`待定`）与非白名单词（如 `ARBITRATION note:`）。
+- **瞬态错误补全、去正文污染与越界子类型修正**：补齐 TLS 断流（`Upstream stream disconnected` / `peer closed connection` / `TLS close_notify` / `ECONNABORTED` / `EPIPE` / `EAI_AGAIN`）与并发撞车（`gateway_concurrency_limit` / `Concurrency limit exceeded` → `network/concurrency_limit`，退出码 `8` 不扣轮且不误报额度耗尽）；`pi`/`agy`/`codex` 解析器与非零退出分类均仅扫描结构化错误字段与 `stderr`/非 JSON 诊断行，绝不扫描模型回复正文或 JSON 事件体；越界工具调用与缺失金丝雀在 `run`/`exec` 中均优先于网络/额度错误并覆写清晰子类型（`tool_disallowed` / `path_escape` / `guard_canary_missing`），不再残留 `provider_error`。
+- **修复 `effective_rounds` 轮次归属虚增**：`gate` 事件写入权威 `gate_scope`（`block` / `integration` / `baseline`），`compute_block_budget()` 排除合入后的集成 `gate` 与纯 `base_sha` 基线 `gate` 对修复轮次的贡献，同时对合入后重开块内修改（`post_merge_block_activity`）继续正常计轮，并保持合入后 `gate` 失败阻断、未提交块内验证与 `coordinator_direct` 防刷计数不变。
+- **`test-writer` 边界前言自动注入 & Windows Codex 沙箱私有临时目录**：`test-writer` 派工自动前置注入 `allowed.txt ∩ test_globs` 交集说明及严禁改生产代码/严禁建 `work/OUT.md` 提醒，事后按逐文件内容哈希复核（可捕获对既有脏生产文件的增量修改及 `.mmm-tmp/` 旁路残留）；原生 `codex` 写手/测试手在工作树内以防符号链接/重解析点独占方式分配私有 `.mmm-tmp/<run_tag>/`（仅在 Git 仓库内安全写入 `.git/info/exclude`，剔除冲突 `PYTEST_ADDOPTS --basetemp`，注入 `TEMP`/`TMP`/`TMPDIR`/`PYTEST_DEBUG_TEMPROOT`/`PYTHONDONTWRITEBYTECODE=1` 与 Windows Python 3.13 ACL 继承 `sitecustomize.py` 兼容垫片），彻底消除 Windows Codex `unelevated` 沙箱 `pytest` 临时目录 ACL 报错，退出后防重解析点安全清理零残留。
+- **Grok 跨进程并发=1 槽位锁 + `run`/`exec` 只读角色有限退避重试**：新增本机跨进程 OS 文件锁（`families.grok.max_concurrency=1`，校验非符号链接与普通文件句柄，支持 `MMM_GROK_LOCK_DIR` / `MMM_GROK_SLOT_WAIT_SEC`）消除并行触发 `gateway_concurrency_limit`；`run` 与 `exec` 只读角色（`reviewer` / `grok-reviewer` / `arbitrator`）命中瞬态网络/503/并发错误时均在单一总时限内自动带抖动退避重试最多 2 次（每次排队后重新校验块状态与工作树/HEAD，重建只读快照与新 `guard_nonce`，记录 `retry_of`/`retry_attempt`，仅最终选中结果原子发布 `--out` 且异常必补写 `exit`；前序已连续 2 次逻辑派工网络失败时跳过自动重试并直接给冷却与号池诊断；写手/测试手严禁自动重试）。
+- **额度视图耗尽标注 & 严格只读 `status` 未收尾提醒**：`mmm_quota.py` 仅当同一权威快照源同时给出「周剩余为 0 且重置时间仍在未来」时将 Grok 账号标注为 `exhausted`（中文显示「额度耗尽」并从 `available_count` 扣除，跨快照/过期/缺值绝不误标）；普通 `mmm-block status` 严格只读（遇挂起恢复屏障仅提示不升级写锁回滚），仅当当前 `HEAD` 确已合入主线/`integration` 但仍为 `in_progress` 时输出醒目 `finish` 收尾提示（不自动改状态）。新增 `scripts/tests/test_mmm_v241_hotfix.py` 59 条回归测试（全量 307 条标准库离线回归测试全绿）。
 
 ### v2.4.0 (2026-12-03)
 - **进度感知防死循环熔断（取代小死数频繁打断）**：将 `models-policy.json` 与 `mmm_v2.DEFAULT_POLICY` 升级为三层渐进式熔断——有效修复 **5 轮软提醒**（仅 stderr 提示，收敛中自动续跑不打扰用户）、**12 轮安全硬顶**（裸提交 **10 软提醒 / 18 硬顶**）；仅当连续 **2 个修复 SHA 在同一 `文件:行号` 或同一文件未缩减缺陷停滞** 或连续 **2 次 `gate` 失败** 时触发独立仲裁，正常收敛修复（如缺陷数 `3 -> 2 -> 1`）不误杀；连续 **4 个 SHA 不收敛或回潮** 触发硬停机；一次性 `--override-round-cap` 扩展 `+4` 轮（单块仍严格限用 1 次）。

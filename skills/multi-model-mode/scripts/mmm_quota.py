@@ -527,6 +527,38 @@ def _normalize_grok_account(item, now_epoch):
     temp_ts = _parse_iso_ts(temp_until)
     ov_ts = _parse_iso_ts(overload_until)
 
+    used_pct = bsnap.get("usage_percent")
+    if used_pct is None:
+        used_pct = ex.get("usage_percent")
+    if used_pct is None:
+        used_pct = item.get("usage_percent")
+
+    weekly_rem = None
+    used_f = _to_finite_float(used_pct)
+    if used_f is not None:
+        weekly_rem = max(0, min(100, 100 - used_f))
+        if isinstance(weekly_rem, float) and weekly_rem.is_integer():
+            weekly_rem = int(weekly_rem)
+
+    period_end = bsnap.get("period_end") or ex.get("period_end") or item.get("period_end")
+
+    # Require usage_percent and period_end from the SAME authoritative snapshot source to confirm weekly exhaustion
+    # (prevents mixing a stale top-level 100% usage with a newer billing period's future period_end).
+    exhausted_confirmed = False
+    for src in (bsnap, ex, item):
+        if not isinstance(src, dict):
+            continue
+        has_u = src.get("usage_percent") is not None
+        has_p = src.get("period_end") is not None
+        if not (has_u or has_p):
+            continue
+        if has_u and has_p:
+            u_val = _to_finite_float(src.get("usage_percent"))
+            p_ts = _parse_iso_ts(src.get("period_end"))
+            if u_val is not None and (100.0 - u_val) <= 0.0 and p_ts is not None and p_ts > now_epoch:
+                exhausted_confirmed = True
+        break
+
     if status != "active" or schedulable is False:
         state = "unavailable"
     elif rl_ts is not None and rl_ts > now_epoch:
@@ -535,22 +567,10 @@ def _normalize_grok_account(item, now_epoch):
         state = "rate_limited"
     elif temp_ts is not None and temp_ts > now_epoch:
         state = "temp_paused"
+    elif exhausted_confirmed:
+        state = "exhausted"
     else:
         state = "available"
-
-    used_pct = bsnap.get("usage_percent")
-    if used_pct is None:
-        used_pct = ex.get("usage_percent")
-    if used_pct is None:
-        used_pct = item.get("usage_percent")
-
-    weekly_rem = None
-    if isinstance(used_pct, (int, float)):
-        weekly_rem = max(0, min(100, 100 - used_pct))
-        if isinstance(weekly_rem, float) and weekly_rem.is_integer():
-            weekly_rem = int(weekly_rem)
-
-    period_end = bsnap.get("period_end") or ex.get("period_end") or item.get("period_end")
     monthly_used = _to_finite_float(bsnap.get("monthly_used"))
     if monthly_used is None:
         used_c = _to_finite_float(bsnap.get("used_cents"))
@@ -692,7 +712,7 @@ def collect_grok_pool(
         accounts = [_normalize_grok_account(it, now_epoch) for it in raw_items]
         avail = sum(1 for a in accounts if a["state"] == "available")
         rl = sum(1 for a in accounts if a["state"] == "rate_limited")
-        unavail = sum(1 for a in accounts if a["state"] in ("unavailable", "temp_paused"))
+        unavail = sum(1 for a in accounts if a["state"] in ("unavailable", "temp_paused", "exhausted"))
 
         return {
             "ok": True,
@@ -797,7 +817,7 @@ def format_quota_report(report):
             "   - 共 %d 个账号 | 可用 %d | 限流冷却 %d | 不可用 %d"
             % (gp.get("total", 0), gp.get("available_count", 0), gp.get("rate_limited_count", 0), gp.get("unavailable_count", 0))
         )
-        state_zh = {"available": "可用", "rate_limited": "限流冷却", "temp_paused": "暂停", "unavailable": "不可用"}
+        state_zh = {"available": "可用", "rate_limited": "限流冷却", "temp_paused": "暂停", "unavailable": "不可用", "exhausted": "额度耗尽"}
         for a in (gp.get("accounts") or []):
             wk_s = "%s%%" % a["weekly_remaining_pct"] if a.get("weekly_remaining_pct") is not None else "-"
             extra_parts = []
