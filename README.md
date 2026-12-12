@@ -1,8 +1,9 @@
-# Multi-Model Mode (`v2.4.1`)
+# Multi-Model Mode (`v2.5.0`)
 
 跨平台（Windows / macOS / Linux）多模型工程协作框架与把关脚本，配合 Antigravity (`agy`)、原生 Codex CLI (`codex`)、Pi (`pi`)、Orca 桌面端及原生 Swarm 看板使用，强制落实：
 
-- **四家分工与原生 Codex 混合双轨**：按模型家族（Gemini / GPT / Grok / Claude）硬隔离；GPT 写手默认走原生 `codex` + Cockpit Tools 本地网关（隔离非 `%TEMP%` `CODEX_HOME` + Windows `unelevated` 沙箱 + `stdin` 传提示词，支持 `MMM_GPT_WRITER_RUNNER=pi` 一键回切），GPT / Grok 只读审查与仲裁**硬锁**在 `pi + pi_ro_guard.ts` 强只读隔离路径。
+- **四家最新模型分级与原生 Codex 混合双轨**：Gemini 4 分级（`gemini-4-neon` 均衡总管主力 + `gemini-4-carbon` 深度替补 + `gemini-4-hydrogen` 极速轻量档专供 Swarm `monitor` 与薄桥接、排除出高风险终审；移除已下线 `gemini-4-argon`）；GPT 引入新旗舰 `gpt-6.3-astra` 担纲高风险安全盲审与核心架构实现，`gpt-6.2-sol` 走原生 `codex` 写日常后端；Claude 5.5（`claude-sonnet-5-5` / `claude-opus-5-5`）额度充裕时积极担纲 TDD 写测、视觉精修与三家交叉辩论仲裁；Grok 4.7 卸下日常杂活，专职联网/X 实时调研与高风险独立第二审。
+- **专职 Grok 只读联网/X 调研通道（`mmm-block exec --role researcher`）**：仅开放于独立无 Git 事务的 `exec`（`run` 与 `review-pass` 硬拒），仅限 Grok 模型，强制校验 `~/.pi/agent/extensions` 及 `grok-search.ts`/`grok-x-search.ts`（含伴随 `.mjs`/`.json`）均为非符号链接/非联接点普通文件后，在 `pi_ro_guard.ts`（`search=1` 金丝雀校验）只读沙箱下放行 5 个 Grok 搜索工具且严禁偷带路径参数；所有离线代码盲审强制 `MMM_RO_ALLOW_SEARCH=0` 与 `search=0` 双重封死。
 - **一键查四家额度与号池（`mmm-block quota`）**：单条只读命令汇总 Gemini 4 & Claude 5.5（`agy /usage`）、Codex/GPT Cockpit 本地采样号池、Grok `sub2api` 管理员号池（`MMM_SUB2API_ADMIN_KEY` 仅存用户级环境变量，所有派工子进程自动剔除该密钥并禁用注册表回读，防跨站重定向与凭据泄漏）。
 - **测写异家、写审异家、高风险四家强隔离双审**：防止同家自写自审；高风险块严禁 `--self-review`，Windows 下明确要求四家全强隔离双审组合（凑不齐即硬停汇报，绝不降级单审）。
 - **先红后绿 + 冻结闭环 + 零写入防空转 + 受控块内补测**：先写测试真实跑红并冻结 SHA256；`test-writer` 零写入假成功拦截（退出码 `10`）；支持 `amend-tests` + `red-check --verify-red-on <旧SHA>` 在隔离快照上合规补测并作废旧审查票。
@@ -19,7 +20,7 @@
 multi-model-mode/
 ├── skills/
 │   └── multi-model-mode/           # Antigravity Skill 本体（安装到 ~/.gemini/config/skills/multi-model-mode）
-│       ├── SKILL.md                # 核心协作协议（v2.4.1）
+│       ├── SKILL.md                # 核心协作协议（v2.5.0）
 │       ├── agents/openai.yaml      # 元数据声明
 │       ├── config/models-policy.json # 四家路由、Codex 网关、默认思考档、看门狗与进度感知熔断策略
 │       ├── references/commands.md  # Windows PowerShell & Bash 完整命令参考
@@ -33,7 +34,7 @@ multi-model-mode/
 │       │   ├── mmm_retire.py       # 测试退役 / XPASS 核验模块
 │       │   ├── pi_ro_guard.ts      # Pi 前置只读路径 / 联接点 / 工具守卫扩展
 │       │   ├── hooks/              # Git 守卫钩子（mmm-hook / reference-transaction）
-│       │   └── tests/              # 307 条标准库离线回归测试（8 个测试套件）
+│       │   └── tests/              # 341 条标准库离线回归测试（9 个测试套件）
 │       │       ├── test_mmm_block.py
 │       │       ├── test_mmm_orca_and_exec.py
 │       │       ├── test_mmm_p0p1_upgrade.py
@@ -41,7 +42,8 @@ multi-model-mode/
 │       │       ├── test_mmm_polish_cleanup.py
 │       │       ├── test_mmm_quota.py
 │       │       ├── test_mmm_v24_budget.py
-│       │       └── test_mmm_v241_hotfix.py
+│       │       ├── test_mmm_v241_hotfix.py
+│       │       └── test_mmm_v25_models_and_researcher.py
 │       └── templates/              # BRIEF / HANDOFF / project.json 模板
 ├── rules/
 │   └── machine-safety.md           # 全局常驻安全禁令与任务分流规则（安装到 ~/.gemini/config/rules/machine-safety.md）
@@ -59,7 +61,7 @@ multi-model-mode/
 # 1. 安装到本机 Antigravity 目录（自动先备份旧版到 ~/Backups/，并同步安装 Git 守卫钩子）
 .\sync.ps1 install
 
-# 2. 运行全量 307 条标准库离线回归测试（仅需 Python 3.10+ 与 Node.js 22+）
+# 2. 运行全量 341 条标准库离线回归测试（仅需 Python 3.10+ 与 Node.js 22+）
 .\sync.ps1 test
 
 # 3. 本机调优 Skill 或规则后，反向拉回本仓库准备提交（自动做隐私/密钥扫描）
@@ -112,6 +114,19 @@ $env:MMM_COORD_OWNER = "main-coord"
 ---
 
 ## 更新日志
+
+### v2.5.0 (2026-12-12)
+- **四家最新模型矩阵全面升级（`models-policy.json` & `mmm_v2.DEFAULT_POLICY` 强一致）**：
+  - **Gemini 4**：`gemini-4-neon` 保持均衡总管主力，新增极速轻量档 `gemini-4-hydrogen`（`families.gemini.fast` 与 `routing.swarm_monitor` 首选，显式排除出 `high_risk_reviewers`，`model_family()` 同步支持 `hydrogen`），移除已下线的 `gemini-4-argon`。
+  - **GPT / Codex**：接入新旗舰 **`gpt-6.3-astra`** 作为 `families.gpt.flagship`、`security_reviewer` 与 `windows_high_risk_isolated_reviewers` 首选，并加入 `high_risk_reviewers` 与 `arbitrator_priority`；`gpt-6.2-sol` 保持日常后端主力。
+  - **Claude 5.5 & Grok 4.7 分工重构**：`routing.test_writer` 改为优先 `claude-sonnet-5-5` / `gpt-6.2-sol` / `gemini-4-neon`，不再让 Grok 承担日常写测杂活；强化 Claude 5.5 额度充裕时的三家交叉辩论、写测与仲裁职责；Grok 4.7 聚焦专职实时联网/X 调研（`routing.researcher`）与 Windows `risk=high` 四家强隔离第二审。
+- **新增严格只读 `mmm-block exec --role researcher`（仅限 `exec` + Grok 模型）**：
+  - `mmm-block run` 显式拒绝 `researcher`，彻底杜绝联网调研结果冒充正式块 `review-pass` 凭据。
+  - `exec --role researcher` 在获取 Grok 并发槽位锁后、启动进程前，通过防替换目录句柄（Windows）/ `O_NOFOLLOW | O_NONBLOCK` 描述符（POSIX）校验并直接读取 `~/.pi/agent/extensions` 下的 `grok-search.ts` / `grok-x-search.ts`（含伴随 `.mjs`/`.json`），复制到独立于 `--out` 与 `--cwd`（基于 `samefile` 双向防大小写别名重叠）的用户私有只读暂存目录（`~/.pi/agent/.mmm-exec-ext-stage/run-*`，Windows 原子赋予受保护本人专属 DACL `D:P` 并在句柄上复核所有权与 ACE 且持防删句柄至退出、POSIX 强制本人所有 `0700`，仅清理本次实际创建的目录）供 `pi` 加载；仍保持 `--no-extensions` 仅显式加载 `pi_ro_guard.ts` 与两份暂存扩展，去除 `--offline`，并通过 `--tools` 精准放行 4 个本地只读工具与 5 个 Grok 搜索工具。
+  - `pi_ro_guard.ts` 启动金丝雀新增 `search=0|1` 并对 `roots=` 做 URL 编码防路径空格伪造（`MMM_RO_ALLOW_SEARCH` 由 `unpriv_runner_env` 先剥离再由脚本硬写 `0` 或 `1`）；`mmm_v2.py` 的 `check_guard_canary` 强制全量扫描 stderr 要求唯一且无冲突的匹配金丝雀行（离线模式严拒缺失 `search=0` 与多行矛盾），`audit_readonly_tool_calls` 与 `StreamWatchdogState` 无条件校验全部 `tool_execution_end` 配对、工具名一致性、重复 ID 与守卫拦截事件；`mmm_orca.py` 白名单识别 5 个 Grok 搜索工具名且零查询词泄漏。
+- **Antigravity `v2.40` / 原生 `/swarm` / Orca `1.4+` 协同规范更新**：
+  - 规范原生 `/swarm` 搭配 `swarm_pane` 维护 `plan.json` Overview、轻量 `monitor` 选用 `gemini-4-hydrogen`、单会话 1 行派工回执，以及 Antigravity `Fork in New Git Worktree`、Auto 外部 Worktree 编辑权限与 Orca `orca search` 全文会话检索的互补用法。
+  - 新增 `scripts/tests/test_mmm_v25_models_and_researcher.py` 34 条专项离线回归测试（全量 341 条标准库离线回归测试全绿）。
 
 ### v2.4.1 (2026-12-05)
 - **行内/列表 `BLOCKING` / `ADVISORY` 精准作用域切分**：升级 `_split_review_sections()`，改为先剥行首引用/列表/加粗再认标签，严格区分章节标题与单条行内项（`- **ADVISORY** ...`、`ADVISORY [LOW]`、`BLOCKING — [HIGH]`、`ADVISORY（核验结论）`、`ADVISORY / 其余核验`），一条行内建议只管本条及缩进续行、绝不吞掉后续阻塞项；纯 `ADVISORY` 的 `FAIL` 报告仍硬判 `INVALID`，普通英文句首 `Blocking ...` 与 `## ADVISORY` 下描述性子标题（如 `### Blocking calls in the parser`）均不误切回阻塞。

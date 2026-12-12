@@ -25,7 +25,7 @@
   run <块> --role test-writer|writer|reviewer|arbitrator --model <id> --prompt-file <f> [--out <f>] [--minutes 30] [--idle 10] [--max-think-min N] [--override-round-cap --reason "..."]
     Windows 下 pi 盲审启用前置拦截钩子 pi_ro_guard.ts + 无符号链接只读快照 + nonce 金丝雀；强制测写/写审异家与进度感知熔断（5 轮软提醒 / 同点停滞 2 轮交仲裁 / 不收敛 4 轮硬停 / 12 轮安全硬顶）
   exec --role ... --model <id> --cwd <目录> --prompt-file <f> --out <f> [--audit-log <f>] [--minutes 30] [--idle 10] [--max-think-min N]
-    无 Git 事务独立执行器（供 Swarm 桥接与受限仓库使用，自带错误码分类与只读守卫，严禁充当块 review-pass 凭据）
+    无 Git 事务独立执行器（供 Swarm 桥接、受限仓库与 Grok 只读联网/X 调研 `--role researcher` 使用，自带错误码分类与只读守卫，严禁充当块 review-pass 凭据）
   quota [--json] [--no-agy] [--timeout 25]
     只读查看四家模型额度与号池明细（Gemini/Claude `agy /usage` + Codex Cockpit 号池 + Grok `sub2api` 管理员号池，无需锁与 coordDir）
   stop <块> [原因]                                 叫停进程组、写 cancelled 并锁工作树
@@ -255,6 +255,59 @@ def _is_under_dir(child, parent):
         return os.path.commonpath([c, p]) == p
     except Exception:
         return False
+
+
+def _nearest_existing_and_tail(path):
+    """Walk up from path until an existing filesystem entry is found, returning (existing_real, missing_tail)."""
+    cur = os.path.abspath(os.path.expanduser(path))
+    tail = []
+    visited = set()
+    while cur and cur not in visited:
+        visited.add(cur)
+        if os.path.exists(cur):
+            return os.path.realpath(cur), list(reversed(tail))
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        tail.append(os.path.basename(cur))
+        cur = parent
+    return os.path.realpath(cur), list(reversed(tail))
+
+
+def _same_or_ancestor_by_identity(descendant, ancestor):
+    """Return True if ancestor is identical to or contains descendant (samefile-aware on case-insensitive FS)."""
+    if _is_under_dir(descendant, ancestor):
+        return True
+    anc_exist, anc_tail = _nearest_existing_and_tail(ancestor)
+    desc_exist, desc_tail = _nearest_existing_and_tail(descendant)
+    if anc_tail:
+        try:
+            same_base = os.path.samefile(anc_exist, desc_exist)
+        except OSError:
+            same_base = False
+        if same_base and len(desc_tail) >= len(anc_tail):
+            if [p.casefold() for p in desc_tail[:len(anc_tail)]] == [p.casefold() for p in anc_tail]:
+                return True
+        return False
+    cur = desc_exist
+    visited = set()
+    while cur and cur not in visited:
+        visited.add(cur)
+        try:
+            if os.path.samefile(cur, anc_exist):
+                return True
+        except OSError:
+            pass
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+    return False
+
+
+def _paths_overlap(path_a, path_b):
+    """Return True if path_a and path_b overlap in either direction (case-insensitive alias safe)."""
+    return _same_or_ancestor_by_identity(path_a, path_b) or _same_or_ancestor_by_identity(path_b, path_a)
 
 
 def _is_home_or_ancestor(target_dir):
@@ -555,7 +608,7 @@ def model_family(model_id):
         return "gpt"
     if m.startswith("grok-"):
         return "grok"
-    if m.startswith(("gemini-", "neon", "carbon", "argon")):
+    if m.startswith(("gemini-", "neon", "carbon", "argon", "hydrogen")):
         return "gemini"
     if m.startswith(("claude-", "sonnet", "opus", "haiku")):
         return "claude"
@@ -954,6 +1007,8 @@ def unpriv_runner_env(use_project_cfg=True):
         "mmm_coord_token", "mmm_active_finish_txn", "mmm_finish_lock_fd",
         "mmm_finish_reentrant_tok", "mmm_finish_parent_pid", "mmm_finish_coord_dir",
         "mmm_sub2api_admin_key", "sub2api_admin_key",
+        "mmm_ro_allow_search", "mmm_ro_roots", "mmm_ro_roots_json",
+        "mmm_ro_guard_nonce", "mmm_ro_protected_re",
     })
     for k in list(env.keys()):
         if k.lower() in _STRIP_RUNNER_ENV:
@@ -2918,7 +2973,7 @@ def write_seatbelt_profile(role, wt, prompt_dir, sb_path, b, canary_tok=None):
     _write_no_symlink(sb_path, "\n".join(lines) + "\n")
     return tok
 
-def _build_ro_sandbox_preamble(snap_dir=None):
+def _build_ro_sandbox_preamble(snap_dir=None, allow_search=False):
     """Build standardized read-only sandbox boundary guidance; include sanitized top-level listing ONLY for snap_dir."""
     lines = [
         "> **Read-Only Sandbox Boundary（`MMM_RO_GUARD` 只读沙箱边界说明）**\n",
@@ -2926,6 +2981,10 @@ def _build_ro_sandbox_preamble(snap_dir=None):
         "> - Inspect files ONLY using relative paths inside `.` (or the explicitly provided prompt directory).\n",
         "> - **NEVER** call `ls`, `read`, `grep`, or `find` on `..`, `../..`, `~/coord`, `blocks/...`, or any external host path (including any harness/pi docs under `node_modules`) — doing so triggers a `boundary_violation`!\n",
     ]
+    if allow_search:
+        lines.append(
+            "> - **Grok Researcher Mode（联网 / X 只读调研授权）**: You MAY call `grok_web_search` and `grok_x_*` tools for live web / X research without passing filesystem path arguments, and you MUST cite exact URLs/dates for external facts. All local write/edit/bash operations remain strictly blocked.\n"
+        )
     if snap_dir and os.path.isdir(snap_dir):
         try:
             entries = []
@@ -3230,9 +3289,9 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
     elif fam in ("gemini", "claude"):
         if _IS_WIN and not _HAS_MACOS_SEATBELT and read_only:
             if block_risk(b) == "high":
-                die("高风险块（risk=high）在 Windows 下禁止使用无沙箱 agy（%s）执行只读审查/仲裁，请使用 pi（gpt-6.2-astra / grok-4.7）！" % model)
+                die("高风险块（risk=high）在 Windows 下禁止使用无沙箱 agy（%s）执行只读审查/仲裁，请使用 pi（gpt-6.3-astra / gpt-6.2-astra / grok-4.7）！" % model)
             if not bool(cfg.get("allow_win_agy_audited_review", False)):
-                die("Windows 下 agy（%s）缺少执行前只读隔离沙箱，已从严格隔离只读盲审候选池剔除！请改用 pi（gpt-6.2-astra / grok-4.7），或在 project.json 显式配置 allow_win_agy_audited_review=true 启用非沙箱审计模式。" % model)
+                die("Windows 下 agy（%s）缺少执行前只读隔离沙箱，已从严格隔离只读盲审候选池剔除！请改用 pi（gpt-6.3-astra / gpt-6.2-astra / grok-4.7），或在 project.json 显式配置 allow_win_agy_audited_review=true 启用非沙箱审计模式。" % model)
             if isinstance(out_meta, dict):
                 out_meta["isolation_level"] = "audited_non_sandboxed"
         mode = "plan" if read_only else "auto"
@@ -3952,9 +4011,9 @@ def _boundary_error_subtype(tool_viols=None, wd_viol=None):
     low = first.lower()
     if "guard_canary_missing" in low:
         return "guard_canary_missing"
-    if "disallowed_tool" in low or "run_command" in low or "bash" in low:
+    if "disallowed_tool" in low or "run_command" in low or "bash" in low or "tool_name_mismatch" in low:
         return "tool_disallowed"
-    if "outside" in low or "escape" in low or "protected" in low or "symlink" in low:
+    if "outside" in low or "escape" in low or "protected" in low or "symlink" in low or "search_tool_path_arg" in low:
         return "path_escape"
     return "boundary_violation"
 
@@ -4398,6 +4457,7 @@ def cmd_run(a):
                     ro_list = [r for r in (sub_cwd, pdir) if r]
                     runner_env["MMM_RO_ROOTS"] = os.pathsep.join(ro_list)
                     runner_env["MMM_RO_ROOTS_JSON"] = json.dumps(ro_list)
+                    runner_env["MMM_RO_ALLOW_SEARCH"] = "0"
                     if guard_nonce:
                         runner_env["MMM_RO_GUARD_NONCE"] = guard_nonce
                     if cfg.get("protected_path_regex"):
@@ -4610,12 +4670,15 @@ def cmd_run(a):
 
                     canary_ok_post = False
                     if read_only and runner_kind == "pi":
-                        canary_ok_post = bool(v2_mod.check_guard_canary(stderr_text, guard_nonce, guard_sha))
+                        canary_ok_post = bool(v2_mod.check_guard_canary(
+                            stderr_text, guard_nonce, guard_sha, expected_allow_search=False
+                        ))
                     tool_viols = []
                     soft_probes_list = []
                     if read_only:
                         tool_viols = v2_mod.audit_readonly_tool_calls(
                             parsed.get("tool_calls"), runner_kind, sub_cwd, allowed_roots or [sub_cwd], prot_re=prot_re,
+                            allow_search=False,
                             tool_executions=(parsed.get("tool_executions") if runner_kind == "pi" else None),
                             soft_probe_limit=(2 if soft_ls_allowed else 0),
                             guard_canary_ok=canary_ok_post,
@@ -7639,7 +7702,7 @@ def _parser_exec():
     import argparse
     wd = MODELS_POLICY.get("watchdog_defaults") or {}
     p = argparse.ArgumentParser(prog="mmm-block exec")
-    p.add_argument("--role", required=True, choices=["test-writer", "writer", "reviewer", "grok-reviewer", "arbitrator"])
+    p.add_argument("--role", required=True, choices=["test-writer", "writer", "reviewer", "grok-reviewer", "arbitrator", "researcher"])
     p.add_argument("--model", required=True)
     p.add_argument("--cwd", required=True)
     p.add_argument("--prompt-file", required=True)
@@ -7654,6 +7717,499 @@ def _parser_exec():
     og.add_argument("--orca-ui", dest="orca_ui", action="store_true", default=None)
     og.add_argument("--no-orca-ui", dest="orca_ui", action="store_false")
     return p
+
+
+_GROK_SEARCH_EXT_SPECS = (
+    ("grok-search.ts", ("grok-search.mjs",), ("grok-search.json",), ("grok_web_search",)),
+    ("grok-x-search.ts", ("grok-x-search.mjs", "grok-search.mjs"), ("grok-x-search.json",), (
+        "grok_x_keyword_search",
+        "grok_x_semantic_search",
+        "grok_x_user_search",
+        "grok_x_thread_fetch",
+    )),
+)
+_GROK_SEARCH_TOOLS = tuple(t for _e, _r, _o, ts in _GROK_SEARCH_EXT_SPECS for t in ts)
+_GROK_EXT_STAGE_DIRNAME = ".mmm-exec-ext-stage"
+
+
+def _trusted_home_dir():
+    """Return canonical absolute user home directory (documented single-user trust anchor)."""
+    raw_home = os.path.expanduser("~")
+    if not raw_home or raw_home.startswith("~") or not os.path.isabs(raw_home):
+        die("无法解析有效的绝对用户主目录路径，拒绝加载 Grok 搜索扩展：%r" % (raw_home,))
+    if not os.path.isdir(raw_home):
+        die("用户主目录不存在，无法加载 Grok 搜索扩展：%s" % raw_home)
+    return os.path.realpath(raw_home)
+
+
+def _trusted_grok_ext_stage_root():
+    """Owner-private staging root beneath trusted ~/.pi/agent (independent of --out and --cwd)."""
+    return os.path.join(_trusted_home_dir(), ".pi", "agent", _GROK_EXT_STAGE_DIRNAME)
+
+
+def _check_not_link_or_reparse_fail_closed(path):
+    """Fail-closed symlink/reparse check: returns lstat result or dies on link/reparse/unreadable error."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        die("无法检查 Grok 搜索扩展路径属性（按失败关闭策略拒绝）：%s (%s)" % (path, exc))
+    if stat.S_ISLNK(st.st_mode):
+        die("拒绝加载符号链接/重解析点 Grok 搜索扩展路径：%s" % path)
+    if _IS_WIN:
+        if getattr(st, "st_reparse_tag", 0) or (getattr(st, "st_file_attributes", 0) & 0x400):
+            die("拒绝加载 Windows 重解析点/联接点 Grok 搜索扩展路径：%s" % path)
+    return st
+
+
+def _win_read_verified_plain_file(file_path):
+    """Open file_path on Windows with FILE_FLAG_OPEN_REPARSE_POINT, verify regular non-reparse file on the handle, and read exact bytes."""
+    import msvcrt
+    class _BY_HANDLE_FILE_INFO(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", _wintypes.DWORD),
+            ("ftCreationTime", _wintypes.FILETIME),
+            ("ftLastAccessTime", _wintypes.FILETIME),
+            ("ftLastWriteTime", _wintypes.FILETIME),
+            ("dwVolumeSerialNumber", _wintypes.DWORD),
+            ("nFileSizeHigh", _wintypes.DWORD),
+            ("nFileSizeLow", _wintypes.DWORD),
+            ("nNumberOfLinks", _wintypes.DWORD),
+            ("nFileIndexHigh", _wintypes.DWORD),
+            ("nFileIndexLow", _wintypes.DWORD),
+        ]
+    _KERNEL32.CreateFileW.restype = _wintypes.HANDLE
+    _KERNEL32.CreateFileW.argtypes = [
+        _wintypes.LPCWSTR, _wintypes.DWORD, _wintypes.DWORD,
+        _wintypes.LPVOID, _wintypes.DWORD, _wintypes.DWORD, _wintypes.HANDLE,
+    ]
+    _KERNEL32.GetFileInformationByHandle.restype = _wintypes.BOOL
+    _KERNEL32.GetFileInformationByHandle.argtypes = [_wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFO)]
+    _KERNEL32.CloseHandle.restype = _wintypes.BOOL
+    _KERNEL32.CloseHandle.argtypes = [_wintypes.HANDLE]
+    invalid_h = ctypes.c_void_p(-1).value
+    # GENERIC_READ (0x80000000), FILE_SHARE_READ (0x0001), OPEN_EXISTING (3), FILE_FLAG_OPEN_REPARSE_POINT (0x00200000)
+    h = _KERNEL32.CreateFileW(file_path, 0x80000000, 0x0001, None, 3, 0x00200000, None)
+    if h == invalid_h or not h:
+        err = ctypes.get_last_error()
+        if err in (2, 3):  # ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+            return None
+        die("无法以防符号链接只读句柄打开 Grok 搜索扩展文件：%s (winerr=%d)" % (file_path, err))
+    info = _BY_HANDLE_FILE_INFO()
+    if not _KERNEL32.GetFileInformationByHandle(h, ctypes.byref(info)):
+        err = ctypes.get_last_error()
+        _KERNEL32.CloseHandle(h)
+        die("无法校验 Grok 搜索扩展文件句柄属性：%s (winerr=%d)" % (file_path, err))
+    if (info.dwFileAttributes & 0x10) or (info.dwFileAttributes & 0x400):
+        _KERNEL32.CloseHandle(h)
+        die("拒绝加载目录或符号链接/重解析点 Grok 搜索扩展文件：%s" % file_path)
+    try:
+        fd = msvcrt.open_osfhandle(h, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError as exc:
+        _KERNEL32.CloseHandle(h)
+        die("无法封装 Grok 搜索扩展文件句柄：%s (%s)" % (file_path, exc))
+    with os.fdopen(fd, "rb") as fh:
+        return fh.read()
+
+
+def _win_current_user_sid():
+    """Return current Windows process user SID string (e.g. 'S-1-5-21-...'), failing closed on error."""
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    _KERNEL32.GetCurrentProcess.restype = _wintypes.HANDLE
+    _KERNEL32.LocalFree.argtypes = [_wintypes.HLOCAL]
+    _KERNEL32.LocalFree.restype = _wintypes.HLOCAL
+    _KERNEL32.CloseHandle.argtypes = [_wintypes.HANDLE]
+    _KERNEL32.CloseHandle.restype = _wintypes.BOOL
+    adv.OpenProcessToken.argtypes = [_wintypes.HANDLE, _wintypes.DWORD, ctypes.POINTER(_wintypes.HANDLE)]
+    adv.OpenProcessToken.restype = _wintypes.BOOL
+    adv.GetTokenInformation.argtypes = [_wintypes.HANDLE, _wintypes.DWORD, _wintypes.LPVOID, _wintypes.DWORD, ctypes.POINTER(_wintypes.DWORD)]
+    adv.GetTokenInformation.restype = _wintypes.BOOL
+    adv.ConvertSidToStringSidW.argtypes = [_wintypes.LPVOID, ctypes.POINTER(_wintypes.LPWSTR)]
+    adv.ConvertSidToStringSidW.restype = _wintypes.BOOL
+    tok = _wintypes.HANDLE()
+    if not adv.OpenProcessToken(_KERNEL32.GetCurrentProcess(), 0x0008, ctypes.byref(tok)):
+        die("无法获取当前 Windows 进程令牌以校验私有暂存目录权限 (winerr=%d)" % ctypes.get_last_error())
+    try:
+        need = _wintypes.DWORD(0)
+        adv.GetTokenInformation(tok, 1, None, 0, ctypes.byref(need))
+        if not need.value:
+            die("无法读取当前 Windows 用户令牌长度 (winerr=%d)" % ctypes.get_last_error())
+        buf = ctypes.create_string_buffer(need.value)
+        if not adv.GetTokenInformation(tok, 1, buf, need.value, ctypes.byref(need)):
+            die("无法读取当前 Windows 用户 SID (winerr=%d)" % ctypes.get_last_error())
+        sid_ptr = ctypes.c_void_p.from_buffer(buf).value
+        sid_str_p = _wintypes.LPWSTR()
+        if not adv.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_str_p)):
+            die("无法格式化当前 Windows 用户 SID (winerr=%d)" % ctypes.get_last_error())
+        try:
+            sid_str = str(sid_str_p.value or "").strip()
+        finally:
+            _KERNEL32.LocalFree(sid_str_p)
+        if not sid_str.startswith("S-1-"):
+            die("解析得到非法 Windows 用户 SID：%r" % (sid_str,))
+        return sid_str
+    finally:
+        _KERNEL32.CloseHandle(tok)
+
+
+def _win_mkdir_owner_private(dir_path, user_sid):
+    """Atomically create dir_path on Windows with a protected owner-private DACL (current user + LocalSystem only)."""
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    class _SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("nLength", _wintypes.DWORD),
+            ("lpSecurityDescriptor", _wintypes.LPVOID),
+            ("bInheritHandle", _wintypes.BOOL),
+        ]
+    _KERNEL32.CreateDirectoryW.argtypes = [_wintypes.LPCWSTR, ctypes.POINTER(_SECURITY_ATTRIBUTES)]
+    _KERNEL32.CreateDirectoryW.restype = _wintypes.BOOL
+    _KERNEL32.LocalFree.argtypes = [_wintypes.HLOCAL]
+    _KERNEL32.LocalFree.restype = _wintypes.HLOCAL
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        _wintypes.LPCWSTR, _wintypes.DWORD, ctypes.POINTER(_wintypes.LPVOID), ctypes.POINTER(_wintypes.ULONG),
+    ]
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = _wintypes.BOOL
+    sddl = "D:P(A;OICI;FA;;;%s)(A;OICI;FA;;;SY)" % user_sid
+    sd = _wintypes.LPVOID()
+    if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+        die("无法构造 Windows 私有目录安全描述符 (winerr=%d)" % ctypes.get_last_error())
+    try:
+        sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), sd, False)
+        ok = _KERNEL32.CreateDirectoryW(dir_path, ctypes.byref(sa))
+        if not ok:
+            err = ctypes.get_last_error()
+            if err == 183:  # ERROR_ALREADY_EXISTS
+                raise FileExistsError(dir_path)
+            die("无法创建 Windows 私有扩展暂存目录：%s (winerr=%d)" % (dir_path, err))
+    finally:
+        _KERNEL32.LocalFree(sd)
+
+
+def _win_verify_owner_private_handle(h_dir, dir_path, user_sid):
+    """Verify via pinned directory handle that owner is current user and DACL is protected (D:P) with only user+SY allow ACEs."""
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    _KERNEL32.LocalFree.argtypes = [_wintypes.HLOCAL]
+    _KERNEL32.LocalFree.restype = _wintypes.HLOCAL
+    adv.GetSecurityInfo.argtypes = [
+        _wintypes.HANDLE, _wintypes.DWORD, _wintypes.DWORD,
+        ctypes.POINTER(_wintypes.LPVOID), ctypes.POINTER(_wintypes.LPVOID),
+        ctypes.POINTER(_wintypes.LPVOID), ctypes.POINTER(_wintypes.LPVOID),
+        ctypes.POINTER(_wintypes.LPVOID),
+    ]
+    adv.GetSecurityInfo.restype = _wintypes.DWORD
+    adv.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        _wintypes.LPVOID, _wintypes.DWORD, _wintypes.DWORD,
+        ctypes.POINTER(_wintypes.LPWSTR), ctypes.POINTER(_wintypes.ULONG),
+    ]
+    adv.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = _wintypes.BOOL
+    sd = _wintypes.LPVOID()
+    sec_info = 0x00000001 | 0x00000004  # OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+    rc = adv.GetSecurityInfo(h_dir, 1, sec_info, None, None, None, None, ctypes.byref(sd))
+    if rc != 0 or not sd:
+        die("无法通过句柄读取 Windows 私有暂存目录安全描述符（按失败关闭策略拒绝）：%s (winerr=%d)" % (dir_path, rc))
+    try:
+        out_p = _wintypes.LPWSTR()
+        if not adv.ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, sec_info, ctypes.byref(out_p), None):
+            die("无法解析 Windows 私有暂存目录 SDDL：%s (winerr=%d)" % (dir_path, ctypes.get_last_error()))
+        try:
+            sddl = str(out_p.value or "")
+        finally:
+            _KERNEL32.LocalFree(out_p)
+    finally:
+        _KERNEL32.LocalFree(sd)
+
+    m = re.fullmatch(r"O:([^:()]+)D:([^()]*)(.+)", sddl)
+    if not m:
+        die("拒绝使用安全描述符异常或无 DACL 的 Windows 扩展暂存目录：%s" % dir_path)
+    owner_sid, dacl_flags, aces_raw = m.group(1), m.group(2), m.group(3)
+    if owner_sid.upper() != user_sid.upper():
+        die("拒绝使用非当前用户所有的 Windows 扩展暂存目录：%s (owner=%s)" % (dir_path, owner_sid))
+    if "P" not in dacl_flags:
+        die("拒绝使用未阻断权限继承（缺少 D:P）的 Windows 扩展暂存目录：%s" % dir_path)
+    aces = re.findall(r"\(([^()]*)\)", aces_raw)
+    if not aces or "".join("(%s)" % a for a in aces) != aces_raw:
+        die("拒绝使用含无法解析 ACE 的 Windows 扩展暂存目录：%s" % dir_path)
+    allowed_sids = {user_sid.upper(), "SY", "S-1-5-18"}
+    has_owner_allow = False
+    for ace in aces:
+        parts = ace.split(";")
+        if len(parts) != 6:
+            die("拒绝使用含非标准 ACE 的 Windows 扩展暂存目录：%s" % dir_path)
+        ace_type, _ace_flags, _rights, _obj, _inh, acct_sid = parts
+        at_u = ace_type.upper()
+        acct_u = acct_sid.upper()
+        if at_u in ("D", "OD", "XD"):
+            continue
+        if at_u not in ("A", "OA", "XA"):
+            die("拒绝使用含未知授权类型 ACE(%s) 的 Windows 扩展暂存目录：%s" % (ace_type, dir_path))
+        if acct_u not in allowed_sids:
+            die("拒绝使用授权给非本人主体（%s）的 Windows 扩展暂存目录：%s" % (acct_sid, dir_path))
+        if acct_u == user_sid.upper():
+            has_owner_allow = True
+    if not has_owner_allow:
+        die("Windows 扩展暂存目录缺少当前用户授权条目：%s" % dir_path)
+
+
+def _read_verified_grok_search_extensions(check_stage_root=False):
+    """Verify and read all required/optional Grok search extension files directly from pinned/O_NOFOLLOW handles.
+
+    Trust model:
+    - The user's canonical home directory (validated non-empty absolute path) is the trust anchor.
+    - Every directory hop (.pi -> agent -> extensions) and every required (.ts/.mjs) and present
+      optional (.json) file is verified on pinned handles (Windows) or O_NOFOLLOW|O_NONBLOCK dir_fds
+      (POSIX) and read straight from the verified handle to prevent check-to-use substitution or FIFO hangs.
+    - When check_stage_root=True, also validates any pre-existing owner-private staging root
+      (~/.pi/agent/.mmm-exec-ext-stage) is a non-link directory with safe owner-only permissions.
+    """
+    home_dir = _trusted_home_dir()
+    pi_dir = os.path.join(home_dir, ".pi")
+    agent_dir = os.path.join(pi_dir, "agent")
+    ext_dir = os.path.join(agent_dir, "extensions")
+    stage_root = os.path.join(agent_dir, _GROK_EXT_STAGE_DIRNAME)
+
+    required_files = []
+    optional_files = []
+    seen_req = set()
+    seen_opt = set()
+    entry_names = []
+    for entry_name, req_companions, opt_companions, _tools in _GROK_SEARCH_EXT_SPECS:
+        entry_names.append(entry_name)
+        for fn in (entry_name,) + tuple(req_companions):
+            if fn not in seen_req:
+                seen_req.add(fn)
+                required_files.append(fn)
+        for fn in tuple(opt_companions):
+            if fn not in seen_opt and fn not in seen_req:
+                seen_opt.add(fn)
+                optional_files.append(fn)
+
+    file_bytes = {}
+    if _IS_WIN:
+        pinned = []
+        try:
+            for d in (pi_dir, agent_dir, ext_dir):
+                st_d = _check_not_link_or_reparse_fail_closed(d)
+                if st_d is None:
+                    die("未找到 Grok 搜索扩展目录：%s（请先安装 grok-search.ts 与 grok-x-search.ts）" % d)
+                if not stat.S_ISDIR(st_d.st_mode):
+                    die("Grok 搜索扩展目录路径不是普通目录：%s" % d)
+                pinned.append(_win_pin_plain_dir(d))
+            if check_stage_root:
+                st_sr = _check_not_link_or_reparse_fail_closed(stage_root)
+                if st_sr is not None:
+                    if not stat.S_ISDIR(st_sr.st_mode):
+                        die("Grok 搜索扩展暂存根目录必须是普通目录：%s" % stage_root)
+                    h_sr = _win_pin_plain_dir(stage_root)
+                    pinned.append(h_sr)
+                    _win_verify_owner_private_handle(h_sr, stage_root, _win_current_user_sid())
+            ext_dir_real = os.path.realpath(ext_dir)
+            for fn in required_files:
+                fp = os.path.join(ext_dir_real, fn)
+                st_f = _check_not_link_or_reparse_fail_closed(fp)
+                if st_f is None:
+                    die("缺少必需的 Grok 搜索扩展文件：%s" % fp)
+                if not stat.S_ISREG(st_f.st_mode):
+                    die("Grok 搜索扩展文件必须是普通文件：%s" % fp)
+                data = _win_read_verified_plain_file(fp)
+                if data is None:
+                    die("缺少必需的 Grok 搜索扩展文件：%s" % fp)
+                file_bytes[fn] = data
+            for fn in optional_files:
+                fp = os.path.join(ext_dir_real, fn)
+                st_f = _check_not_link_or_reparse_fail_closed(fp)
+                if st_f is None:
+                    continue
+                if not stat.S_ISREG(st_f.st_mode):
+                    die("Grok 搜索扩展伴随文件必须是普通文件：%s" % fp)
+                data = _win_read_verified_plain_file(fp)
+                if data is not None:
+                    file_bytes[fn] = data
+        finally:
+            for h in reversed(pinned):
+                try:
+                    _KERNEL32.CloseHandle(h)
+                except Exception:
+                    pass
+    else:
+        o_dir = getattr(os, "O_DIRECTORY", 0)
+        o_nonblock = getattr(os, "O_NONBLOCK", 0)
+        fds = []
+        try:
+            cur_fd = os.open(home_dir, os.O_RDONLY | o_dir)
+            fds.append(cur_fd)
+            agent_fd = None
+            for part in (".pi", "agent", "extensions"):
+                try:
+                    nxt_fd = os.open(part, os.O_RDONLY | o_dir | _O_NOFOLLOW, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    die("未找到 Grok 搜索扩展目录：%s（请先安装 grok-search.ts 与 grok-x-search.ts）" % ext_dir)
+                except OSError as exc:
+                    die("拒绝加载非普通或符号链接 Grok 搜索扩展目录：%s (%s)" % (ext_dir, exc))
+                fds.append(nxt_fd)
+                cur_fd = nxt_fd
+                if part == "agent":
+                    agent_fd = nxt_fd
+            if check_stage_root and agent_fd is not None:
+                try:
+                    sr_fd = os.open(_GROK_EXT_STAGE_DIRNAME, os.O_RDONLY | o_dir | _O_NOFOLLOW, dir_fd=agent_fd)
+                except FileNotFoundError:
+                    sr_fd = None
+                except OSError as exc:
+                    die("拒绝使用非普通或符号链接的 Grok 扩展暂存根目录：%s (%s)" % (stage_root, exc))
+                if sr_fd is not None:
+                    fds.append(sr_fd)
+                    st_sr = os.fstat(sr_fd)
+                    if st_sr.st_uid != os.getuid() or (st_sr.st_mode & 0o077) != 0:
+                        die("拒绝使用非本人所有或权限过宽的 Grok 扩展暂存根目录：%s (mode=%o)" % (stage_root, stat.S_IMODE(st_sr.st_mode)))
+            for fn in required_files:
+                try:
+                    ffd = os.open(fn, os.O_RDONLY | _O_NOFOLLOW | o_nonblock, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    die("缺少必需的 Grok 搜索扩展文件：%s" % os.path.join(ext_dir, fn))
+                except OSError as exc:
+                    die("拒绝加载符号链接或不可读 Grok 搜索扩展文件：%s (%s)" % (os.path.join(ext_dir, fn), exc))
+                with os.fdopen(ffd, "rb") as fh:
+                    if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                        die("Grok 搜索扩展文件必须是普通文件：%s" % os.path.join(ext_dir, fn))
+                    file_bytes[fn] = fh.read()
+            for fn in optional_files:
+                try:
+                    ffd = os.open(fn, os.O_RDONLY | _O_NOFOLLOW | o_nonblock, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    die("拒绝加载符号链接或不可读 Grok 搜索扩展伴随文件：%s (%s)" % (os.path.join(ext_dir, fn), exc))
+                with os.fdopen(ffd, "rb") as fh:
+                    if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                        die("Grok 搜索扩展伴随文件必须是普通文件：%s" % os.path.join(ext_dir, fn))
+                    file_bytes[fn] = fh.read()
+        finally:
+            for fd in reversed(fds):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return entry_names, file_bytes, list(_GROK_SEARCH_TOOLS)
+
+
+def _close_win_handles(handles):
+    for h in reversed(handles or ()):
+        try:
+            _KERNEL32.CloseHandle(h)
+        except Exception:
+            pass
+
+
+def _stage_grok_search_extensions(stage_dir, sub_cwd):
+    """Verify source extensions and materialize immutable read-only copies inside owner-private ~/.pi/agent/.mmm-exec-ext-stage.
+
+    Returns (entry_paths, search_tools, pinned_handles):
+    - Staging lives outside both --out and --cwd so callers cannot share-tamper or let the model read staged configs.
+    - On Windows, pinned non-deletable handles on stage_root and stage_dir are returned and held across runner startup
+      and execution until cleanup in finally:.
+    - On POSIX, stage_root and stage_dir are created/verified via dir_fd with owner-only 0o700 permissions.
+    """
+    entry_names, file_bytes, search_tools = _read_verified_grok_search_extensions(check_stage_root=True)
+    stage_root = os.path.dirname(stage_dir)
+    run_leaf = os.path.basename(stage_dir)
+    if _paths_overlap(stage_root, sub_cwd):
+        die("exec --role researcher 禁止工作目录与私有扩展暂存根目录重叠：%s" % sub_cwd)
+
+    pinned_handles = []
+    created_stage_dir = False
+    if _IS_WIN:
+        temp_pins = []
+        try:
+            user_sid = _win_current_user_sid()
+            home_dir = _trusted_home_dir()
+            pi_dir = os.path.join(home_dir, ".pi")
+            agent_dir = os.path.join(pi_dir, "agent")
+            for d in (pi_dir, agent_dir):
+                st_d = _check_not_link_or_reparse_fail_closed(d)
+                if st_d is None or not stat.S_ISDIR(st_d.st_mode):
+                    die("Grok 搜索扩展父目录无效：%s" % d)
+                temp_pins.append(_win_pin_plain_dir(d))
+            st_sr = _check_not_link_or_reparse_fail_closed(stage_root)
+            if st_sr is None:
+                try:
+                    _win_mkdir_owner_private(stage_root, user_sid)
+                except FileExistsError:
+                    pass
+                st_sr = _check_not_link_or_reparse_fail_closed(stage_root)
+            if st_sr is None or not stat.S_ISDIR(st_sr.st_mode):
+                die("Grok 搜索扩展暂存根目录必须是普通目录：%s" % stage_root)
+            h_sr = _win_pin_plain_dir(stage_root)
+            pinned_handles.append(h_sr)
+            _win_verify_owner_private_handle(h_sr, stage_root, user_sid)
+            _win_mkdir_owner_private(stage_dir, user_sid)
+            created_stage_dir = True
+            st_run = _check_not_link_or_reparse_fail_closed(stage_dir)
+            if st_run is None or not stat.S_ISDIR(st_run.st_mode):
+                die("Grok 搜索扩展单次暂存目录无效：%s" % stage_dir)
+            h_run = _win_pin_plain_dir(stage_dir)
+            pinned_handles.append(h_run)
+            _win_verify_owner_private_handle(h_run, stage_dir, user_sid)
+            o_bin = getattr(os, "O_BINARY", 0)
+            for fn, data in file_bytes.items():
+                dst = os.path.join(stage_dir, fn)
+                wfd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | o_bin, 0o400)
+                with os.fdopen(wfd, "wb") as wf:
+                    wf.write(data)
+                try:
+                    os.chmod(dst, stat.S_IREAD)
+                except OSError:
+                    pass
+        except BaseException:
+            _close_win_handles(pinned_handles)
+            pinned_handles.clear()
+            if created_stage_dir and os.path.exists(stage_dir):
+                v2_mod.make_dir_writable_and_rmtree(stage_dir)
+            raise
+        finally:
+            _close_win_handles(temp_pins)
+    else:
+        o_dir = getattr(os, "O_DIRECTORY", 0)
+        fds = []
+        try:
+            home_dir = _trusted_home_dir()
+            cur_fd = os.open(home_dir, os.O_RDONLY | o_dir)
+            fds.append(cur_fd)
+            for part in (".pi", "agent"):
+                nxt_fd = os.open(part, os.O_RDONLY | o_dir | _O_NOFOLLOW, dir_fd=cur_fd)
+                fds.append(nxt_fd)
+                cur_fd = nxt_fd
+            try:
+                os.mkdir(_GROK_EXT_STAGE_DIRNAME, 0o700, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            sr_fd = os.open(_GROK_EXT_STAGE_DIRNAME, os.O_RDONLY | o_dir | _O_NOFOLLOW, dir_fd=cur_fd)
+            fds.append(sr_fd)
+            st_sr = os.fstat(sr_fd)
+            if st_sr.st_uid != os.getuid() or (st_sr.st_mode & 0o077) != 0:
+                die("拒绝使用非本人所有或权限过宽的 Grok 扩展暂存根目录：%s (mode=%o)" % (stage_root, stat.S_IMODE(st_sr.st_mode)))
+            os.mkdir(run_leaf, 0o700, dir_fd=sr_fd)
+            created_stage_dir = True
+            run_fd = os.open(run_leaf, os.O_RDONLY | o_dir | _O_NOFOLLOW, dir_fd=sr_fd)
+            fds.append(run_fd)
+            st_run = os.fstat(run_fd)
+            if st_run.st_uid != os.getuid() or (st_run.st_mode & 0o077) != 0:
+                die("拒绝使用权限异常的 Grok 扩展暂存子目录：%s (mode=%o)" % (stage_dir, stat.S_IMODE(st_run.st_mode)))
+            for fn, data in file_bytes.items():
+                wfd = os.open(fn, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o400, dir_fd=run_fd)
+                with os.fdopen(wfd, "wb") as wf:
+                    wf.write(data)
+        except BaseException:
+            if created_stage_dir and os.path.exists(stage_dir):
+                v2_mod.make_dir_writable_and_rmtree(stage_dir)
+            raise
+        finally:
+            for fd in reversed(fds):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return [os.path.join(stage_dir, en) for en in entry_names], search_tools, pinned_handles
 
 def _win_pin_plain_dir(dir_path):
     """Open dir_path on Windows without FILE_SHARE_DELETE, verifying on the handle it is a real non-reparse dir."""
@@ -7680,9 +8236,9 @@ def _win_pin_plain_dir(dir_path):
     _KERNEL32.CloseHandle.restype = _wintypes.BOOL
     _KERNEL32.CloseHandle.argtypes = [_wintypes.HANDLE]
     invalid_h = ctypes.c_void_p(-1).value
-    # FILE_LIST_DIRECTORY (0x0001) | FILE_READ_ATTRIBUTES (0x0080), share READ|WRITE only (NO FILE_SHARE_DELETE!)
+    # READ_CONTROL (0x00020000) | FILE_LIST_DIRECTORY (0x0001) | FILE_READ_ATTRIBUTES (0x0080), NO FILE_SHARE_DELETE!
     h = _KERNEL32.CreateFileW(
-        dir_path, 0x0001 | 0x0080, 0x0001 | 0x0002, None, 3,
+        dir_path, 0x00020000 | 0x0001 | 0x0080, 0x0001 | 0x0002, None, 3,
         0x02000000 | 0x00200000, None,
     )
     if h == invalid_h or not h:
@@ -7839,14 +8395,21 @@ def cmd_exec(a):
     fam = model_family(o.model)
     if fam == "unknown":
         die("无法识别模型 %s 的家族（需以 gpt-/grok-/gemini-/claude- 开头）" % o.model)
+    if o.role == "researcher" and fam != "grok":
+        die("exec --role researcher 仅支持 Grok 家族模型（如 grok-4.7 / grok-4.6），当前模型 %s 属于 %s" % (o.model, fam))
     if not os.path.isfile(o.prompt_file):
         die("找不到 prompt 文件：" + o.prompt_file)
     sub_cwd = os.path.realpath(os.path.expanduser(o.cwd))
     if not os.path.isdir(sub_cwd):
         die("exec 工作目录不存在：" + sub_cwd)
-    read_only = o.role in ("reviewer", "grok-reviewer", "arbitrator")
+    is_researcher = (o.role == "researcher")
+    read_only = o.role in ("reviewer", "grok-reviewer", "arbitrator", "researcher")
+    allow_search = bool(is_researcher)
     if read_only and _is_home_or_ancestor(sub_cwd):
         die("拒绝以 $HOME（家目录）或其祖先目录作为 exec 只读工作目录：%s" % sub_cwd)
+    ext_stage_root = _trusted_grok_ext_stage_root() if allow_search else None
+    if ext_stage_root and _paths_overlap(ext_stage_root, sub_cwd):
+        die("exec --role researcher 禁止工作目录与私有扩展暂存区重叠：%s" % sub_cwd)
     raw_out_exp = os.path.expanduser(o.out)
     if os.path.islink(raw_out_exp):
         die("exec 输出路径 --out 不能是符号链接：" + raw_out_exp)
@@ -7870,6 +8433,7 @@ def cmd_exec(a):
         att_err = os.path.join(exec_out_dir, "exec-%s-%s.stderr.log" % (o.role, att_run_tag))
         att_pdir = os.path.join(exec_out_dir, ".mmm-exec-prompt-%s" % att_run_tag)
         att_pcopy = os.path.join(att_pdir, "exec-prompt-%s.md" % att_run_tag)
+        att_ext_dir = os.path.join(ext_stage_root, "run-%s" % att_run_tag) if (allow_search and ext_stage_root) else None
         att_nonce = None
         att_sha = None
         att_iso = "none"
@@ -7897,8 +8461,11 @@ def cmd_exec(a):
             ]
         elif fam in ("gpt", "grok"):
             provider = _resolve_pi_provider(fam)
-            att_cmd = list(PI_CMD_PREFIX) + [
-                "--offline", "--no-approve",
+            att_cmd = list(PI_CMD_PREFIX)
+            if not allow_search:
+                att_cmd.append("--offline")
+            att_cmd += [
+                "--no-approve",
                 "--provider", provider, "--model", o.model, "--thinking", effort,
                 "--no-session", "--no-context-files", "--no-mcp", "--no-skills",
                 "--no-extensions", "--no-prompt-templates", "--mode", "json",
@@ -7909,21 +8476,28 @@ def cmd_exec(a):
                     die("缺少受信只读路径守卫脚本：%s" % guard_p)
                 att_sha = v2_mod.file_sha256(guard_p)
                 att_nonce = v2_mod.new_nonce()
-                att_iso = "pre_exec_guard"
-                att_cmd += ["-e", guard_p, "--tools", "read,grep,find,ls"]
+                if allow_search:
+                    att_iso = "pre_exec_guard_search"
+                    att_cmd += ["-e", guard_p]
+                    for entry_name, _req, _opt, _tools in _GROK_SEARCH_EXT_SPECS:
+                        att_cmd += ["-e", os.path.join(att_ext_dir, entry_name)]
+                    att_cmd += ["--tools", ",".join(["read", "grep", "find", "ls"] + list(_GROK_SEARCH_TOOLS))]
+                else:
+                    att_iso = "pre_exec_guard"
+                    att_cmd += ["-e", guard_p, "--tools", "read,grep,find,ls"]
             else:
                 att_cmd += ["--tools", "read,edit,write,bash,grep,find,ls"]
             att_cmd += ["-p", "@" + att_pcopy]
         else:
             if read_only:
-                die("exec 只读角色禁止使用无前置守卫的 agy（%s），请使用 pi（gpt-6.2-astra / grok-4.7）" % o.model)
+                die("exec 只读角色禁止使用无前置守卫的 agy（%s），请使用 pi（gpt-6.3-astra / gpt-6.2-astra / grok-4.7）" % o.model)
             att_cmd = [AGY_BIN, "--model", canonical_model_id(o.model), "--mode", "auto",
                        "--effort", effort, "--output-format", "stream-json",
                        "--add-dir", sub_cwd, "--add-dir", att_pdir, "-p",
                        "请读取任务说明 %s 并在 %s 中执行。" % (att_pcopy, sub_cwd)]
         return {
             "cmd": att_cmd, "log": att_log, "err_log": att_err,
-            "prompt_dir": att_pdir, "prompt_copy": att_pcopy,
+            "prompt_dir": att_pdir, "prompt_copy": att_pcopy, "ext_dir": att_ext_dir,
             "guard_nonce": att_nonce, "guard_sha": att_sha, "iso_level": att_iso,
             "codex_home": att_codex_home, "codex_last_msg": att_codex_last, "codex_gw": att_codex_gw,
         }
@@ -7932,6 +8506,8 @@ def cmd_exec(a):
     ts_init = time.strftime("%Y%m%d-%H%M%S")
     first_run_tag = "%s-%s" % (ts_init, first_run_id.split("-")[-1])
     if o.dry_run:
+        if allow_search:
+            _read_verified_grok_search_extensions(check_stage_root=True)
         dry_spec = _build_exec_attempt(first_run_id, first_run_tag)
         print(json.dumps(dry_spec["cmd"], ensure_ascii=False)); return
 
@@ -7959,6 +8535,7 @@ def cmd_exec(a):
         err_log = spec["err_log"]
         exec_prompt_dir = spec["prompt_dir"]
         exec_prompt_copy = spec["prompt_copy"]
+        exec_ext_dir = spec["ext_dir"]
         guard_nonce = spec["guard_nonce"]
         guard_sha = spec["guard_sha"]
         iso_level = spec["iso_level"]
@@ -7998,11 +8575,12 @@ def cmd_exec(a):
         if read_only and runner_kind == "pi":
             runner_env["MMM_RO_ROOTS"] = os.pathsep.join([sub_cwd, exec_prompt_dir])
             runner_env["MMM_RO_ROOTS_JSON"] = json.dumps([sub_cwd, exec_prompt_dir])
+            runner_env["MMM_RO_ALLOW_SEARCH"] = "1" if allow_search else "0"
             if guard_nonce:
                 runner_env["MMM_RO_GUARD_NONCE"] = guard_nonce
 
         start = time.time()
-        wd_state = v2_mod.StreamWatchdogState(start)
+        wd_state = v2_mod.StreamWatchdogState(start, allow_search=allow_search)
         orca_sess = orca_mod.OrcaLiveSession(
             sub_cwd, cli_flag=o.orca_ui, dry_run=False,
             guard_paths=[exec_out_dir, os.path.dirname(audit_log)],
@@ -8017,6 +8595,8 @@ def cmd_exec(a):
         parent_pid = os.getpid()
         parent_ct = orca_mod._pid_create_time(parent_pid)
         exec_stdin_f = None
+        ext_stage_pins = []
+        ext_dir_created = False
         try:
             with _acquire_provider_slot(fam, max_wait_override=rem_before_slot):
                 if runner_kind == "codex" and not read_only:
@@ -8027,7 +8607,7 @@ def cmd_exec(a):
                         with open(os.path.realpath(o.prompt_file), encoding="utf-8", errors="replace") as orig_pf:
                             orig_exec_prompt = orig_pf.read()
                         with open(exec_prompt_copy, "w", encoding="utf-8", newline="\n") as epf:
-                            epf.write(_build_ro_sandbox_preamble(snap_dir=None) + orig_exec_prompt)
+                            epf.write(_build_ro_sandbox_preamble(snap_dir=None, allow_search=allow_search) + orig_exec_prompt)
                     else:
                         shutil.copy2(os.path.realpath(o.prompt_file), exec_prompt_copy)
                     lf = open(log, "w", encoding="utf-8")
@@ -8047,7 +8627,7 @@ def cmd_exec(a):
                         isolation_requested=(iso_level if read_only else None),
                         max_think_min=max_think_min,
                     )
-                    # Recheck deadline AFTER synchronous Orca startup and immediately BEFORE Popen!
+                    # Recheck deadline AFTER synchronous Orca startup and stage verified extensions immediately BEFORE Popen!
                     if time.monotonic() >= overall_deadline:
                         orca_sess.abort("timeout")
                         _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=None,
@@ -8055,6 +8635,9 @@ def cmd_exec(a):
                                    isolation_level=iso_level, isolation_verified=False, out=out, log=log, **retry_meta)
                         exit_emitted = True
                         sys.exit(5)
+                    if allow_search and exec_ext_dir:
+                        _se, _st, ext_stage_pins = _stage_grok_search_extensions(exec_ext_dir, sub_cwd)
+                        ext_dir_created = True
                     proc = subprocess.Popen(_normalize_exec_argv(cmd, env=runner_env), cwd=sub_cwd, env=runner_env,
                                             stdin=(exec_stdin_f if exec_stdin_f is not None else subprocess.DEVNULL),
                                             stdout=lf, stderr=ef, start_new_session=True)
@@ -8138,6 +8721,11 @@ def cmd_exec(a):
                                 except OSError: pass
                             if os.path.exists(exec_prompt_dir):
                                 v2_mod.make_dir_writable_and_rmtree(exec_prompt_dir)
+                            if ext_stage_pins:
+                                _close_win_handles(ext_stage_pins)
+                                ext_stage_pins.clear()
+                            if ext_dir_created and exec_ext_dir and os.path.exists(exec_ext_dir):
+                                v2_mod.make_dir_writable_and_rmtree(exec_ext_dir)
 
                 if not cleaned_ok:
                     die("exec 派工进程 PID=%s 未能确认终止，拒绝解析日志与发布正式结果" % (proc.pid if proc is not None else "?"))
@@ -8174,8 +8762,15 @@ def cmd_exec(a):
                         why = r_cls or "provider_error"
                         error_subtype = st_cls or error_subtype
                     if read_only and runner_kind == "pi":
-                        guard_ok = v2_mod.check_guard_canary(stderr_text, guard_nonce, guard_sha)
-                        tool_viols = v2_mod.audit_readonly_tool_calls(parsed.get("tool_calls"), "pi", sub_cwd, allowed_roots)
+                        guard_ok = v2_mod.check_guard_canary(
+                            stderr_text, guard_nonce, guard_sha, expected_allow_search=allow_search
+                        )
+                        tool_viols = v2_mod.audit_readonly_tool_calls(
+                            parsed.get("tool_calls"), "pi", sub_cwd, allowed_roots,
+                            allow_search=allow_search,
+                            tool_executions=parsed.get("tool_executions"),
+                            guard_canary_ok=guard_ok,
+                        )
                         runner_had_activity = bool(parsed.get("tool_calls") or parsed.get("last_text"))
                         if tool_viols:
                             # Observed prohibited tool access ALWAYS takes precedence over provider/network/quota errors!

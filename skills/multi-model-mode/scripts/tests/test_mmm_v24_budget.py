@@ -215,7 +215,7 @@ args = sys.argv[1:]
 guard = Path(args[args.index("-e") + 1])
 nonce = os.environ["MMM_RO_GUARD_NONCE"]
 digest = hashlib.sha256(guard.read_bytes()).hexdigest()
-print(f"MMM_RO_GUARD_ACTIVE nonce={nonce} sha256={digest}", file=sys.stderr)
+print(f"MMM_RO_GUARD_ACTIVE nonce={nonce} sha256={digest} search=0", file=sys.stderr)
 
 prompt_arg = args[args.index("-p") + 1]
 assert prompt_arg.startswith("@"), prompt_arg

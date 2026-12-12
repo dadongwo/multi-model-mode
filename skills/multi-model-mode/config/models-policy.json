@@ -5,8 +5,9 @@
     "gemini": {
       "runner": "agy",
       "primary": "gemini-4-neon",
-      "fallbacks": ["gemini-4-carbon", "gemini-4-argon"],
-      "high_risk_reviewers": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"],
+      "fast": "gemini-4-hydrogen",
+      "fallbacks": ["gemini-4-carbon", "gemini-4-hydrogen"],
+      "high_risk_reviewers": ["gemini-4-neon", "gemini-4-carbon"],
       "default_effort": {
         "writer": "high",
         "reviewer": "high",
@@ -28,10 +29,11 @@
       "model_aliases": {},
       "providers": ["codex-pool"],
       "primary": "gpt-6.2-sol",
-      "security_reviewer": "gpt-6.2-astra",
+      "flagship": "gpt-6.3-astra",
+      "security_reviewer": "gpt-6.3-astra",
       "frontend": "gpt-6.1-terra",
-      "fallbacks": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
-      "high_risk_reviewers": ["gpt-6.2-astra", "gpt-6-astra"],
+      "fallbacks": ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
+      "high_risk_reviewers": ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra"],
       "default_effort": {
         "writer": "high",
         "test-writer": "medium",
@@ -51,7 +53,8 @@
         "test-writer": "medium",
         "reviewer": "high",
         "writer": "high",
-        "arbitrator": "high"
+        "arbitrator": "high",
+        "researcher": "medium"
       }
     },
     "claude": {
@@ -63,17 +66,20 @@
       "protect_threshold_pct": 30,
       "default_effort": {
         "writer": "high",
+        "test-writer": "medium",
         "reviewer": "high",
         "arbitrator": "high"
       }
     }
   },
   "routing": {
-    "test_writer": ["grok-4.7", "grok-4.6", "gpt-6.2-sol"],
-    "backend_writer": ["gpt-6.2-sol", "gemini-4-neon", "claude-sonnet-5-5"],
-    "frontend_writer": ["gemini-4-neon", "gpt-6.1-terra", "claude-sonnet-5-5"],
-    "arbitrator_priority": ["claude-opus-5-5", "gpt-6.2-astra", "gemini-4-neon", "grok-4.7"],
-    "windows_high_risk_isolated_reviewers": ["gpt-6.2-astra", "grok-4.7"]
+    "test_writer": ["claude-sonnet-5-5", "gpt-6.2-sol", "gemini-4-neon", "grok-4.7"],
+    "backend_writer": ["gpt-6.2-sol", "gpt-6.3-astra", "gemini-4-neon", "claude-sonnet-5-5"],
+    "frontend_writer": ["gemini-4-neon", "claude-sonnet-5-5", "gpt-6.1-terra"],
+    "researcher": ["grok-4.7", "grok-4.6"],
+    "swarm_monitor": ["gemini-4-hydrogen", "gemini-4-neon"],
+    "arbitrator_priority": ["claude-opus-5-5", "gpt-6.3-astra", "gpt-6.2-astra", "gemini-4-neon", "grok-4.7"],
+    "windows_high_risk_isolated_reviewers": ["gpt-6.3-astra", "gpt-6.2-astra", "grok-4.7"]
   },
   "watchdog_defaults": {
     "minutes": 30,
@@ -85,7 +91,8 @@
       "writer": 8,
       "reviewer": 10,
       "grok-reviewer": 10,
-      "arbitrator": 10
+      "arbitrator": 10,
+      "researcher": 8
     }
   },
   "round_caps": {

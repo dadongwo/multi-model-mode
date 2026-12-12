@@ -53,7 +53,11 @@ _PATH_TOOLS = frozenset({
     "grep_search", "find_by_name", "list_dir",
 })
 _CMD_TOOLS = frozenset({"bash", "run_command", "shell", "exec"})
-_KNOWN_EXTRA_TOOLS = frozenset({"search", "glob", "think", "todo", "ask"})
+_KNOWN_EXTRA_TOOLS = frozenset({
+    "search", "glob", "think", "todo", "ask",
+    "grok_web_search", "grok_x_keyword_search", "grok_x_semantic_search",
+    "grok_x_user_search", "grok_x_thread_fetch",
+})
 _SAFE_CMD_PROGS = frozenset({
     "pytest", "python", "python3", "git", "npm", "pnpm", "yarn",
     "node", "npx", "cargo", "go", "mvn", "gradle", "rg", "tsc", "vitest", "jest",

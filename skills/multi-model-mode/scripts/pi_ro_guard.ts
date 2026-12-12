@@ -4,6 +4,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ALLOWED_RO_TOOLS = new Set(["read", "grep", "find", "ls"]);
+const ALLOWED_RO_SEARCH_TOOLS = new Set([
+  "grok_web_search",
+  "grok_x_keyword_search",
+  "grok_x_semantic_search",
+  "grok_x_user_search",
+  "grok_x_thread_fetch",
+]);
+const PATH_ARG_KEYS_LOWER = new Set([
+  "path", "file", "dir", "cwd", "target", "filename", "filepath", "directory",
+  "directorypath", "searchpath", "absolutepath",
+]);
 const IS_WIN = process.platform === "win32";
 const WIN_DRIVE_REL_RE = /^[A-Za-z]:(?![\\/])/;
 const WIN_DEVICE_OR_EXT_RE = /^(?:\\\\[?.]\\|\/\/[?.]\/)/;
@@ -104,6 +115,7 @@ export default function mmmRoGuard(pi: any) {
   });
 
   const nonce = (process.env.MMM_RO_GUARD_NONCE || "").trim();
+  const allowSearch = (process.env.MMM_RO_ALLOW_SEARCH || "").trim() === "1";
   const protPattern = (process.env.MMM_RO_PROTECTED_RE || "").trim();
   let protRe: RegExp | null = null;
   if (protPattern) {
@@ -178,26 +190,35 @@ export default function mmmRoGuard(pi: any) {
     const parts = ["MMM_RO_GUARD_ACTIVE"];
     if (nonce) parts.push(`nonce=${nonce}`);
     parts.push(`sha256=${digest}`);
-    parts.push(`roots=${roots.map((r) => r.key).join(",")}`);
+    parts.push(`search=${allowSearch ? "1" : "0"}`);
+    parts.push(`roots=${roots.map((r) => encodeURIComponent(r.key)).join(",")}`);
     process.stderr.write(parts.join(" ") + "\n");
   });
 
   pi.on("tool_call", async (event: any) => {
     const toolName = String(event?.toolName || event?.name || "").trim();
-    if (!ALLOWED_RO_TOOLS.has(toolName)) {
+    const isSearchTool = allowSearch && ALLOWED_RO_SEARCH_TOOLS.has(toolName);
+    if (!ALLOWED_RO_TOOLS.has(toolName) && !isSearchTool) {
       const reason = `MMM_RO_GUARD blocked non-readonly tool: ${toolName}`;
       if (typeof event?.block === "function") event.block(reason);
       return { block: true, reason };
     }
     const input = event?.input ?? event?.args ?? {};
-    const pathKeys = ["path", "file", "dir", "cwd", "target", "filename", "filepath", "directory"];
     const targets: unknown[] = [];
     if (input && typeof input === "object") {
-      for (const k of pathKeys) {
-        if (k in input && input[k] !== undefined && input[k] !== null) {
+      for (const k of Object.keys(input)) {
+        if (PATH_ARG_KEYS_LOWER.has(k.toLowerCase()) && input[k] !== undefined && input[k] !== null) {
           targets.push(input[k]);
         }
       }
+    }
+    if (isSearchTool) {
+      if (targets.length > 0) {
+        const reason = `MMM_RO_GUARD blocked unexpected path argument on search tool: ${toolName}`;
+        if (typeof event?.block === "function") event.block(reason);
+        return { block: true, reason };
+      }
+      return undefined;
     }
     if (targets.length === 0) targets.push(".");
     for (const t of targets) {

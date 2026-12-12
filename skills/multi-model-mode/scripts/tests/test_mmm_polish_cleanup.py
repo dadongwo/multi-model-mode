@@ -108,7 +108,7 @@ def emit(obj):
 
 nonce = os.environ.get("MMM_RO_GUARD_NONCE", "")
 sha = hashlib.sha256(open(CFG["guard_ts"], "rb").read()).hexdigest()
-sys.stderr.write("MMM_RO_GUARD_ACTIVE nonce=%s sha256=%s\n" % (nonce, sha))
+sys.stderr.write("MMM_RO_GUARD_ACTIVE nonce=%s sha256=%s search=0\n" % (nonce, sha))
 sys.stderr.flush()
 
 if CFG.get("dump_roots"):
@@ -289,8 +289,8 @@ class TestHighRiskReviewersSingleSource(unittest.TestCase):
         got = mmm_v2.high_risk_reviewers_from_policy(policy)
         self.assertIsInstance(got, (set, frozenset))
         self.assertEqual(set(got), {
-            "gpt-6.2-astra", "gpt-6-astra", "claude-opus-5-5",
-            "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon",
+            "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra", "claude-opus-5-5",
+            "gemini-4-neon", "gemini-4-carbon",
         })
 
     def test_helper_on_custom_policy(self):

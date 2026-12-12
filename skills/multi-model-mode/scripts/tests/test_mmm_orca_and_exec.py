@@ -149,7 +149,7 @@ if "-e" in sys.argv and os.environ.get("MMM_RO_GUARD_NONCE") and mode != "no_gua
     idx = sys.argv.index("-e")
     if idx + 1 < len(sys.argv) and os.path.isfile(sys.argv[idx + 1]):
         sha = hashlib.sha256(open(sys.argv[idx + 1], "rb").read()).hexdigest()
-    sys.stderr.write("MMM_RO_GUARD_ACTIVE nonce=%s sha256=%s\n" % (nonce, sha))
+    sys.stderr.write("MMM_RO_GUARD_ACTIVE nonce=%s sha256=%s search=0\n" % (nonce, sha))
     sys.stderr.flush()
 
 PASS = "Independent review of the candidate.\nVERDICT: PASS\nNo blocking defect remains.\n"

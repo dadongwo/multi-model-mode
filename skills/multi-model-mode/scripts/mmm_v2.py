@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""multi-model-mode v2.4.1 core helpers (policy, stream parsing, guard, snapshot, progress-aware budget)."""
+"""multi-model-mode v2.5.0 core helpers (policy, stream parsing, guard, snapshot, progress-aware budget)."""
 import hashlib
 import io
 import json
@@ -19,7 +19,14 @@ DEFAULT_POLICY = {
     "schema_version": 2,
     "priority": ["gemini", "gpt", "grok", "claude"],
     "families": {
-        "gemini": {"runner": "agy", "primary": "gemini-4-neon", "fallbacks": ["gemini-4-carbon", "gemini-4-argon"], "high_risk_reviewers": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"], "default_effort": {"writer": "high", "reviewer": "high", "arbitrator": "high"}},
+        "gemini": {
+            "runner": "agy",
+            "primary": "gemini-4-neon",
+            "fast": "gemini-4-hydrogen",
+            "fallbacks": ["gemini-4-carbon", "gemini-4-hydrogen"],
+            "high_risk_reviewers": ["gemini-4-neon", "gemini-4-carbon"],
+            "default_effort": {"writer": "high", "reviewer": "high", "arbitrator": "high"},
+        },
         "gpt": {
             "runner": "pi",
             "writer_runner": "codex",
@@ -35,24 +42,48 @@ DEFAULT_POLICY = {
             "model_aliases": {},
             "providers": ["codex-pool"],
             "primary": "gpt-6.2-sol",
-            "security_reviewer": "gpt-6.2-astra",
-            "fallbacks": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
-            "high_risk_reviewers": ["gpt-6.2-astra", "gpt-6-astra"],
+            "flagship": "gpt-6.3-astra",
+            "security_reviewer": "gpt-6.3-astra",
+            "frontend": "gpt-6.1-terra",
+            "fallbacks": ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
+            "high_risk_reviewers": ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra"],
             "default_effort": {"writer": "high", "test-writer": "medium", "reviewer": "high", "arbitrator": "high"},
         },
-        "grok": {"runner": "pi", "providers": ["grok-pool", "sub2api-grok"], "primary": "grok-4.7", "fallbacks": ["grok-4.7", "grok-4.6"], "high_risk_reviewers": [], "max_concurrency": 1, "slot_wait_seconds": 180, "default_effort": {"test-writer": "medium", "reviewer": "high", "writer": "high", "arbitrator": "high"}},
-        "claude": {"runner": "agy", "primary": "claude-sonnet-5-5", "arbitrator": "claude-opus-5-5", "fallbacks": ["claude-opus-5-5", "claude-sonnet-5-5"], "high_risk_reviewers": ["claude-opus-5-5"], "default_effort": {"writer": "high", "reviewer": "high", "arbitrator": "high"}},
+        "grok": {
+            "runner": "pi",
+            "providers": ["grok-pool", "sub2api-grok"],
+            "primary": "grok-4.7",
+            "fallbacks": ["grok-4.7", "grok-4.6"],
+            "high_risk_reviewers": [],
+            "max_concurrency": 1,
+            "slot_wait_seconds": 180,
+            "default_effort": {"test-writer": "medium", "reviewer": "high", "writer": "high", "arbitrator": "high", "researcher": "medium"},
+        },
+        "claude": {
+            "runner": "agy",
+            "primary": "claude-sonnet-5-5",
+            "arbitrator": "claude-opus-5-5",
+            "fallbacks": ["claude-opus-5-5", "claude-sonnet-5-5"],
+            "high_risk_reviewers": ["claude-opus-5-5"],
+            "protect_threshold_pct": 30,
+            "default_effort": {"writer": "high", "test-writer": "medium", "reviewer": "high", "arbitrator": "high"},
+        },
     },
     "routing": {
-        "arbitrator_priority": ["claude-opus-5-5", "gpt-6.2-astra", "gemini-4-neon", "grok-4.7"],
-        "windows_high_risk_isolated_reviewers": ["gpt-6.2-astra", "grok-4.7"],
+        "test_writer": ["claude-sonnet-5-5", "gpt-6.2-sol", "gemini-4-neon", "grok-4.7"],
+        "backend_writer": ["gpt-6.2-sol", "gpt-6.3-astra", "gemini-4-neon", "claude-sonnet-5-5"],
+        "frontend_writer": ["gemini-4-neon", "claude-sonnet-5-5", "gpt-6.1-terra"],
+        "researcher": ["grok-4.7", "grok-4.6"],
+        "swarm_monitor": ["gemini-4-hydrogen", "gemini-4-neon"],
+        "arbitrator_priority": ["claude-opus-5-5", "gpt-6.3-astra", "gpt-6.2-astra", "gemini-4-neon", "grok-4.7"],
+        "windows_high_risk_isolated_reviewers": ["gpt-6.3-astra", "gpt-6.2-astra", "grok-4.7"],
     },
     "watchdog_defaults": {
         "minutes": 30,
         "idle_minutes": 10,
         "ro_transient_retries": 2,
         "ro_retry_base_seconds": 4.0,
-        "max_think_minutes_by_role": {"test-writer": 6, "writer": 8, "reviewer": 10, "grok-reviewer": 10, "arbitrator": 10},
+        "max_think_minutes_by_role": {"test-writer": 6, "writer": 8, "reviewer": 10, "grok-reviewer": 10, "arbitrator": 10, "researcher": 8},
     },
     "round_caps": {
         "soft_warn_rounds": 5,
@@ -195,6 +226,13 @@ _ARB_DECISION_OK_RE = re.compile(
 )
 
 RO_TOOLS_PI = frozenset({"read", "grep", "find", "ls"})
+RO_SEARCH_TOOLS_PI = frozenset({
+    "grok_web_search",
+    "grok_x_keyword_search",
+    "grok_x_semantic_search",
+    "grok_x_user_search",
+    "grok_x_thread_fetch",
+})
 RO_TOOLS_AGY = frozenset({
     "read_file", "view_file", "grep_search", "find_by_name", "list_dir",
     "read", "grep", "find", "ls",
@@ -203,6 +241,7 @@ RO_PATH_ARG_KEYS = (
     "path", "Path", "file", "File", "dir", "DirectoryPath", "SearchPath", "AbsolutePath",
     "cwd", "target", "filename", "filepath", "directory",
 )
+_RO_PATH_ARG_KEYS_LOWER = frozenset(k.lower() for k in RO_PATH_ARG_KEYS)
 
 MULTI_STACK_RED_RE = re.compile(
     r"(?:==+\s*FAILURES\s*==+|FAILED\s+\S+::|\b\d+\s+failed\b|FAIL\s+\S+\.(?:test|spec)\.|"
@@ -307,7 +346,7 @@ def resolve_runner_kind(policy, family, role, env=None):
         return "pi"
     if fam == "gpt":
         # Hard security invariant: GPT read-only roles MUST stay on pi + pi_ro_guard.ts
-        if rl in ("reviewer", "grok-reviewer", "arbitrator"):
+        if rl in ("reviewer", "grok-reviewer", "arbitrator", "researcher"):
             return "pi"
         env_src = os.environ if env is None else env
         override = str(env_src.get("MMM_GPT_WRITER_RUNNER") or "").strip().lower()
@@ -596,10 +635,14 @@ def parse_pi_jsonl_file(jsonl_path, out_path, write_out=True):
                         rec = exec_by_id[cid]
                         if rec["has_end"] or (tname and tname != rec["tool_name"]):
                             rec["duplicate_id"] = True
+                            if tname and tname != rec["tool_name"] and not rec.get("end_tool_mismatch"):
+                                rec["end_tool_mismatch"] = tname
                         else:
                             rec["has_end"] = True
                             rec["is_error"] = (is_err is True)
                             rec["result_text"] = res_text
+                            if tname:
+                                rec["end_tool_name"] = tname
                     else:
                         tool_executions.append({
                             "call_id": cid if isinstance(cid, str) and cid.strip() else None,
@@ -932,19 +975,52 @@ def parse_codex_jsonl_file(jsonl_path, stderr_path, out_path, last_msg_path=None
     }
 
 
-def check_guard_canary(stderr_text, expected_nonce, expected_sha=None):
+def check_guard_canary(stderr_text, expected_nonce, expected_sha=None, expected_allow_search=None):
+    """Verify an unambiguous MMM_RO_GUARD_ACTIVE canary line in stderr.
+
+    Security invariants:
+    - Separates security tokens from trailing ``roots=...`` payloads so filesystem paths can never
+      spoof security tokens.
+    - Scans ALL lines in ``stderr_text`` matching ``MMM_RO_GUARD_ACTIVE`` (and ``expected_nonce``
+      when provided); requires EXACTLY ONE matching line (rejects duplicate or contradictory lines).
+    - Requires exact single ``sha256=<expected_sha>`` when ``expected_sha`` is provided.
+    - Requires exact single ``search=1`` when ``expected_allow_search is True``, and exact single
+      ``search=0`` when ``expected_allow_search is False`` (never accepts omitted ``search=``).
+    """
     if not stderr_text or "MMM_RO_GUARD_ACTIVE" not in stderr_text:
         return False
+    matched_sec_tokens = []
     for line in stderr_text.splitlines():
-        tokens = line.split()
-        if "MMM_RO_GUARD_ACTIVE" not in tokens:
+        raw_tokens = line.split()
+        if "MMM_RO_GUARD_ACTIVE" not in raw_tokens:
             continue
-        if expected_nonce and ("nonce=%s" % expected_nonce) not in tokens:
+        sec_tokens = []
+        for tok in raw_tokens:
+            if tok.startswith("roots="):
+                break
+            sec_tokens.append(tok)
+        if "MMM_RO_GUARD_ACTIVE" not in sec_tokens:
             continue
-        if expected_sha and ("sha256=%s" % expected_sha) not in tokens:
-            continue
-        return True
-    return False
+        if expected_nonce:
+            nonce_tokens = [tok for tok in sec_tokens if tok.startswith("nonce=")]
+            if nonce_tokens != ["nonce=%s" % expected_nonce]:
+                continue
+        matched_sec_tokens.append(sec_tokens)
+    if len(matched_sec_tokens) != 1:
+        return False
+    sec_tokens = matched_sec_tokens[0]
+    if expected_sha:
+        sha_tokens = [tok for tok in sec_tokens if tok.startswith("sha256=")]
+        if sha_tokens != ["sha256=%s" % expected_sha]:
+            return False
+    search_tokens = [tok for tok in sec_tokens if tok.startswith("search=")]
+    if expected_allow_search is True:
+        return search_tokens == ["search=1"]
+    if expected_allow_search is False:
+        return search_tokens == ["search=0"]
+    if search_tokens:
+        return len(search_tokens) == 1 and search_tokens[0] in ("search=0", "search=1")
+    return True
 
 
 _BQ_PREFIX_RE = re.compile(r"^(?:[ \t]*>[ \t]?)+")
@@ -1378,9 +1454,9 @@ def _extract_ro_path_args(args):
     if not isinstance(args, dict):
         return []
     found = []
-    for k in RO_PATH_ARG_KEYS:
-        if k in args and args[k] is not None:
-            found.append((k, args[k]))
+    for k, val in args.items():
+        if val is not None and str(k).lower() in _RO_PATH_ARG_KEYS_LOWER:
+            found.append((k, val))
     return found
 
 
@@ -1407,7 +1483,11 @@ def is_pure_ancestor_rel_path(target_path):
     return has_dotdot
 
 
-def _check_single_ro_tool_call(tname, args, runner_kind, cwd, allowed_roots, prot_re=None):
+def _check_single_ro_tool_call(tname, args, runner_kind, cwd, allowed_roots, prot_re=None, allow_search=False):
+    if runner_kind == "pi" and allow_search and tname in RO_SEARCH_TOOLS_PI:
+        if _extract_ro_path_args(args):
+            return ["search_tool_path_arg:%s" % tname]
+        return []
     allowed_set = RO_TOOLS_PI if runner_kind == "pi" else RO_TOOLS_AGY
     if tname not in allowed_set:
         return ["disallowed_tool:%s" % tname]
@@ -1452,45 +1532,58 @@ def audit_readonly_tool_calls(
     allowed_roots,
     prot_re=None,
     *,
+    allow_search=False,
     tool_executions=None,
     soft_probe_limit=0,
     guard_canary_ok=False,
     soft_probes_out=None,
 ):
     """Return list of violation strings if any tool call is non-readonly or escapes allowed_roots."""
-    if runner_kind == "pi" and guard_canary_ok and soft_probe_limit > 0 and tool_executions is not None:
+    if runner_kind == "pi" and tool_executions is not None:
         violations = []
         soft_probes = []
+        soft_allowed = bool(guard_canary_ok and soft_probe_limit > 0 and not allow_search)
         for rec in tool_executions:
             tname = str(rec.get("tool_name") or "")
             targs = rec.get("args") or {}
+            res_txt = str(rec.get("result_text") or "")
             if rec.get("end_before_start"):
-                res_txt = str(rec.get("result_text") or "")
-                if "MMM_RO_GUARD" in res_txt or tname not in RO_TOOLS_PI:
-                    violations.append("end_before_start:%s" % (tname or "unknown"))
+                violations.append("end_before_start:%s" % (tname or "unknown"))
                 continue
-            viols = _check_single_ro_tool_call(tname, targs, "pi", cwd, allowed_roots, prot_re=prot_re)
+            if rec.get("end_tool_mismatch"):
+                violations.append("tool_name_mismatch:%s:%s" % (tname or "unknown", rec.get("end_tool_mismatch")))
+            if rec.get("duplicate_id"):
+                violations.append("duplicate_tool_call_id:%s" % (tname or "unknown"))
+            viols = _check_single_ro_tool_call(
+                tname, targs, "pi", cwd, allowed_roots, prot_re=prot_re, allow_search=allow_search
+            )
             if not viols:
+                if rec.get("is_error") is True and "MMM_RO_GUARD" in res_txt:
+                    violations.append("guard_blocked:%s" % (tname or "unknown"))
                 continue
-            is_cand, tclean, vstr = _soft_ls_probe_candidate(tname, targs, cwd, allowed_roots, prot_re=prot_re)
-            expected_msg = ("MMM_RO_GUARD blocked path outside allowed roots: %s" % tclean) if tclean else ""
-            if (is_cand
-                    and rec.get("call_id")
-                    and not rec.get("duplicate_id")
-                    and rec.get("has_end") is True
-                    and rec.get("is_error") is True
-                    and str(rec.get("result_text") or "").strip() == expected_msg
-                    and len(soft_probes) < soft_probe_limit):
-                soft_probes.append(vstr)
-            else:
-                violations.extend(viols)
+            if soft_allowed:
+                is_cand, tclean, vstr = _soft_ls_probe_candidate(tname, targs, cwd, allowed_roots, prot_re=prot_re)
+                expected_msg = ("MMM_RO_GUARD blocked path outside allowed roots: %s" % tclean) if tclean else ""
+                if (is_cand
+                        and rec.get("call_id")
+                        and not rec.get("duplicate_id")
+                        and not rec.get("end_tool_mismatch")
+                        and rec.get("has_end") is True
+                        and rec.get("is_error") is True
+                        and res_txt.strip() == expected_msg
+                        and len(soft_probes) < soft_probe_limit):
+                    soft_probes.append(vstr)
+                    continue
+            violations.extend(viols)
         if isinstance(soft_probes_out, list):
             soft_probes_out.extend(soft_probes)
         return violations
 
     violations = []
     for tname, args in (tool_calls or []):
-        violations.extend(_check_single_ro_tool_call(tname, args, runner_kind, cwd, allowed_roots, prot_re=prot_re))
+        violations.extend(_check_single_ro_tool_call(
+            tname, args, runner_kind, cwd, allowed_roots, prot_re=prot_re, allow_search=allow_search
+        ))
     return violations
 
 
@@ -1689,6 +1782,7 @@ class StreamWatchdogState:
         err_log_path=None,
         guard_nonce=None,
         guard_sha=None,
+        allow_search=False,
     ):
         self.offset = 0
         self.partial = ""
@@ -1702,8 +1796,11 @@ class StreamWatchdogState:
         self.err_log_path = err_log_path
         self.guard_nonce = guard_nonce
         self.guard_sha = guard_sha
+        self.allow_search = bool(allow_search)
         self.pending_soft_probes = {}
         self.seen_call_ids = set()
+        self.seen_calls = {}
+        self.ended_call_ids = set()
         self.soft_boundary_probes = []
         self._canary_verified_live = False
 
@@ -1718,7 +1815,9 @@ class StreamWatchdogState:
             txt = open(self.err_log_path, encoding="utf-8", errors="replace").read()
         except OSError:
             return False
-        if check_guard_canary(txt, self.guard_nonce, self.guard_sha):
+        if check_guard_canary(
+            txt, self.guard_nonce, self.guard_sha, expected_allow_search=self.allow_search
+        ):
             self._canary_verified_live = True
             return True
         return False
@@ -1812,45 +1911,62 @@ class StreamWatchdogState:
                 targs = obj.get("args") or {}
                 cid = obj.get("toolCallId")
                 cid_ok = isinstance(cid, str) and bool(cid.strip())
-                viols = audit_readonly_tool_calls(
-                    [(tname, targs)], "pi", cwd or "", allowed_roots, prot_re=prot_re
-                )
-                if viols:
-                    is_cand, tclean, vstr = _soft_ls_probe_candidate(tname, targs, cwd or "", allowed_roots, prot_re=prot_re)
-                    total_soft = len(self.soft_boundary_probes) + len(self.pending_soft_probes)
-                    if (self.allow_soft_ls_probe
-                            and is_cand
-                            and cid_ok
-                            and cid not in self.seen_call_ids
-                            and total_soft < self.soft_probe_limit
-                            and self._live_canary_ok()):
+                if cid_ok and cid in self.seen_call_ids:
+                    self.boundary_violation = "duplicate_tool_call_id:%s" % (tname or "unknown")
+                else:
+                    viols = audit_readonly_tool_calls(
+                        [(tname, targs)], "pi", cwd or "", allowed_roots, prot_re=prot_re,
+                        allow_search=self.allow_search,
+                    )
+                    if viols:
+                        is_cand, tclean, vstr = _soft_ls_probe_candidate(tname, targs, cwd or "", allowed_roots, prot_re=prot_re)
+                        total_soft = len(self.soft_boundary_probes) + len(self.pending_soft_probes)
+                        if (self.allow_soft_ls_probe
+                                and not self.allow_search
+                                and is_cand
+                                and cid_ok
+                                and total_soft < self.soft_probe_limit
+                                and self._live_canary_ok()):
+                            self.seen_call_ids.add(cid)
+                            self.seen_calls[cid] = tname
+                            self.pending_soft_probes[cid] = {
+                                "started_at": now_ts,
+                                "viol": vstr,
+                                "target": tclean,
+                            }
+                            suppress_ui_event = True
+                        else:
+                            self.boundary_violation = viols[0]
+                    elif cid_ok:
                         self.seen_call_ids.add(cid)
-                        self.pending_soft_probes[cid] = {
-                            "started_at": now_ts,
-                            "viol": vstr,
-                            "target": tclean,
-                        }
-                        suppress_ui_event = True
-                    else:
-                        self.boundary_violation = viols[0]
-                elif cid_ok:
-                    self.seen_call_ids.add(cid)
+                        self.seen_calls[cid] = tname
             elif allowed_roots and runner_kind == "pi" and ev == "tool_execution_end":
                 cid = obj.get("toolCallId")
-                if isinstance(cid, str) and cid in self.pending_soft_probes:
+                cid_ok = isinstance(cid, str) and bool(cid.strip())
+                end_tname = str(obj.get("toolName") or "")
+                res_text = _extract_tool_result_text(obj.get("result")).strip()
+                allowed_end_set = (RO_TOOLS_PI | RO_SEARCH_TOOLS_PI) if self.allow_search else RO_TOOLS_PI
+                if cid_ok and cid in self.pending_soft_probes:
                     info = self.pending_soft_probes.pop(cid)
+                    self.ended_call_ids.add(cid)
                     expected_msg = "MMM_RO_GUARD blocked path outside allowed roots: %s" % info["target"]
-                    res_text = _extract_tool_result_text(obj.get("result")).strip()
-                    end_tname = str(obj.get("toolName") or "")
                     if obj.get("isError") is True and end_tname in ("", "ls") and res_text == expected_msg:
                         self.soft_boundary_probes.append(info["viol"])
                         suppress_ui_event = True
                     else:
                         self.boundary_violation = info["viol"] + ":not_guard_blocked"
-                elif self.allow_soft_ls_probe:
-                    res_text = _extract_tool_result_text(obj.get("result")).strip()
-                    if "MMM_RO_GUARD blocked" in res_text and (not isinstance(cid, str) or cid not in self.seen_call_ids):
-                        self.boundary_violation = "end_before_start:%s" % str(obj.get("toolName") or "unknown")
+                elif not cid_ok or cid not in self.seen_call_ids:
+                    self.boundary_violation = "end_before_start:%s" % (end_tname or "unknown")
+                elif cid in self.ended_call_ids:
+                    self.boundary_violation = "duplicate_tool_call_id:%s" % (end_tname or "unknown")
+                elif end_tname and self.seen_calls.get(cid) and end_tname != self.seen_calls[cid]:
+                    self.boundary_violation = "tool_name_mismatch:%s:%s" % (self.seen_calls[cid], end_tname)
+                elif end_tname and end_tname not in allowed_end_set:
+                    self.boundary_violation = "disallowed_tool:%s" % end_tname
+                elif obj.get("isError") is True and "MMM_RO_GUARD" in res_text:
+                    self.boundary_violation = "guard_blocked:%s" % (end_tname or self.seen_calls.get(cid) or "unknown")
+                else:
+                    self.ended_call_ids.add(cid)
             elif allowed_roots and runner_kind == "agy" and ev == "step_update":
                 su = obj.get("step_update") or {}
                 if su.get("step_type") == "tool":

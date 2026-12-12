@@ -460,7 +460,7 @@ nonce = os.environ.get("MMM_RO_GUARD_NONCE")
 guard = opt("-e")
 if guard and nonce:
     digest = hashlib.sha256(Path(guard).read_bytes()).hexdigest()
-    print("MMM_RO_GUARD_ACTIVE nonce=%s sha256=%s" % (nonce, digest), file=sys.stderr, flush=True)
+    print("MMM_RO_GUARD_ACTIVE nonce=%s sha256=%s search=0" % (nonce, digest), file=sys.stderr, flush=True)
     with open(state / "nonces.txt", "a", encoding="utf-8") as fh:
         fh.write(nonce + "\n")
 
