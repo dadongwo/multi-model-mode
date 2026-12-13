@@ -1,4 +1,4 @@
-# Multi-Model Mode (`v2.5.0`)
+# Multi-Model Mode (`v2.6.0`)
 
 跨平台（Windows / macOS / Linux）多模型工程协作框架与把关脚本，配合 Antigravity (`agy`)、原生 Codex CLI (`codex`)、Pi (`pi`)、Orca 桌面端及原生 Swarm 看板使用，强制落实：
 
@@ -9,7 +9,7 @@
 - **先红后绿 + 冻结闭环 + 零写入防空转 + 受控块内补测**：先写测试真实跑红并冻结 SHA256；`test-writer` 零写入假成功拦截（退出码 `10`）；支持 `amend-tests` + `red-check --verify-red-on <旧SHA>` 在隔离快照上合规补测并作废旧审查票。
 - **Windows 真实前置只读隔离与 `exec` 安全发布**：`pi` 只读角色强制挂 [pi_ro_guard.ts](skills/multi-model-mode/scripts/pi_ro_guard.ts) 前置路径/符号链接/NTFS 联接点拦截 + 脱敏只读快照 + 随机 `nonce` / SHA256 启动金丝雀（缺失即退码 `9`）；`mmm-block exec` 全平台拒绝无守卫 `agy`、硬拒 `$HOME` 及其祖先目录、白名单仅放行 `--cwd` 与独立单次 prompt 子目录，覆写 `--out` 前先绑定目录再加目录级发布锁并自动备份至 `bak/`（POSIX `dir_fd` 原子重命名 / Windows 非可删内核目录句柄防改名替换）。
 - **严格盲审凭据 + 同 SHA 防洗白 + R1/R2 阻塞/建议分级注入**：结构化 `VERDICT: FAIL` 自动持久化 `review_file_line_refs` 缺陷指纹（支持无后缀脚本路径如 `scripts/mmm-block:6603` 并剥离 URL 误匹配）；同 SHA 出现过 `FAIL` 禁止原地重跑刷 `PASS`；R1 自动注入基线清单、脱敏 diff 与 `BLOCKING` / `ADVISORY` 分级要求，R2+ 注入核验过哈希的同家族上轮报告，要求新增 `BLOCKING` 必须具备生产可达证据、理论假设归 `ADVISORY`。
-- **Orca 实时透屏看板（双通道协同）**：开着 Orca 桌面端时自动将脱敏后的白名单过程事件实时投屏到 `MMM Live` 单窗格（完全 fail-open，绝不影响退出码或隔离边界）。
+- **Orca 1.4 实时透屏、非对称未读提醒与智能能力路由**：开着 Orca 桌面端时自动将脱敏后的白名单过程事件投屏到 `MMM Live` 单窗格；正式块出现已核验盲审 `FAIL` 或越界违规时，零额外子进程附带 `--unread` 未读红点提醒（支持 `MMM_ORCA_ATTENTION=off` 静音，绝不自动发 `--read` 或擅自开关 IDE 标签页/仓库配置）；内置 Orca 1.4 能力路由矩阵（浏览器批注、端口巡检、后台桌面操控、历史会话检索、按需 Diff/行号跳转），完全 fail-open。
 - **进度感知熔断与结构化退出码**：取消低阈值小死数打断，改为看「是否仍在收敛」——有效修复 **5 轮软提醒**不打断、**12 轮安全硬顶**（裸提交 **10 软提醒 / 18 硬顶**）；仅当连续 **2 个 SHA 同点停滞** 或连续 **2 次 `gate` 失败** 才交独立仲裁（兼容 Markdown 包裹 `ARBITRATION:` 标记）；连续 **4 个 SHA 不收敛或回潮** 触发硬停机；`writer` 与 `reviewer` 瞬态错误（`4`/`7`/`8`）均零扣轮，连续 `>=2` 次瞬态失败自动附带号池实时诊断；一次性 `--override-round-cap` 扩展 `+4` 轮（单块限 1 次）。
 
 ---
@@ -20,7 +20,7 @@
 multi-model-mode/
 ├── skills/
 │   └── multi-model-mode/           # Antigravity Skill 本体（安装到 ~/.gemini/config/skills/multi-model-mode）
-│       ├── SKILL.md                # 核心协作协议（v2.5.0）
+│       ├── SKILL.md                # 核心协作协议（v2.6.0）
 │       ├── agents/openai.yaml      # 元数据声明
 │       ├── config/models-policy.json # 四家路由、Codex 网关、默认思考档、看门狗与进度感知熔断策略
 │       ├── references/commands.md  # Windows PowerShell & Bash 完整命令参考
@@ -34,7 +34,7 @@ multi-model-mode/
 │       │   ├── mmm_retire.py       # 测试退役 / XPASS 核验模块
 │       │   ├── pi_ro_guard.ts      # Pi 前置只读路径 / 联接点 / 工具守卫扩展
 │       │   ├── hooks/              # Git 守卫钩子（mmm-hook / reference-transaction）
-│       │   └── tests/              # 341 条标准库离线回归测试（9 个测试套件）
+│       │   └── tests/              # 382 条标准库离线回归测试（10 个测试套件）
 │       │       ├── test_mmm_block.py
 │       │       ├── test_mmm_orca_and_exec.py
 │       │       ├── test_mmm_p0p1_upgrade.py
@@ -43,7 +43,8 @@ multi-model-mode/
 │       │       ├── test_mmm_quota.py
 │       │       ├── test_mmm_v24_budget.py
 │       │       ├── test_mmm_v241_hotfix.py
-│       │       └── test_mmm_v25_models_and_researcher.py
+│       │       ├── test_mmm_v25_models_and_researcher.py
+│       │       └── test_mmm_v26_orca_attention.py
 │       └── templates/              # BRIEF / HANDOFF / project.json 模板
 ├── rules/
 │   └── machine-safety.md           # 全局常驻安全禁令与任务分流规则（安装到 ~/.gemini/config/rules/machine-safety.md）
@@ -61,7 +62,7 @@ multi-model-mode/
 # 1. 安装到本机 Antigravity 目录（自动先备份旧版到 ~/Backups/，并同步安装 Git 守卫钩子）
 .\sync.ps1 install
 
-# 2. 运行全量 341 条标准库离线回归测试（仅需 Python 3.10+ 与 Node.js 22+）
+# 2. 运行全量 382 条标准库离线回归测试（仅需 Python 3.10+ 与 Node.js 22+）
 .\sync.ps1 test
 
 # 3. 本机调优 Skill 或规则后，反向拉回本仓库准备提交（自动做隐私/密钥扫描）
@@ -114,6 +115,15 @@ $env:MMM_COORD_OWNER = "main-coord"
 ---
 
 ## 更新日志
+
+### v2.6.0 (2026-12-13)
+- **Orca 1.4 非对称异常未读提醒（零额外子进程、零侵入）**：
+  - `mmm_orca.py` 新增 `_needs_attention()`：仅在正式块（`source=="block_run"`）出现**已核验隔离盲审 `FAIL`** 或 **越界/写违规（`boundary_violation` / `reviewer_write_violation`）** 时，于 `OrcaLiveSession.finish()` 既有精确匹配 `worktree set` 调用上附带 `--unread`（`MMM_ORCA_ATTENTION=off|0|false|no` 可静音；`OrcaLiveSession.finish()` 不发 `--read` 也不改工作区列状态，`mmm-block finish` 收尾保持仅单调设置 `completed`）。
+  - `mmm_orca.match_worktree()` 新增歧义重复精确路径防护：多条不同 selector 指向同一归一化路径时返回 `("none", None)`，绝不误改错误工作树。
+  - `mmm-block` 理顺早期 `boundary_violation` 与 `reviewer_write_violation` 退出顺序：强制先落盘正式 `event("exit")` 审计事件，再调用 `orca_sess.finish(...)` 发出终端 `done` 与 `--unread` 信号，并统一 `reviewer_write_violation` 进程退码为 `9`（与审计 `rc=9` 及 `done.cli_rc=9` 完全一致）。
+- **Orca 1.4 智能能力路由矩阵与原生命令速查（`SKILL.md` & `references/commands.md`）**：
+  - 明确三层边界（Antigravity `/swarm` 统筹、`mmm-block` 正式审计把关、Orca 观察与可视化工具），新增浏览器批注（`orca tab annotations`）、工作树端口巡检（`orca ports`）、后台桌面操控（`orca computer`）、按需安卓模拟器（`orca emulator`）、限定项目路径历史检索（`orca search`）及安全按需 Diff/行号导航（`orca file open-changed` / `orca file open <path> --line <n>`）路由与红线。
+  - 新增 `scripts/tests/test_mmm_v26_orca_attention.py` 41 条专项离线回归测试（含 `run_id` 绑定审计顺序、行为级 `reviewer_write_violation` 退码一致性与负向命令面断言；全量 382 条标准库离线回归测试全绿）。
 
 ### v2.5.0 (2026-12-12)
 - **四家最新模型矩阵全面升级（`models-policy.json` & `mmm_v2.DEFAULT_POLICY` 强一致）**：

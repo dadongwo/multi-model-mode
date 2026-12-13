@@ -4718,7 +4718,6 @@ def cmd_run(a):
                                     bv_sub = _boundary_error_subtype(tool_viols, wd_state.boundary_violation)
                                     event("boundary_violation", block=o.block, run_id=run_id, model=o.model,
                                           details=tool_viols or [wd_state.boundary_violation])
-                                    orca_sess.abort("boundary_violation")
                                     if spawn_emitted and not exit_emitted:
                                         event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
                                               rc=9, proc_rc=proc_rc, final_status="error", reason="boundary_violation",
@@ -4726,6 +4725,11 @@ def cmd_run(a):
                                               isolation_level=iso_level, isolation_verified=False, frozen_digest=f_digest,
                                               log=log, stderr_log=err_log, out=out, out_sha256=None, head_sha=post_head, **retry_meta)
                                         exit_emitted = True
+                                    orca_sess.finish(
+                                        proc_rc=proc_rc, cli_rc=9, final_status="error",
+                                        reason="boundary_violation", review_verdict=None,
+                                        isolation_verified=False, elapsed_sec=(time.time() - start),
+                                    )
                                     die("隔离快照盲审触发越界拦截且期间检测到外部修改工作树（未回滚外部改动）", code=9)
                                 orca_sess.abort("concurrent_worktree_change")
                                 if spawn_emitted and not exit_emitted:
@@ -4743,14 +4747,18 @@ def cmd_run(a):
                                 _quarantine_bad_paths(wt, bd, "reviewer-violation", ts, new_dirty)
                             bad_list = sorted(touched | dirty_violation)
                             event("reviewer_write_violation", block=o.block, run_id=run_id, model=o.model, files=bad_list)
-                            orca_sess.abort("reviewer_write_violation")
                             if spawn_emitted and not exit_emitted:
                                 event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
                                       rc=9, proc_rc=proc_rc, final_status="error", reason="reviewer_write_violation",
                                       isolation_level=iso_level, isolation_verified=False, frozen_digest=f_digest,
                                       log=log, stderr_log=err_log, out=out, out_sha256=None, head_sha=attempt_pre_head, **retry_meta)
                                 exit_emitted = True
-                            die("只读角色 %s 越权修改了工作树文件或工作树出现未提交改动：%s（已回滚）" % (o.role, bad_list))
+                            orca_sess.finish(
+                                proc_rc=proc_rc, cli_rc=9, final_status="error",
+                                reason="reviewer_write_violation", review_verdict=None,
+                                isolation_verified=False, elapsed_sec=(time.time() - start),
+                            )
+                            die("只读角色 %s 越权修改了工作树文件或工作树出现未提交改动：%s（已回滚）" % (o.role, bad_list), code=9)
                     elif o.role == "test-writer" and touched:
                         test_globs = cfg.get("test_globs") or DEFAULT_TEST_GLOBS
                         allow_pats = allowed(o.block)

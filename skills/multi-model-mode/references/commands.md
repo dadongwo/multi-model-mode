@@ -1,4 +1,4 @@
-# 调用命令、把关脚本与在用模型清单（v2.5.0 · Windows PowerShell & Bash 对照）
+# 调用命令、把关脚本与在用模型清单（v2.6.0 · Windows PowerShell & Bash 对照）
 
 ## 一、环境变量与各家额度查询（Quota & Readiness Check）
 
@@ -228,25 +228,40 @@ $env:MMM_COORD_OWNER = "main-coord"
 & $MMM note <block> writer_model=gpt-6.2-sol risk=high
 ```
 
-### 10. Orca 实时透屏看板与双通道常用命令
+### 10. Orca 1.4 实时透屏、非对称提醒与原生能力速查
 ```powershell
+$ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
+
 # 1) mmm-block run / exec 显式控制 Orca 实时透屏（默认 MMM_ORCA_UI=auto，开着 Orca 自动启用）：
 & $MMM run <block> --role writer --model gpt-6.2-sol --prompt-file ... --orca-ui
 & $MMM exec --role reviewer --model gpt-6.3-astra --cwd <目录> --prompt-file ... --out ... --orca-ui
 # 临时禁用透屏（或设 $env:MMM_ORCA_UI = "off"）：
 & $MMM exec --role reviewer --model gpt-6.3-astra --cwd <目录> --prompt-file ... --out ... --no-orca-ui
+# 仅关闭异常未读红点提醒但保留实时透屏：
+# $env:MMM_ORCA_ATTENTION = "off"
 
-# 2) 让 Orca 侧边栏显示 mmm-block new 创建的外部 worktree（按仓库一次性配置）：
-& "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe" repo set --repo "name:<仓库名>" --external-worktree-visibility show --json
+# 2) 首次接入仓库（先核对真实路径，经用户确认后再注册或开启外部工作树可见性）：
+& $ORCA repo list --json
+& $ORCA repo add --path "<已确认仓库根目录>" --json
+& $ORCA repo set --repo "path:<已确认仓库根目录>" --external-worktree-visibility show --json
 
-# 3) 全文检索历史 Agent 会话（Orca 1.4+ 新增，快速追溯历史决策与改动记录）：
-& "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe" search "<关键词>"
+# 3) 按需查看改动 Diff（仅提交前、已确认无敏感文件时使用）与定点跳行（须由协调者先核实路径；无界面服务端返回 renderer_unavailable 属正常）：
+& $ORCA file open-changed --mode diff --worktree "<工作树选择器>" --json
+& $ORCA file open "src/app.py" --line 42 --worktree "<工作树选择器>" --json
 
-# 4) 开放调研 / 多模型赛马（通道 2，严禁冒充高风险正式盲审凭据）：
-# GPT/Codex 可用 `--agent codex` 或 `--agent pi --model codex-pool/gpt-6.3-astra`；Grok 可用 `--agent pi --model grok-pool/grok-4.7`：
-& "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe" orchestration worker-start `
+# 4) 查当前工作树开发服务器端口、读取用户在内嵌浏览器上画的批注、跨会话检索历史决策：
+& $ORCA ports --worktree "<工作树选择器>" --json
+& $ORCA tab annotations --page "<页面ID>" --worktree "<工作树选择器>" --json
+& $ORCA search "<关键词>" --path "<项目路径>" --sort newest --json
+
+# 5) 开放调研 / 多模型赛马（通道 2，严禁冒充正式盲审凭据；不与 /swarm 重复派同一任务）：
+& $ORCA orchestration worker-start `
   --spec "调研并对比两种方案的边界" --task-title "方案调研" `
   --worktree current --agent codex --model gpt-6.3-astra --effort high --json
+
+# 6) 按需安装 Orca 官方安卓/模拟器 Skill（先 --dry-run 预览，经用户确认后再安装）：
+# & $ORCA skills install --skill orca-emulator-android --dry-run
+# & $ORCA skills install --skill orca-emulator-android
 ```
 
 ---

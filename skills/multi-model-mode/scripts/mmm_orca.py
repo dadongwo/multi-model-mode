@@ -374,10 +374,12 @@ def match_worktree(business_path, worktrees):
     """Match business_path against Orca worktrees with strict path component boundaries.
 
     Returns (kind, worktree_dict | None) where kind in ('exact', 'parent', 'none').
+    Duplicate exact path matches with distinct selectors are treated as ambiguous ('none', None).
     """
     norm_b = _normalize_match_path(business_path)
     if not norm_b or not worktrees:
         return ("none", None)
+    exact_matches = []
     best_parent = None
     best_parent_len = -1
     for wt in worktrees:
@@ -388,11 +390,19 @@ def match_worktree(business_path, worktrees):
         if not norm_w:
             continue
         if norm_b == norm_w:
-            return ("exact", wt)
+            exact_matches.append(wt)
+            continue
         prefix = norm_w if norm_w.endswith("/") else (norm_w + "/")
         if norm_b.startswith(prefix) and len(norm_w) > best_parent_len:
             best_parent = wt
             best_parent_len = len(norm_w)
+    if exact_matches:
+        if len(exact_matches) == 1:
+            return ("exact", exact_matches[0])
+        sels = {_worktree_selector(w) for w in exact_matches}
+        if len(sels) == 1 and None not in sels:
+            return ("exact", exact_matches[0])
+        return ("none", None)
     if best_parent is not None:
         return ("parent", best_parent)
     return ("none", None)
@@ -904,6 +914,33 @@ def _viewer_script_path():
     return os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "mmm_live_view.py"))
 
 
+_ATTENTION_OFF_VALUES = frozenset({"0", "off", "false", "no"})
+
+
+def _needs_attention(source, role, final_status, reason, review_verdict, isolation_verified, env=None):
+    """Return True only for audited block_run outcomes needing explicit human attention in Orca.
+
+    Asymmetric signaling contract:
+    - Only formal block runs (source == 'block_run') may trigger --unread.
+    - Fires on audited boundary_violation / reviewer_write_violation, or engine-verified reviewer FAIL.
+    - Suppressed cleanly when MMM_ORCA_ATTENTION is set to 0/off/false/no.
+    """
+    e = os.environ if env is None else env
+    if str(e.get("MMM_ORCA_ATTENTION") or "").strip().lower() in _ATTENTION_OFF_VALUES:
+        return False
+    if source != "block_run":
+        return False
+    if reason in ("boundary_violation", "reviewer_write_violation"):
+        return True
+    return (
+        role in ("reviewer", "grok-reviewer")
+        and final_status == "ok"
+        and reason == "normal"
+        and review_verdict == "FAIL"
+        and isolation_verified is True
+    )
+
+
 class OrcaLiveSession:
     """Best-effort, fail-open live observer projecting allowlisted progress into Orca."""
 
@@ -1331,9 +1368,21 @@ class OrcaLiveSession:
                     "[MMM] %s%s %s %s" % (rec["final_status"], verdict_part, self._role, self._model),
                     max_len=100,
                 )
+                args = ["worktree", "set", "--worktree", self._matched_selector, "--comment", comment]
+                if _needs_attention(
+                    self._source,
+                    self._role,
+                    final_status,
+                    reason,
+                    review_verdict,
+                    isolation_verified,
+                    env=self._env,
+                ):
+                    args.append("--unread")
+                args.append("--json")
                 _run_orca_json(
                     self._orca_bin,
-                    ["worktree", "set", "--worktree", self._matched_selector, "--comment", comment, "--json"],
+                    args,
                     self._env,
                     timeout=0.8,
                 )
