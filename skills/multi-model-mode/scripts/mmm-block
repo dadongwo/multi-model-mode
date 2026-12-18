@@ -26,8 +26,8 @@
     Windows 下 pi 盲审启用前置拦截钩子 pi_ro_guard.ts + 无符号链接只读快照 + nonce 金丝雀；强制测写/写审异家与进度感知熔断（5 轮软提醒 / 同点停滞 2 轮交仲裁 / 不收敛 4 轮硬停 / 12 轮安全硬顶）
   exec --role ... --model <id> --cwd <目录> --prompt-file <f> --out <f> [--audit-log <f>] [--minutes 30] [--idle 10] [--max-think-min N]
     无 Git 事务独立执行器（供 Swarm 桥接、受限仓库与 Grok 只读联网/X 调研 `--role researcher` 使用，自带错误码分类与只读守卫，严禁充当块 review-pass 凭据）
-  quota [--json] [--no-agy] [--timeout 25]
-    只读查看四家模型额度与号池明细（Gemini/Claude `agy /usage` + Codex Cockpit 号池 + Grok `sub2api` 管理员号池，无需锁与 coordDir）
+  quota [--json] [--no-agy] [--timeout 45]
+    只读查看四家模型额度与号池明细（Gemini/Claude `agy usage --json` + Codex Cockpit 号池 + Grok `sub2api` 管理员号池，无需锁与 coordDir）
   stop <块> [原因]                                 叫停进程组、写 cancelled 并锁工作树
   resume <块> [备注]                               解锁工作树并恢复为 in_progress
 提交 / 门槛 / 盲审登记 / 合并 / 一键收尾
@@ -1308,7 +1308,11 @@ def canonical_model_id(model_id):
     if ":" in m:
         m = m.split(":", 1)[0]
     m = EFFORT_SUFFIX_RE.sub("", m)
-    return {"claude-sonnet-4.6": "claude-sonnet-5-5", "claude-opus-4.6": "claude-opus-5-5"}.get(m, m)
+    return {
+        "claude-sonnet-4.6": "claude-sonnet-5-5",
+        "claude-opus-4.6": "claude-opus-5-5",
+        "helium": "gemini-helium",
+    }.get(m, m)
 
 def model_family(model_id):
     if not isinstance(model_id, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", model_id):

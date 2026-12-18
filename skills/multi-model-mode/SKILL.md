@@ -1,6 +1,6 @@
 ---
 name: multi-model-mode
-description: 用户的默认多模型工程工作模式（v2.7.0，含 Dual-Cockpit 双驾驶舱协同、Gemini 4 Neon/Hydrogen 分级、GPT-6.3-Astra 旗舰盲审与可信 Codex 网关凭据绑定、Claude 5.5 三家写测与交叉辩论、Grok 4.7 专职联网/X 只读调研 exec --role researcher、结构化仲裁裁决与高风险禁豁免加固、进度感知熔断、三通道并发 quota 与 Antigravity Hub v2.42.0 / Orca 1.4+ 联合编排规范）。处理开发、调试、架构设计、技术调研、代码审查或启用 @[plugin:swarm] / Orca Antigravity Chat 并行协作时，由当前主模型担任统筹，按账号额度（Gemini > GPT > Grok > Claude）与模型专长调度多模型分工协作，严格执行「单任务单统筹、写审异家、测试先红后绿、前置只读隔离、结构化仲裁、进度感知熔断、脚本把关」。简单问答或单点小改直接完成。
+description: 用户的默认多模型工程工作模式（v2.7.0，含 Dual-Cockpit 双驾驶舱协同、Gemini 4 Neon/Helium/Hydrogen 分级、GPT-6.3-Astra 旗舰盲审与可信 Codex 网关凭据绑定、Claude 5.5 三家写测与交叉辩论、Grok 4.7 专职联网/X 只读调研 exec --role researcher、结构化仲裁裁决与高风险禁豁免加固、进度感知熔断、三通道并发 quota 与 Antigravity Hub v2.42.0 / agy 1.6.0 / Orca 1.4+ 联合编排规范）。处理开发、调试、架构设计、技术调研、代码审查或启用 @[plugin:swarm] / Orca Antigravity Chat 并行协作时，由当前主模型担任统筹，按账号额度（Gemini > GPT > Grok > Claude）与模型专长调度多模型分工协作，严格执行「单任务单统筹、写审异家、测试先红后绿、前置只读隔离、结构化仲裁、进度感知熔断、脚本把关」。简单问答或单点小改直接完成。
 ---
 
 # 多模型协作模式（Multi-Model Mode v2.7.0 · Windows / macOS 跨平台版）
@@ -25,7 +25,7 @@ description: 用户的默认多模型工程工作模式（v2.7.0，含 Dual-Cock
 
 | 厂商与额度梯队 | 主力型号与分级 | 负责干什么 | 第二 / 第三顺位替补（始终保持测写异家、写审异家） |
 |---|---|---|---|
-| **1. Gemini 4 家**（额度最充裕，`agy`） | `gemini-4-neon`（主力均衡）<br>`gemini-4-carbon`（深度替补）<br>`gemini-4-hydrogen`（极速轻量） | **Neon（总管统筹主力）**：拆解任务、列测试清单、复核断言、**主力写前端/常规实现**、日常 `normal` 块亲审（`--self-review`）。<br>**Carbon**：Neon 繁忙或需要深度复核时的同家替补。<br>**Hydrogen（快速轻量档）**：专用于 Swarm `monitor` 盯盘、薄桥接专员、快速只读检索与文档整理；**严禁**用于高风险安全终审（已从 `high_risk_reviewers` 排除）。 | 前端实现替补：`claude-sonnet-5-5` → `gpt-6.1-terra` |
+| **1. Gemini 4 家**（额度最充裕，`agy 1.6.0`） | `gemini-4-neon`（主力均衡）<br>`gemini-4-carbon`（深度替补）<br>`gemini-helium`（极速轻量首选）<br>`gemini-4-hydrogen`（旧版极速替补） | **Neon（总管统筹主力）**：拆解任务、列测试清单、复核断言、**主力写前端/常规实现**、日常 `normal` 块亲审（`--self-review`）。<br>**Carbon**：Neon 繁忙或需要深度复核时的同家替补。<br>**Helium（新极速轻量首选，替补 Hydrogen）**：专用于 Swarm `monitor` 盯盘、薄桥接专员、快速只读检索与常规轻量执行；**`gemini-helium` 与 `gemini-4-hydrogen` 均严禁用于高风险安全终审**（二者均已显式从 `high_risk_reviewers` 排除）。 | 前端实现替补：`claude-sonnet-5-5` → `gpt-6.1-terra` |
 | **2. Codex / GPT 家**（额度充裕，默认动态解析 `MMM_CODEX_BASE_URL` → `~/.codex/config.toml` → `http://localhost:60031/v1`；写用原生 `codex.exe` `>=0.177.0` 推荐 `0.179.0`，严审留 `pi 1.10.0`） | `gpt-6.3-astra`（新旗舰）<br>`gpt-6.2-sol`（日常后端主力）<br>`gpt-6.2-astra`（旗舰替补）<br>`gpt-6.1-terra`（前端/文档替补） | **6.3 Astra（新旗舰）**：非 GPT 代码的**高风险安全/隐私/删除/并发终审首选**（始终走 `pi + pi_ro_guard.ts` 强只读隔离）、棘手复杂后端重构实现（原生 `codex` 自动校检 `>=0.177.0` 并在旧版时尝试安全回落受信任 npm 原生二进制）、三家架构辩论与动态仲裁核心主力。<br>**6.2 Sol**：**主力写日常后端代码**（默认走原生 `codex.exe` 写手 + 非 `%TEMP%` 临时隔离 `CODEX_HOME` + 凭据-目标地址绑定校验，仅放行 loopback / RFC1918 局域网或显式 `MMM_ALLOW_REMOTE_CODEX_GATEWAY=1` 的 HTTPS，拒绝隐式密钥外泄与继承 `OPENAI_BASE_URL`），亦可通过 `MMM_GPT_WRITER_RUNNER=pi` 一键回切。<br>**6.2 Astra / 6.1 Terra**：同家顺位替补。 | 后端实现替补：`gpt-6.3-astra` → `gemini-4-neon` → `claude-sonnet-5-5`<br>日常写测替补：`claude-sonnet-5-5` → `gpt-6.2-sol` → `gemini-4-neon` |
 | **3. Claude 5.5 家**（额度充裕时积极参与三家交叉互查；< 30% 进入保护线，`agy`） | `claude-sonnet-5-5`<br>`claude-opus-5-5` | **Sonnet 5.5**：日常 **TDD 先红写测主力**（替 Grok 卸下写测杂活，与 GPT/Gemini 形成天然异家）、**前端视觉美感与设计原型对齐把关**、细腻交互精修、方案三家交叉辩论与互查。<br>**Opus 5.5**：**争议拍板仲裁第一顺位**、高风险架构三家深度复核（若周额为 0% 自动切至动态独立仲裁池，不卡死）。 | 动态仲裁顺位：`claude-opus-5-5` → `gpt-6.3-astra` → `gpt-6.2-astra` → `gemini-4-neon` → `grok-4.7`（自动排除写手/测试手/争议审查者及 `MMM_UNAVAILABLE_FAMILIES`） |
 | **4. Grok 4.7 家**（专职实时联网/X 情报调研 + 高风险独立第二审，`pi` `grok-pool`） | `grok-4.7`<br>`grok-4.6` | **不再干日常写测/编码杂活**，聚焦两大不可替代强项：<br>1. **专职实时联网与 X (Twitter) 资料调研**：通过 `mmm-block.cmd exec --role researcher --model grok-4.7` 在 `pi_ro_guard.ts`（`search=1`）只读沙箱下安全启用 `grok_web_search` 与 4 个 `grok_x_*` 工具，查最新文档、X 上一线开发者实战经验与版本动态（严禁写文件/跑 shell）。<br>2. **高风险强隔离第二盲审**：Windows `risk=high` 双盲审时与 `gpt-6.3-astra` 组成双异家强隔离终审（离线 `search=0`，零扩展）。 | 仅在 Claude/GPT/Gemini 同时不可用时才兜底 `test-writer` |
@@ -41,7 +41,7 @@ description: 用户的默认多模型工程工作模式（v2.7.0，含 Dual-Cock
 
 ### 额度让位阈值与结构化错误码
 - **一键查全四家额度与号池（v2.7.0 三通道并发）**：开工前运行 `mmm-block.cmd quota`（无需锁与 `coordDir`，默认单调总超时 `45s`、支持 `--json` / `--no-agy`），三通道并发查询：
-  1. **Gemini 4 & Claude 5.5**：原生 `agy usage --json`（`agy 1.5.30`），显式区分 `已停用(disabled)` 与 `0%`/`100%`/`未知`，超时/鉴权失败绝不叠加重试；
+  1. **Gemini 4 & Claude 5.5**：原生 `agy usage --json`（`agy 1.6.0`），显式区分 `已停用(disabled)` 与 `0%`/`100%`/`未知`，超时/鉴权失败绝不叠加重试；
   2. **Codex / GPT 号池**：严格区分库存（`pool_inventory_available`）、百分比采样（`quota_data_available`）、请求/Token 用量（`usage_data_available`）与认证状态（`authentication_status="unknown"`），诚实展示 `API_KEY` 模式与局域网网关提示，不编造额度百分比；
   3. **Grok `sub2api` 管理员号池**：自动抑制过期账期（`period_end <= now`）的陈旧百分比与过去重置日、超过 24h 提示快照陈旧，并同时展示限流解封 / 过载冷却（`overload_until`）/ 临时暂停（`temp_unschedulable_until`）时间。
 - **< 30%（Claude 保护线，协调者开工前手动查 `mmm-block.cmd quota` 执行）**：暂停非必要视觉精修与常规写测（改由 `gpt-6.2-sol` / `gemini-4-neon` 接力写测），把 Claude 额度留给 `claude-opus-5-5` 仲裁或 Windows 高风险块写测试。若 Claude 额度为 0%，设置 `MMM_UNAVAILABLE_FAMILIES=claude`（**由脚本硬执行**），`status` 与 `run` 会结合平台隔离能力自动跳过不可用家族（Windows 无 Seatbelt 下 `select_arbitrator()` 同时自动排除无强隔离的 `agy`）。
@@ -108,7 +108,7 @@ description: 用户的默认多模型工程工作模式（v2.7.0，含 Dual-Cock
 
 ## 五、Dual-Cockpit 双驾驶舱协同与原生 `Swarm` / Antigravity Hub `v2.42.0`
 
-本机采用 **Dual-Cockpit 双驾驶舱模式**（`Antigravity Hub v2.42.0`、`agy 1.5.30`、`codex 0.179.0`、`pi 1.10.0`、`Orca 1.4+`），严格守住 **「单任务单统筹、`mmm-block.cmd` 唯一正式事务权威、绝不双编排撞车」** 三条底线：
+本机采用 **Dual-Cockpit 双驾驶舱模式**（`Antigravity Hub v2.42.0`、`agy 1.6.0`、`codex 0.179.0`、`pi 1.10.0`、`Orca 1.4+`），严格守住 **「单任务单统筹、`mmm-block.cmd` 唯一正式事务权威、绝不双编排撞车」** 三条底线：
 
 - **驾驶舱 A（日常主力试点）：Orca Antigravity Chat（`agy acp`）**
   - 默认以 `gemini-4-neon`（High/XHigh）统筹；统一观察多 Worktree、Codex/Pi/Grok/Antigravity 标签页、`MMM Live` 透屏与内嵌浏览器批注；需做只读规划、多方案赛马或隔离探索分叉时，用 `orca orchestration`（不与 `/swarm` 混用于同一任务）。
@@ -134,7 +134,7 @@ description: 用户的默认多模型工程工作模式（v2.7.0，含 Dual-Cock
      ```
 2. **原生 `Swarm` 看板与模型分级配对**
    - **总管（`coordinator` · `gemini-4-neon`）**：对齐方案、查四家额度、按零文件碰撞拆块；拉起第一批 worker 前先读取 `swarm_pane` 技能并维护 `plan.json` Overview（让用户直接在原生 Swarm 面板里实时看每个工作组进展、对话和改了什么）。
-   - **轻量盯盘与薄桥接专员（`monitor` / 外部工具桥接）**：优先指定 **`gemini-4-hydrogen`**（极速省额），把 `gemini-4-neon`、`gpt-6.3-astra`、`claude-sonnet-5-5` 留在编码、写测与深度审查刀刃上。
+   - **轻量盯盘与薄桥接专员（`monitor` / 外部工具桥接 / 快速检索）**：优先指定 **`gemini-helium`**（极速省额，旧版极速替补 `gemini-4-hydrogen`；二者均不进入 `high_risk_reviewers`），把 `gemini-4-neon`、`gpt-6.3-astra`、`claude-sonnet-5-5` 留在编码、写测与深度审查刀刃上。
    - **多方案对比直接用原生 `Fork in New Git Worktree`**：探索两种架构路线或 UI 风格时，优先使用 Antigravity `v2.39+` 原生分叉 Worktree 并行对比，避免自造额外并行管理脚本。
    - **常规仓库 vs 受限仓库**：常规仓库由 Swarm 模块负责人直接驱动 `mmm-block.cmd new / run / red-check / freeze-tests / commit / gate / review-pass / finish`；禁止私自建分支的受限仓库按零重叠文件分片 + `mmm-block.cmd exec` 多模型直调 + `@verifier` 全量门禁复核。
 

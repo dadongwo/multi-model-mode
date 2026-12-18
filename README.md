@@ -1,8 +1,8 @@
 # Multi-Model Mode (`v2.7.0`)
 
-跨平台（Windows / macOS / Linux）多模型工程协作框架与把关脚本，适配 **Dual-Cockpit 双驾驶舱模式**（Orca Antigravity Chat `agy acp` 日常主力试点 + Standalone Antigravity App 按需保留），配合 Antigravity Hub (`v2.42.0` / `agy 1.5.30`)、原生 Codex CLI (`codex 0.179.0`)、Pi (`pi 1.10.0`) 与 Orca (`1.4+`) 使用，强制落实：
+跨平台（Windows / macOS / Linux）多模型工程协作框架与把关脚本，适配 **Dual-Cockpit 双驾驶舱模式**（Orca Antigravity Chat `agy acp` 日常主力试点 + Standalone Antigravity App 按需保留），配合 Antigravity Hub (`v2.42.0` / `agy 1.6.0`)、原生 Codex CLI (`codex 0.179.0`)、Pi (`pi 1.10.0`) 与 Orca (`1.4+`) 使用，强制落实：
 
-- **四家最新模型分级与原生 Codex 混合双轨**：Gemini 4 分级（`gemini-4-neon` 均衡总管主力 + `gemini-4-carbon` 深度替补 + `gemini-4-hydrogen` 极速轻量档专供 Swarm `monitor` 与薄桥接、排除出高风险终审；移除已下线 `gemini-4-argon`）；GPT 引入新旗舰 `gpt-6.3-astra` 担纲高风险安全盲审与核心架构实现，`gpt-6.2-sol` 走原生 `codex` 写日常后端；Claude 5.5（`claude-sonnet-5-5` / `claude-opus-5-5`）额度充裕时积极担纲 TDD 写测、视觉精修与三家交叉辩论仲裁；Grok 4.7 卸下日常杂活，专职联网/X 实时调研与高风险独立第二审。
+- **四家最新模型分级与原生 Codex 混合双轨**：Gemini 4 分级（`gemini-4-neon` 均衡总管主力 + `gemini-4-carbon` 深度替补 + `gemini-helium` 极速轻量首选 / `gemini-4-hydrogen` 旧版极速替补，专供 Swarm `monitor` 盯盘、薄桥接、快速检索与常规轻量执行，二者均显式排除出 `high_risk_reviewers`；移除已下线 `gemini-4-argon`）；GPT 引入新旗舰 `gpt-6.3-astra` 担纲高风险安全盲审与核心架构实现，`gpt-6.2-sol` 走原生 `codex` 写日常后端；Claude 5.5（`claude-sonnet-5-5` / `claude-opus-5-5`）额度充裕时积极担纲 TDD 写测、视觉精修与三家交叉辩论仲裁；Grok 4.7 卸下日常杂活，专职联网/X 实时调研与高风险独立第二审。
 - **专职 Grok 只读联网/X 调研通道（`mmm-block exec --role researcher`）**：仅开放于独立无 Git 事务的 `exec`（`run` 与 `review-pass` 硬拒），仅限 Grok 模型，强制校验 `~/.pi/agent/extensions` 及 `grok-search.ts`/`grok-x-search.ts`（含伴随 `.mjs`/`.json`）均为非符号链接/非联接点普通文件后，在 `pi_ro_guard.ts`（`search=1` 金丝雀校验）只读沙箱下放行 5 个 Grok 搜索工具且严禁偷带路径参数；所有离线代码盲审强制 `MMM_RO_ALLOW_SEARCH=0` 与 `search=0` 双重封死。
 - **一键三通道并发查四家额度与号池（`mmm-block quota`，v2.7.0）**：单条只读命令并发汇总 Gemini 4 & Claude 5.5（原生 `agy usage --json`，显式识别 `disabled` 5h 窗口，单调总截止 `45s` 不叠加超时）、Codex/GPT Cockpit 号池（严格分离库存/百分比采样/请求与 Token 用量/认证未知状态，诚实支持 `API_KEY` 模式与局域网网关提示）、Grok `sub2api` 管理员号池（自动抑制过期账期百分比与陈旧重置日、超过 24h 告警并同步展示限流/过载/暂停解封时间）。
 - **可信 Codex / GPT Pi 网关动态解析、凭据绑定与版本防呆（v2.7.0）**：`base_url` 按 `MMM_CODEX_BASE_URL` → `~/.codex/config.toml` 当前选中 `model_provider` → `http://localhost:60031/v1` 动态解析（仓库零硬编码私网 IP/密钥）；原生 Codex 与 GPT Pi 两条路径均在派工前强校验目标网关与凭据绑定（缺失/非法/未信任目标一律 `auth/untrusted_codex_gateway` 退码 `7` 且零派生子进程）；`unpriv_runner_env()` 默认剥离 `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `MMM_CODEX_API_KEY` 与管理密钥，仅在绑定通过后定向注入；`MMM_CODEX_BIN` 强制原生可执行文件校验，`gpt-6.3-astra` 自动核验稳定版 `codex >= 0.177.0` 并在旧版时安全回落受信任（非仓库目录树内）npm 原生二进制。
@@ -36,7 +36,7 @@ multi-model-mode/
 │       │   ├── mmm_retire.py       # 测试退役 / XPASS 核验模块
 │       │   ├── pi_ro_guard.ts      # Pi 前置只读路径 / 联接点 / 工具守卫扩展
 │       │   ├── hooks/              # Git 守卫钩子（mmm-hook / reference-transaction）
-│       │   └── tests/              # 431 条标准库离线回归测试（11 个测试套件）
+│       │   └── tests/              # 432 条标准库离线回归测试（11 个测试套件）
 │       │       ├── test_mmm_block.py
 │       │       ├── test_mmm_orca_and_exec.py
 │       │       ├── test_mmm_p0p1_upgrade.py
@@ -65,7 +65,7 @@ multi-model-mode/
 # 1. 安装到本机 Antigravity 目录（自动先备份旧版到 ~/Backups/，并同步安装 Git 守卫钩子）
 .\sync.ps1 install
 
-# 2. 运行全量 431 条标准库离线回归测试（自动隔离临时 MMM_ORCA_UI_DIR 与 MMM_TEST_MODE=1，零污染本机 Orca watches）
+# 2. 运行全量 432 条标准库离线回归测试（自动隔离临时 MMM_ORCA_UI_DIR 与 MMM_TEST_MODE=1，零污染本机 Orca watches）
 .\sync.ps1 test
 
 # 3. 本机调优 Skill 或规则后，反向拉回本仓库准备提交（自动做隐私/密钥扫描）
@@ -120,6 +120,7 @@ $env:MMM_COORD_OWNER = "main-coord"
 ## 更新日志
 
 ### v2.7.0 (2026-12-18)
+- **Gemini 极速轻量档升级（`gemini-helium`，`agy 1.6.0`）**：`models-policy.json` 与 `mmm_v2.DEFAULT_POLICY` 将 `gemini-helium` 提升为 `families.gemini.fast` 与 `routing.swarm_monitor` 第一顺位（`gemini-4-hydrogen` 保留为旧版极速替补，二者均显式排除出 `high_risk_reviewers`），`model_family()` 同步支持 `helium` 缩写与 `gemini-helium-xhigh` 等 effort 后缀规范化。
 - **Codex / GPT Pi 网关动态解析、凭据-目标绑定与原生版本核验**：支持按 `MMM_CODEX_BASE_URL` → `~/.codex/config.toml` 当前 `model_provider` → 策略默认值解析（含 Python 3.10 单/双引号安全 TOML 回退）；严验 URL/Host 合法性（拒 userinfo/query/fragment/`0.0.0.0`/link-local/IPv6-mapped/zone-ID/公网明文 HTTP，错误消息不回显原始 URL）并在原生 `codex` 与 GPT `pi` 两条路径全量执行先验绑定（缺失/非法/未信任目标一律 `auth/untrusted_codex_gateway` 退码 `7`）；`unpriv_runner_env()` 剥离 `OPENAI_BASE_URL`/`OPENAI_API_KEY`/`MMM_CODEX_API_KEY`；`MMM_CODEX_BIN` 强制原生可执行文件校验，`gpt-6.3-astra` 严格校检锚定稳定版 `codex >= 0.177.0`（支持受信任且排除仓库目录树的 npm 原生二进制安全回落，不执行 `.cmd`、不扫 Desktop alpha 目录）。
 - **`mmm_quota.py` 三通道并发与真值修复**：切至原生 `agy usage --json`（超时强制终止进程树）并正确渲染 `disabled` 5h 窗口（不再误报 `100%`/`?%`），三通道 `ThreadPoolExecutor` 共享单一 `45s` 单调截止时间（含 HTTP 响应截止读保护）；Codex 号池诚实区分 `API_KEY` 模式库存/用量/未采样百分比/未探测认证及 `untrusted`/`invalid` 网关模式；Grok 号池抑制过期账期百分比与过去重置日、超过 24h 告警，保留独立 `weekly_exhausted` 布尔标记并在 `min(max(blockers))` 中避免短时限流掩盖周额耗尽。
 - **结构化仲裁、门禁归属与高风险禁豁免加固**：引入 `parse_arbitration_decision()`（拒示例标题/示例正文与单行冲突 token）与 `SCHEMA_VERSION=3`，仅 `OVERTURN` 可解锁显式覆盖的同 SHA `FAIL`（全日志唯一 `spawn`/`exit`、`input_sha==head_sha`、`frozen_digest` 及 `spawn.dispute_run_ids` 匹配，空覆盖集不解锁任何记录），`REJECT`/`STOP`/`BLOCK`/`ESCALATE` 永久硬停不可 `--override-round-cap`；`INVALID` 原始 FAIL 统一计入累计 FAIL、同点停滞、不收敛连败与争议审查者；`_check_not_over_budget_for_merge()` 补齐 `gate_arbitration_latched` 与停滞锁；`integration` 为保留名禁止建块，`gate_problem()` 同时校验 `block` 与 `gate_scope` 且 `risk=high` 强制 `--full`；`risk=high` 硬禁 `no-tdd`，`has_frozen_tests()` 强校验规范路径、64 位十六进制 SHA256 与 `red-check.json` 一致性（`amend-tests --abort` 恢复原 `red-check.json`）；`set done` 与 `merge` 均加独占协调锁；`select_arbitrator()` 按隔离能力在 Windows 与无 Seatbelt Linux 下排除无沙箱 `agy`；`cmd_run`/`cmd_exec` 全部退出路径经统一构建器落盘 `rc == cli_rc`、`proc_rc` 与 `will_retry`（含 `test_writer_violation` 统一退码 `9`）。

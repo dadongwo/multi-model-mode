@@ -16,7 +16,7 @@ $MMM = "$env:MMM_HOME\scripts\mmm-block.cmd"
 & $MMM quota --no-agy         # 仅查 Codex + Grok 号池（秒出）
 & $MMM quota --timeout 45     # 显式指定三通道共享单调截止时间（秒）
 
-# 单查 Gemini 4 与 Claude 5.5 精确剩余额度（agy 1.5.30 原生子命令）：
+# 单查 Gemini 4 与 Claude 5.5 精确剩余额度（agy 1.6.0 原生子命令）：
 & "$env:LOCALAPPDATA\agy\bin\agy.exe" usage --json
 
 # sub2api Grok 号池管理员密钥（仅存用户级环境变量，绝不写进配置文件；所有派工子进程会自动剔除该变量）：
@@ -46,7 +46,7 @@ pi auth check --provider grok-pool
 ### Git Bash / macOS / Linux
 ```bash
 export MMM_HOME="${MMM_HOME:-$HOME/.gemini/config/skills/multi-model-mode}"
-agy --model gemini-4-neon --effort high -p "/usage"
+agy usage --json
 pi auth check --provider codex-pool
 pi auth check --provider grok-pool
 ```
@@ -246,7 +246,7 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 & $MMM exec --role reviewer --model gpt-6.3-astra --cwd <目录> --prompt-file ... --out ... --no-orca-ui
 # 仅关闭异常未读红点提醒但保留实时透屏：
 # $env:MMM_ORCA_ATTENTION = "off"
-# Orca CLI 发现优先级：MMM_ORCA_BIN > 经绝对路径单文件原生可执行校验的 ORCA_CLI_COMMAND > PATH > 默认安装路径（全量离线回归测试共 431 条 = 382 + 49）
+# Orca CLI 发现优先级：MMM_ORCA_BIN > 经绝对路径单文件原生可执行校验的 ORCA_CLI_COMMAND > PATH > 默认安装路径（全量离线回归测试共 432 条 = 383 + 49）
 
 # 2) 首次接入仓库（先核对真实路径，经用户确认后再注册或开启外部工作树可见性）：
 & $ORCA repo list --json
@@ -296,10 +296,11 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 
 ## 四、本机主力在用模型与顺位替补（同步于 `config/models-policy.json`）
 
-1. **Gemini 4 家（通过 `agy.exe`）**
+1. **Gemini 4 家（通过 `agy.exe` `1.6.0`）**
    - `gemini-4-neon`：主力均衡总管统筹、列测试点、核对测试断言、主力写前端/常规实现、常规块亲审（`--self-review`）。
    - `gemini-4-carbon`：同家深度分流与顺位替补。
-   - `gemini-4-hydrogen`：快速轻量档，专用于 Swarm `monitor` 盯盘、薄桥接专员、轻量速查（**不进入** `high_risk_reviewers`；原 `gemini-4-argon` 已下线移除）。
+   - `gemini-helium`：极速轻量首选（`families.gemini.fast` 与 `routing.swarm_monitor` 第一顺位），专用于 Swarm `monitor` 盯盘、薄桥接专员、快速检索与常规轻量执行（**不进入** `high_risk_reviewers`）。
+   - `gemini-4-hydrogen`：旧版极速轻量替补（**不进入** `high_risk_reviewers`；原 `gemini-4-argon` 已下线移除）。
 2. **Codex / GPT 家（Cockpit Tools `http://localhost:60031/v1`；写手默认走原生 `codex.exe`，只读审查/仲裁强制走 `pi + pi_ro_guard.ts`）**
    - `gpt-6.3-astra`：新旗舰，非 GPT 代码的高风险安全/隐私/删除/并发终审首选（带 `pi_ro_guard.ts` 强只读隔离）、复杂后端核心实现、动态仲裁主力。
    - `gpt-6.2-sol`：快而稳的日常后端写手（原生 `codex.exe --sandbox workspace-write`，临时隔离 `CODEX_HOME` 关闭 WebSocket）、跨家写测与日常审查。

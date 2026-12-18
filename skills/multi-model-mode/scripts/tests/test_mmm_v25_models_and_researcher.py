@@ -79,10 +79,11 @@ class TestPolicyLineupParity(unittest.TestCase):
             with self.subTest(policy=label):
                 fam = pol["families"]["gemini"]
                 self.assertEqual(fam["primary"], "gemini-4-neon")
-                self.assertEqual(fam.get("fast"), "gemini-4-hydrogen")
-                self.assertIn("gemini-4-hydrogen", fam["fallbacks"])
+                self.assertEqual(fam.get("fast"), "gemini-helium")
+                self.assertEqual(fam["fallbacks"], ["gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen"])
                 self.assertNotIn("gemini-4-argon", fam["fallbacks"])
                 self.assertEqual(set(fam["high_risk_reviewers"]), {"gemini-4-neon", "gemini-4-carbon"})
+                self.assertNotIn("gemini-helium", fam["high_risk_reviewers"])
                 self.assertNotIn("gemini-4-hydrogen", fam["high_risk_reviewers"])
                 self.assertNotIn("gemini-4-argon", fam["high_risk_reviewers"])
 
@@ -105,7 +106,7 @@ class TestPolicyLineupParity(unittest.TestCase):
                 self.assertEqual(grok["default_effort"].get("researcher"), "medium")
                 routing = pol["routing"]
                 self.assertEqual(routing.get("researcher"), ["grok-4.7", "grok-4.6"])
-                self.assertEqual(routing["swarm_monitor"][0], "gemini-4-hydrogen")
+                self.assertEqual(routing["swarm_monitor"], ["gemini-helium", "gemini-4-hydrogen", "gemini-4-neon"])
                 self.assertNotEqual(routing["test_writer"][0], "grok-4.7")
                 self.assertIn("claude-sonnet-5-5", routing["test_writer"])
                 self.assertIn("gpt-6.3-astra", routing["arbitrator_priority"])
@@ -118,6 +119,7 @@ class TestPolicyLineupParity(unittest.TestCase):
             with self.subTest(policy=label):
                 hr = set(mmm_v2.high_risk_reviewers_from_policy(pol))
                 self.assertIn("gpt-6.3-astra", hr)
+                self.assertNotIn("gemini-helium", hr)
                 self.assertNotIn("gemini-4-hydrogen", hr)
                 self.assertNotIn("gemini-4-argon", hr)
                 self.assertEqual(mmm_v2.resolve_runner_kind(pol, "gpt", "researcher"), "pi")
@@ -125,9 +127,36 @@ class TestPolicyLineupParity(unittest.TestCase):
 
     def test_mmm_block_model_family(self):
         mod = _load_mmm_block_module()
+        self.assertEqual(mod.model_family("gemini-helium"), "gemini")
+        self.assertEqual(mod.model_family("gemini-helium-xhigh"), "gemini")
+        self.assertEqual(mod.model_family("helium"), "gemini")
+        self.assertEqual(mod.model_family("helium-xhigh"), "gemini")
+        self.assertEqual(mod.canonical_model_id("gemini-helium-xhigh"), "gemini-helium")
+        self.assertEqual(mod.canonical_model_id("helium"), "gemini-helium")
+        self.assertEqual(mod.canonical_model_id("helium-xhigh"), "gemini-helium")
+        for non_gemini in ("heliumfoo", "helium-1-preview", "kyutai/helium-1-preview"):
+            self.assertEqual(mod.model_family(non_gemini), "unknown", non_gemini)
         self.assertEqual(mod.model_family("gemini-4-hydrogen"), "gemini")
         self.assertEqual(mod.model_family("hydrogen"), "gemini")
         self.assertEqual(mod.model_family("gpt-6.3-astra"), "gpt")
+
+    def test_gemini_helium_fast_tier_and_canonical_id(self):
+        mod = _load_mmm_block_module()
+        self.assertEqual(mod.model_family("gemini-helium"), "gemini")
+        self.assertEqual(mod.model_family("gemini-helium-xhigh"), "gemini")
+        self.assertEqual(mod.model_family("helium"), "gemini")
+        self.assertEqual(mod.model_family("helium-xhigh"), "gemini")
+        self.assertEqual(mod.canonical_model_id("gemini-helium-xhigh"), "gemini-helium")
+        self.assertEqual(mod.canonical_model_id("helium"), "gemini-helium")
+        self.assertEqual(mod.canonical_model_id("helium-xhigh"), "gemini-helium")
+        for non_gemini in ("heliumfoo", "helium-1-preview", "kyutai/helium-1-preview"):
+            self.assertEqual(mod.model_family(non_gemini), "unknown", non_gemini)
+        for label, pol in _policies():
+            with self.subTest(policy=label):
+                self.assertNotIn("gemini-helium", mmm_v2.high_risk_reviewers_from_policy(pol))
+                self.assertNotIn("gemini-4-hydrogen", mmm_v2.high_risk_reviewers_from_policy(pol))
+        with open(POLICY_JSON, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), mmm_v2.DEFAULT_POLICY)
 
     def test_shipped_policy_matches_default_policy_exactly(self):
         with open(POLICY_JSON, encoding="utf-8") as fh:
