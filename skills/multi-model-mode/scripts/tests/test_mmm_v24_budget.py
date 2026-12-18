@@ -254,6 +254,12 @@ class TestBlockBudgetCLI(unittest.TestCase):
         self.coord = root / "coord"
         for path in (self.repo, self.coord, root / "home", root / "hooks", root / "tmp"):
             path.mkdir()
+        pi_agent_dir = root / "home" / ".pi" / "agent"
+        pi_agent_dir.mkdir(parents=True, exist_ok=True)
+        (pi_agent_dir / "models.json").write_text(
+            json.dumps({"providers": {"test-offline": {"baseUrl": "http://localhost:60031/v1"}}}),
+            encoding="utf-8",
+        )
 
         # Only inherit OS settings needed to find and launch local executables.
         system_keys = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE"}

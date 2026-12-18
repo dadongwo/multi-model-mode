@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""multi-model-mode v2.5.0 core helpers (policy, stream parsing, guard, snapshot, progress-aware budget)."""
+"""multi-model-mode v2.7.0 core helpers (policy, stream parsing, guard, snapshot, progress-aware budget)."""
 import hashlib
 import io
+import ipaddress
 import json
+import ntpath
 import os
 import re
 import secrets
@@ -12,8 +14,14 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
+import urllib.parse
+try:
+    import tomllib as _tomllib
+except ImportError:
+    _tomllib = None
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 DEFAULT_POLICY = {
     "schema_version": 2,
@@ -146,6 +154,48 @@ CODEX_DEFAULT_GATEWAY = {
     "supports_websockets": False,
     "sandbox": "workspace-write",
 }
+MIN_CODEX_VERSION_BY_MODEL = {
+    "gpt-6.3-astra": (0, 177, 0),
+}
+_RFC1918_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_CODEX_VER_CACHE = {}
+_CODEX_VER_CACHE_MU = threading.Lock()
+_SEMVER_LINE_RE = re.compile(
+    r"^\s*(?:[A-Za-z0-9._-]+\s+)?v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.+-]+)?(?:\+[0-9A-Za-z.-]+)?\s*$"
+)
+_CLI_EXIT_MAP = {
+    None: None,
+    "normal": None,
+    "empty_output": 1,
+    "provider_error": 1,
+    "internal_error": 1,
+    "config_error": 2,
+    "quota": 4,
+    "timeout": 5,
+    "no_progress": 6,
+    "thinking_runaway": 6,
+    "auth": 7,
+    "block_not_in_progress": 7,
+    "network": 8,
+    "boundary_violation": 9,
+    "reviewer_write_violation": 9,
+    "test_writer_violation": 9,
+    "no_worktree_change": 10,
+}
+
+
+def classify_cli_exit(why, final_status):
+    """Single shared CLI exit-code classifier for cmd_run and cmd_exec."""
+    if why in (None, "normal"):
+        return 0 if final_status == "ok" else 1
+    mapped = _CLI_EXIT_MAP.get(why)
+    if mapped is not None:
+        return mapped
+    return 0 if final_status == "ok" else 1
 AGY_ERR_RE = re.compile(r"AGY_ERROR\s*:\s*(\{.*\})")
 AGY_DEGRADED_RE = re.compile(
     r"(?:warning:\s*--mode plan has no effect|terminal sandbox is not available)",
@@ -218,9 +268,10 @@ _ARB_DECISION_OK_RE = re.compile(
     r"REWORK(?:_[A-Z0-9]+)?|SPLIT(?:_[A-Z0-9]+)?|UPHOLD(?:_[A-Z0-9]+)?|OVERTURN(?:_[A-Z0-9]+)?|"
     r"SUSTAIN(?:_[A-Z0-9]+)?|DISMISS(?:_[A-Z0-9]+)?|ACCEPT(?:_[A-Z0-9]+)?|DENY(?:_[A-Z0-9]+)?|"
     r"ALLOW(?:_[A-Z0-9]+)?|UNLOCK(?:_[A-Z0-9]+)?|KEEP(?:_[A-Z0-9]+)?|ADOPT(?:_[A-Z0-9]+)?|"
-    r"REVERT(?:_[A-Z0-9]+)?|ROLLBACK(?:_[A-Z0-9]+)?|WAIVE(?:_[A-Z0-9]+)?|PASS|FAIL)\b|"
+    r"REVERT(?:_[A-Z0-9]+)?|ROLLBACK(?:_[A-Z0-9]+)?|WAIVE(?:_[A-Z0-9]+)?|"
+    r"HALT(?:_[A-Z0-9]+)?|ABORT(?:_[A-Z0-9]+)?|CANCEL(?:_[A-Z0-9]+)?|PASS|FAIL)\b|"
     r"(?:同意|建议|决定|裁决|结论[：:]?)?"
-    r"(?:允许|批准|通过|继续|推进|驳回|拒绝|停止|暂停|升级|拆块|重写|回滚|保留|维持|修改|支持|推翻|解封|放行)|"
+    r"(?:允许|批准|通过|继续|推进|驳回|拒绝|停止|暂停|中止|终止|取消|放弃|暂缓|升级|拆块|重写|回滚|保留|维持|修改|支持|推翻|解封|放行)|"
     r"按.{0,12}(?:继续|推进|修复|执行))",
     re.I,
 )
@@ -405,18 +456,251 @@ def resolve_codex_model_id(policy, logical_model, env=None):
     return raw
 
 
-def resolve_codex_gateway_config(policy, env=None):
+def _parse_strict_ipv4_or_ipv6(host):
+    """Parse an IP literal strictly, rejecting ambiguous octal/integer/hex forms, zone IDs, and IPv6-mapped IPv4."""
+    if not host or "%" in host:
+        raise ValueError("Invalid or zone-scoped host in Codex gateway URL: %r" % (host,))
+    h = host.strip()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    # Reject bare integer or hex numeric IPv4 shorthands (e.g. 2130706433, 0x7f000001)
+    if re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", h, re.I):
+        raise ValueError("Ambiguous numeric host rejected in Codex gateway URL: %r" % (host,))
+    # Reject octal or shorthand dotted-numeric forms (e.g. 0177.0.0.1, 127.1)
+    if re.fullmatch(r"[0-9a-fx.]+", h, re.I) and "." in h and not any(c.isalpha() and c.lower() not in "abcdefx" for c in h):
+        parts = h.split(".")
+        if len(parts) != 4 or any((not p.isdigit() or (len(p) > 1 and p.startswith("0"))) for p in parts):
+            raise ValueError("Ambiguous dotted numeric host rejected in Codex gateway URL: %r" % (host,))
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        raise ValueError("IPv6-mapped IPv4 host rejected in Codex gateway URL")
+    if ip.is_unspecified or ip.is_link_local or ip.is_multicast:
+        raise ValueError("Unsafe IP host rejected in Codex gateway URL")
+    return ip
+
+
+def is_fully_qualified_home_dir(path, platform_name=None):
+    """Return True iff path is an unambiguous, fully qualified absolute home directory.
+
+    On Windows (`nt`): rejects drive-relative paths like `\\Users\\Alice` or `C:Users\\Alice`;
+    requires either a drive letter with root separator (`C:\\...` or `C:/...`) or a valid UNC share (`\\\\server\\share...`).
+    On POSIX: requires leading `/`.
+    """
+    if not isinstance(path, str) or not path or path != path.strip():
+        return False
+    plat = os.name if platform_name is None else platform_name
+    if plat == "nt":
+        # Reject Windows Win32 device namespaces (\\?\, \\.\, //?/, //./) explicitly
+        if path.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
+            return False
+        drive, rest = ntpath.splitdrive(path)
+        if not drive or rest[:1] not in ("\\", "/"):
+            return False
+        if len(drive) == 2 and drive[0].isalpha() and drive[1] == ":":
+            return True
+        if drive.startswith(("\\\\", "//")):
+            # UNC drive returned by ntpath.splitdrive is "\\server\share"
+            unc_parts = [seg for seg in re.split(r"[\\/]+", drive) if seg]
+            if len(unc_parts) != 2:
+                return False
+            return all(seg not in (".", "..", "?") and not any(ch in '<>:"|?*' for ch in seg) for seg in unc_parts)
+        return False
+    return path.startswith("/")
+
+
+def resolve_user_home_dir(env=None):
+    """Authoritative platform-consistent home directory resolution shared by Codex and Pi config readers.
+
+    When `env` is explicitly passed (including hermetic empty dicts in tests), resolves strictly from `env`
+    without leaking the ambient process home directory. Rejects missing or drive-relative/non-qualified paths.
+    """
+    if env is None:
+        raw = os.path.expanduser("~")
+    elif os.name == "nt":
+        raw = str(env.get("USERPROFILE") or env.get("HOME") or "").strip()
+    else:
+        raw = str(env.get("HOME") or "").strip()
+    if not is_fully_qualified_home_dir(raw):
+        return ""
+    return raw
+
+
+def validate_codex_gateway_url(url, env=None):
+    """Strictly validate raw Codex gateway URL hygiene (no lossy stripping) and classify host trust."""
+    if not isinstance(url, str) or not url:
+        raise ValueError("Codex gateway base_url must be a non-empty string")
+    if any(c.isspace() or unicodedata.category(c) == "Cc" for c in url):
+        raise ValueError("Whitespace or control characters rejected in Codex gateway URL")
+    raw = url
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        raise ValueError("Malformed Codex gateway URL")
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("Unsupported scheme in Codex gateway URL (must be http/https)")
+    if not parsed.netloc:
+        raise ValueError("Missing host in Codex gateway URL")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Embedded userinfo rejected in Codex gateway URL")
+    if parsed.params or parsed.query or parsed.fragment:
+        raise ValueError("Query/fragment/params rejected in Codex gateway URL")
+    if "%" in parsed.netloc:
+        raise ValueError("Percent-encoded characters/zone IDs rejected in Codex gateway host")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Malformed port in Codex gateway URL")
+    raw_host = parsed.hostname or ""
+    if not raw_host or raw_host != raw_host.strip() or any(c.isspace() for c in raw_host):
+        raise ValueError("Missing or malformed hostname in Codex gateway URL")
+    host = raw_host.lower()
+    ip = _parse_strict_ipv4_or_ipv6(host)
+    env_src = os.environ if env is None else env
+    allow_remote = str(env_src.get("MMM_ALLOW_REMOTE_CODEX_GATEWAY") or "").strip().lower() in ("1", "true", "yes")
+
+    if host == "localhost" or (ip is not None and ip.is_loopback):
+        host_trust = "loopback"
+        is_local_or_lan = True
+    elif isinstance(ip, ipaddress.IPv4Address) and any(ip in net for net in _RFC1918_NETS):
+        host_trust = "rfc1918_lan"
+        is_local_or_lan = True
+    elif ip is not None and (ip.is_private or ip.is_reserved):
+        raise ValueError("Unsupported private/reserved IP in Codex gateway URL")
+    else:
+        is_local_or_lan = False
+        if scheme == "https" and allow_remote:
+            host_trust = "remote_opt_in"
+        else:
+            host_trust = "untrusted"
+
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    norm_path = (parsed.path or "").rstrip("/")
+    canon_dest = (scheme, host, eff_port, norm_path)
+    return {
+        "url": raw,
+        "scheme": scheme,
+        "host": host,
+        "port": eff_port,
+        "path": norm_path,
+        "host_trust": host_trust,
+        "is_local_or_lan": is_local_or_lan,
+        "canonical_destination": canon_dest,
+    }
+
+
+def _strip_toml_comment_outside_quotes(raw_line):
+    """Strip TOML `#` comment outside single-quoted and double-quoted strings."""
+    in_dq = False
+    in_sq = False
+    esc = False
+    out = []
+    for ch in raw_line:
+        if in_dq:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+        elif in_sq:
+            out.append(ch)
+            if ch == "'":
+                in_sq = False
+        else:
+            if ch == "#":
+                break
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            out.append(ch)
+    return "".join(out).strip()
+
+
+def _parse_toml_minimal_codex_provider(text):
+    """Minimal fallback parser for Python 3.10 extracting top-level model_provider and [model_providers.<id>].base_url."""
+    selected = None
+    in_section = None
+    provider_urls = {}
+    kv_re = re.compile(r'''^([A-Za-z0-9_.-]+)\s*=\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)')\s*$''')
+    for raw_line in text.splitlines():
+        line = _strip_toml_comment_outside_quotes(raw_line)
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_section = line[1:-1].strip()
+            continue
+        m = kv_re.match(line)
+        if not m:
+            continue
+        k = m.group(1)
+        v = m.group(2) if m.group(2) is not None else m.group(3)
+        if in_section is None and k == "model_provider":
+            selected = v.strip()
+        elif in_section and in_section.startswith("model_providers.") and k == "base_url":
+            pid = in_section[len("model_providers."):].strip().strip('"').strip("'")
+            provider_urls[pid] = v
+    if selected and selected in provider_urls and provider_urls[selected]:
+        return provider_urls[selected], selected
+    return None, None
+
+
+def _read_codex_config_toml_base_url(env=None, codex_config_path=None):
+    """Read ONLY the active model_provider's raw base_url from ~/.codex/config.toml using shared home resolution."""
+    candidate = codex_config_path
+    if candidate is None:
+        home_dir = resolve_user_home_dir(env=env)
+        if not home_dir:
+            return None, None
+        candidate = os.path.join(home_dir, ".codex", "config.toml")
+    if not candidate or not os.path.isfile(candidate) or os.path.islink(candidate):
+        return None, None
+    try:
+        with open(candidate, encoding="utf-8", errors="strict") as fh:
+            raw = fh.read()
+        if _tomllib is not None:
+            data = _tomllib.loads(raw)
+            if not isinstance(data, dict):
+                return None, None
+            sel = data.get("model_provider")
+            provs = data.get("model_providers")
+            if isinstance(sel, str) and sel.strip() and isinstance(provs, dict):
+                pobj = provs.get(sel.strip())
+                if isinstance(pobj, dict) and isinstance(pobj.get("base_url"), str) and pobj["base_url"]:
+                    return pobj["base_url"], sel.strip()
+            return None, None
+        return _parse_toml_minimal_codex_provider(raw)
+    except Exception:
+        return None, None
+
+
+def resolve_codex_gateway_config(policy, env=None, codex_config_path=None):
     """Resolve and strictly validate Codex gateway config (never permitting danger-full-access)."""
     cfg = dict(CODEX_DEFAULT_GATEWAY)
+    base_url_source = "default"
     fam_cfg = ((policy or DEFAULT_POLICY).get("families") or {}).get("gpt") or {}
     pol_gw = fam_cfg.get("codex_gateway")
     if isinstance(pol_gw, dict):
         for k in ("provider_id", "base_url", "env_key", "wire_api", "supports_websockets", "sandbox"):
             if k in pol_gw and pol_gw[k] is not None:
                 cfg[k] = pol_gw[k]
+                if k == "base_url":
+                    base_url_source = "policy"
     env_src = os.environ if env is None else env
-    if env_src.get("MMM_CODEX_BASE_URL"):
-        cfg["base_url"] = str(env_src["MMM_CODEX_BASE_URL"]).strip()
+    raw_env_url = env_src.get("MMM_CODEX_BASE_URL")
+    if raw_env_url is not None and raw_env_url != "":
+        cfg["base_url"] = str(raw_env_url)
+        base_url_source = "env:MMM_CODEX_BASE_URL"
+    else:
+        toml_url, _toml_prov = _read_codex_config_toml_base_url(env=env, codex_config_path=codex_config_path)
+        if toml_url:
+            cfg["base_url"] = toml_url
+            base_url_source = "codex_config_toml"
     if env_src.get("MMM_CODEX_SANDBOX") is not None and str(env_src.get("MMM_CODEX_SANDBOX")).strip() != "":
         cfg["sandbox"] = str(env_src["MMM_CODEX_SANDBOX"]).strip()
     sbx = str(cfg.get("sandbox") or "").strip()
@@ -425,10 +709,258 @@ def resolve_codex_gateway_config(policy, env=None):
     cfg["sandbox"] = sbx
     cfg["supports_websockets"] = bool(cfg.get("supports_websockets", False))
     cfg["provider_id"] = str(cfg.get("provider_id") or "cockpit").strip() or "cockpit"
-    cfg["base_url"] = str(cfg.get("base_url") or CODEX_DEFAULT_GATEWAY["base_url"]).strip()
+    raw_base_val = cfg.get("base_url")
+    cfg["base_url"] = CODEX_DEFAULT_GATEWAY["base_url"] if (raw_base_val is None or raw_base_val == "") else str(raw_base_val)
     cfg["env_key"] = str(cfg.get("env_key") or "MMM_CODEX_API_KEY").strip() or "MMM_CODEX_API_KEY"
     cfg["wire_api"] = str(cfg.get("wire_api") or "responses").strip() or "responses"
+
+    url_info = validate_codex_gateway_url(cfg["base_url"], env=env_src)
+    cfg["base_url_source"] = base_url_source
+    cfg["host_trust"] = url_info["host_trust"]
+    cfg["is_local_or_lan"] = url_info["is_local_or_lan"]
+    cfg["canonical_destination"] = url_info["canonical_destination"]
     return cfg
+
+
+def check_codex_gateway_credential_binding(gateway_cfg, key_source, env=None, codex_config_path=None):
+    """Bind Codex credentials strictly to trusted canonical destinations before runner spawn."""
+    if not isinstance(gateway_cfg, dict) or not gateway_cfg.get("base_url"):
+        return False, "Missing Codex gateway configuration"
+    env_src = os.environ if env is None else env
+    try:
+        info = validate_codex_gateway_url(gateway_cfg["base_url"], env=env_src)
+    except ValueError as exc:
+        return False, str(exc)
+    trust = info["host_trust"]
+    if trust == "untrusted":
+        return False, (
+            "Refused untrusted Codex gateway destination %s (only loopback, RFC1918 LAN, or HTTPS with "
+            "MMM_ALLOW_REMOTE_CODEX_GATEWAY=1 permitted)" % info["host"]
+        )
+    if trust == "loopback":
+        return True, None
+    # For RFC1918 LAN or opted-in remote HTTPS:
+    # Explicit MMM_CODEX_API_KEY authorizes the permitted destination.
+    if key_source == "env:MMM_CODEX_API_KEY":
+        return True, None
+    # Implicit credentials (auth_json, inherited OPENAI_API_KEY, etc.) MUST match the canonical
+    # destination configured in ~/.codex/config.toml (scheme, host, effective port, base path).
+    toml_url, _ = _read_codex_config_toml_base_url(env=env, codex_config_path=codex_config_path)
+    if not toml_url:
+        return False, (
+            "Refused implicit Codex credential (%s) for non-loopback destination %s without matching "
+            "~/.codex/config.toml provider (set explicit MMM_CODEX_API_KEY instead)" % (key_source or "unknown", info["host"])
+        )
+    try:
+        toml_info = validate_codex_gateway_url(toml_url, env=env_src)
+    except ValueError:
+        return False, "Configured ~/.codex/config.toml gateway URL is invalid"
+    if toml_info["canonical_destination"] != info["canonical_destination"]:
+        return False, (
+            "Refused implicit Codex credential (%s) for destination %s not matching ~/.codex/config.toml "
+            "canonical destination" % (key_source or "unknown", info["host"])
+        )
+    return True, None
+
+
+def parse_semver_tuple(text):
+    """Parse strict anchored stable semver (major, minor, patch) from CLI version output; returns None for prereleases/malformed."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    first_line = ""
+    for ln in text.splitlines():
+        if ln.strip():
+            first_line = ln.strip()
+            break
+    if not first_line:
+        return None
+    m = _SEMVER_LINE_RE.match(first_line)
+    if not m:
+        return None
+    if m.group(4):
+        return None
+    try:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def min_codex_version_for_model(policy, model, wire_model=None):
+    """Return required minimum stable (major, minor, patch) tuple for a Codex model or wire alias, or None."""
+    fam_cfg = ((policy or DEFAULT_POLICY).get("families") or {}).get("gpt") or {}
+    pol_mins = fam_cfg.get("min_codex_version_by_model") or {}
+    best = None
+    for cand in (model, wire_model):
+        if not cand:
+            continue
+        key = str(cand).strip().lower()
+        if "/" in key:
+            key = key.split("/", 1)[1]
+        if ":" in key:
+            key = key.split(":", 1)[0]
+        raw_v = pol_mins.get(key, MIN_CODEX_VERSION_BY_MODEL.get(key))
+        tup = None
+        if isinstance(raw_v, (tuple, list)) and len(raw_v) == 3:
+            tup = tuple(int(x) for x in raw_v)
+        elif isinstance(raw_v, str):
+            tup = parse_semver_tuple(raw_v)
+        if tup is not None and (best is None or tup > best):
+            best = tup
+    return best
+
+
+_CODEX_SCRIPT_EXTS = frozenset({
+    ".ps1", ".bat", ".vbs", ".js", ".mjs", ".cjs", ".py", ".sh",
+    ".bash", ".zsh", ".ksh", ".csh", ".fish", ".pl", ".rb", ".php",
+})
+_POSIX_NATIVE_MAGICS = (
+    b"\x7fELF",            # Linux / BSD ELF
+    b"\xfe\xed\xfa\xce",   # Mach-O 32-bit BE
+    b"\xce\xfa\xed\xfe",   # Mach-O 32-bit LE
+    b"\xfe\xed\xfa\xcf",   # Mach-O 64-bit BE
+    b"\xcf\xfa\xed\xfe",   # Mach-O 64-bit LE
+    b"\xca\xfe\xba\xbe",   # Mach-O Universal BE
+    b"\xbe\xba\xfe\xca",   # Mach-O Universal LE
+    b"\xca\xfe\xba\xbf",   # Mach-O Universal 64 BE
+    b"\xbf\xba\xfe\xca",   # Mach-O Universal 64 LE
+)
+
+
+def _split_native_path_segments(raw_path):
+    """Split raw path strictly using platform-native directory separators (POSIX: '/' only; Windows: '/' or '\\')."""
+    if os.name == "nt":
+        return re.split(r"[\\/]+", raw_path)
+    return raw_path.split("/")
+
+
+def _has_ambiguous_dot_segments(raw_path):
+    """Reject raw relative traversal components ('.' / '..') BEFORE lexical normalization can collapse them past symlinks."""
+    if not isinstance(raw_path, str) or not raw_path:
+        return True
+    parts = _split_native_path_segments(raw_path)
+    return any(seg in (".", "..") for seg in parts)
+
+
+def _path_or_ancestor_is_link_or_reparse(path):
+    """Return True if raw path contains traversal segments or if path / ANY ancestor is a symlink/reparse point (fail closed)."""
+    if not isinstance(path, str) or not path or not os.path.isabs(path) or _has_ambiguous_dot_segments(path):
+        return True
+    if os.name == "nt":
+        drive, tail = os.path.splitdrive(path)
+        raw_parts = [seg for seg in re.split(r"[\\/]+", tail) if seg]
+        cur = (drive + os.sep) if drive else os.sep
+    else:
+        raw_parts = [seg for seg in path.split("/") if seg]
+        cur = "/"
+    prefixes = [cur]
+    for seg in raw_parts:
+        cur = os.path.join(cur, seg)
+        prefixes.append(cur)
+    for pref in prefixes:
+        try:
+            st_l = os.lstat(pref)
+            if stat.S_ISLNK(st_l.st_mode):
+                return True
+            if os.name == "nt":
+                if getattr(st_l, "st_reparse_tag", 0) or (getattr(st_l, "st_file_attributes", 0) & 0x0400):
+                    return True
+        except OSError:
+            return True
+    return False
+
+
+def _has_posix_native_magic(path):
+    """Return True iff file starts with a native ELF or Mach-O binary magic header (never `#!` script/text)."""
+    try:
+        with open(path, "rb") as fh:
+            hdr = fh.read(4)
+        return len(hdr) == 4 and hdr in _POSIX_NATIVE_MAGICS
+    except OSError:
+        return False
+
+
+def is_safe_codex_binary_path(codex_bin, env=None):
+    """Validate Codex binary path strictly as an absolute regular non-symlink native executable.
+
+    - Rejects leading/trailing whitespace, raw '.'/'..' traversal segments, and symlinks/reparse points on file + every ancestor.
+    - On Windows: only `.exe` is permitted in production; `.cmd` test shims are allowed strictly
+      when raw `MMM_TEST_MODE == "1"` (no whitespace stripping).
+    - On POSIX: requires `os.X_OK` AND native ELF/Mach-O magic header (non-shebang), except
+      non-script-extension executable test shims strictly when raw `MMM_TEST_MODE == "1"`.
+    """
+    if not isinstance(codex_bin, str) or not codex_bin or codex_bin != codex_bin.strip():
+        return False
+    cand = codex_bin
+    if not os.path.isabs(cand) or _has_ambiguous_dot_segments(cand):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in '&|<>^%!;"\'' for ch in cand):
+        return False
+    if _path_or_ancestor_is_link_or_reparse(cand) or not os.path.isfile(cand):
+        return False
+    ext = os.path.splitext(cand)[1].lower()
+    if ext in _CODEX_SCRIPT_EXTS:
+        return False
+    env_src = os.environ if env is None else env
+    exact_test_mode = (env_src.get("MMM_TEST_MODE") == "1")
+    if os.name == "nt":
+        if ext == ".exe":
+            return True
+        if ext == ".cmd" and exact_test_mode:
+            return True
+        return False
+    if ext == ".cmd":
+        return False
+    if not os.access(cand, os.X_OK):
+        return False
+    if _has_posix_native_magic(cand):
+        return True
+    return exact_test_mode
+
+
+def probe_codex_cli_version(codex_bin, timeout=5.0, env=None):
+    """Probe a validated Codex binary with `--version` using a sanitized minimal env and short timeout."""
+    if not is_safe_codex_binary_path(codex_bin, env=env):
+        return None, None
+    try:
+        real_p = os.path.realpath(codex_bin)
+        st = os.stat(real_p)
+        cache_key = (os.path.normcase(real_p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        real_p = codex_bin
+        cache_key = None
+    if cache_key is not None:
+        with _CODEX_VER_CACHE_MU:
+            if cache_key in _CODEX_VER_CACHE:
+                return _CODEX_VER_CACHE[cache_key]
+    env_src = os.environ if env is None else env
+    keep = (
+        "PATH", "PATHEXT", "SYSTEMROOT", "COMSPEC", "WINDIR", "TEMP", "TMP",
+        "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "HOME", "LANG", "LC_ALL",
+        "MMM_V27_FAKE_CODEX_VER",
+    )
+    child_env = {k: env_src[k] for k in keep if k in env_src}
+    try:
+        r = subprocess.run(
+            [codex_bin, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=child_env,
+            timeout=max(1.0, float(timeout)),
+        )
+        out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()[:512]
+        first = out.splitlines()[0].strip() if out else None
+        ver = parse_semver_tuple(out) if r.returncode == 0 else None
+        res = (first, ver)
+    except Exception:
+        res = (None, None)
+    if cache_key is not None:
+        with _CODEX_VER_CACHE_MU:
+            _CODEX_VER_CACHE[cache_key] = res
+    return res
 
 
 def _toml_str(val):
@@ -489,8 +1021,10 @@ def resolve_codex_api_key(env=None, auth_json_path=None):
     if candidate_auth is None:
         if env is None:
             home_dir = os.path.expanduser("~")
-        else:
+        elif os.name == "nt":
             home_dir = str(env_src.get("USERPROFILE") or env_src.get("HOME") or "").strip()
+        else:
+            home_dir = str(env_src.get("HOME") or "").strip()
         if home_dir:
             candidate_auth = os.path.join(home_dir, ".codex", "auth.json")
     if candidate_auth and os.path.isfile(candidate_auth):
@@ -1416,20 +1950,268 @@ def parse_review_verdict(report_text):
     return parse_review_verdict_detail(report_text)["verdict"]
 
 
-def has_valid_arbitration_report(report_text):
-    """Return True if report_text has a non-fenced ARBITRATION/仲裁结论 line with a concrete non-template decision."""
+_ARB_OVERTURN_RE = re.compile(
+    r"^(?:(?:OVERTURN|DISMISS)(?![_A-Za-z0-9])|(?:同意|建议|决定|裁决|结论[：:]?)?(?:推翻|解封|放行))",
+    re.I,
+)
+_ARB_APPROVE_RE = re.compile(
+    r"^(?:(?:APPROVE_DIRECTION|APPROVE|CONTINUE|PROCEED|ALLOW|UNLOCK|ACCEPT|ADOPT|PASS)(?![_A-Za-z0-9])|"
+    r"(?:同意|建议|决定|裁决|结论[：:]?)?(?:允许|批准|通过|继续|推进)|"
+    r"按(?:原|此|该|本|上述|以下|修改后|调整后)?(?:要求|方案|计划|建议|步骤|意见|修复计划|修复方案)(?:继续执行|继续推进|继续|推进|执行))",
+    re.I,
+)
+_ARB_UPHOLD_RE = re.compile(
+    r"^(?:(?:UPHOLD|SUSTAIN|KEEP)(?![_A-Za-z0-9])|(?:同意|建议|决定|裁决|结论[：:]?)?(?:维持|支持|保留))",
+    re.I,
+)
+_ARB_REWORK_RE = re.compile(
+    r"^(?:(?:REWORK|SPLIT)(?![_A-Za-z0-9])|(?:同意|建议|决定|裁决|结论[：:]?)?(?:修改|重写|拆块)|"
+    r"按(?:原|此|该|本|上述|以下|修改后|调整后)?(?:要求|方案|计划|建议|步骤|意见)(?:进行|开展|实施|完成|继续)?修复)",
+    re.I,
+)
+_ARB_REJECT_RE = re.compile(
+    r"^(?:(?:REJECT|DENY|FAIL|REVERT|ROLLBACK)(?![_A-Za-z0-9])|(?:同意|建议|决定|裁决|结论[：:]?)?(?:驳回|拒绝|回滚))",
+    re.I,
+)
+_ARB_STOP_RE = re.compile(
+    r"^(?:(?:STOP|HALT|ABORT|CANCEL)(?![_A-Za-z0-9])|(?:同意|建议|决定|裁决|结论[：:]?)?(?:停止|暂停|中止|终止|取消|放弃|暂缓))",
+    re.I,
+)
+_ARB_BLOCK_RE = re.compile(r"^BLOCK(?![_A-Za-z0-9])", re.I)
+_ARB_ESCALATE_RE = re.compile(
+    r"^(?:(?:ESCALATE_USER|ESCALATE)(?![_A-Za-z0-9])|(?:同意|建议|决定|裁决|结论[：:]?)?升级)",
+    re.I,
+)
+_ARB_REPAIR_DECISIONS = frozenset({"OVERTURN", "APPROVE", "UPHOLD", "REWORK"})
+_ARB_HARD_STOP_DECISIONS = frozenset({"REJECT", "STOP", "BLOCK", "ESCALATE"})
+_ARB_EXAMPLE_HEADING_RE = re.compile(
+    r"(?:\b(?:example|examples|sample|samples|template|templates|format|syntax|usage|illustration)\b|示例|样例|范例|模板|格式说明|举例)",
+    re.I,
+)
+_ARB_EXAMPLE_PROSE_RE = re.compile(
+    r"(?:\b(?:for\s+example|as\s+an\s+example|e\.g\.|i\.e\.|illustrative|hypothetical|such\s+as|sample\s+ruling|template\s+ruling|would\s+be)\b|"
+    r"例如|比如|举例|仅作示例|作为示例|示例[：:]|模板[：:])",
+    re.I,
+)
+_ARB_NEGATED_RE = re.compile(
+    r"^(?:do\s+not|don't|cannot|can't|not|never|refuse\s+to|decline\s+to|no|cancel|revoke|retract|withdraw|rescind)\s+"
+    r"(?:overturn|dismiss|approve|continue|proceed|allow|unlock|accept|adopt|pass|uphold|rework|reject|stop|block|escalate|ruling|decision|verdict)\b|"
+    r"^(?:不|不要|不应|不得|不可|不予|暂不|禁止|切勿|切忌|严禁|勿|别|拒绝|不能|无法|取消|撤回|撤销)(?:推翻|解封|放行|同意|批准|通过|继续|推进|维持|驳回|修复|执行|裁决|决定|结论)",
+    re.I,
+)
+_ARB_POST_NEGATION_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])(?:not|no|never|neither|nor|don't|doesn't|didn't|won't|wouldn't|cannot|can't|couldn't|"
+    r"shouldn't|mustn't|isn't|aren't|wasn't|weren't|false|invalid|wrong|incorrect|mistaken|non-|"
+    r"instead|contrary|withhold|withheld|withdraw|withdrawn|withdrawing|retract|retracted|retracting|"
+    r"revoke|revoked|revoking|rescind|rescinded|superseded|void|voided|nullified|cancelled|canceled|"
+    r"actual\s+(?:decision|ruling|verdict)|real\s+(?:decision|ruling|verdict))(?![A-Za-z0-9])|"
+    r"(?:不是|并非|不可|不得|不应|不要|不能|无法|不予|暂不|不再|不必|不用|无须|无需|禁止|切勿|切忌|严禁|勿|别|"
+    r"中止|暂缓|放弃|搁置|打回|免于|免除|推迟|延后|"
+    r"未通过|未批准|未推翻|相反|实为|改为|否定|保留意见|假定|假设|撤回|撤销|作废|收回|取消|"
+    r"(?:不|未|非|无|没|勿|别|否|禁|暂不)[^，。；！？!?,\.;\r\n]{0,12}(?:修复|执行|继续|推进|修改|重写|重做|拆块|"
+    r"通过|放行|解锁|解封|推翻|批准|同意|采纳|接受|允许|合并|提交)))",
+    re.I,
+)
+_ARB_CONJOINED_SEP_RE = re.compile(
+    r"^\s*(?:/|\||&|;|,|、|\bor\b|\bvs\.?\b|\bversus\b|\band\b|或|或者|还是|与)\s*",
+    re.I,
+)
+_ARB_ALL_RULES = (
+    ("OVERTURN", _ARB_OVERTURN_RE),
+    ("UPHOLD", _ARB_UPHOLD_RE),
+    ("REWORK", _ARB_REWORK_RE),
+    ("APPROVE", _ARB_APPROVE_RE),
+    ("REJECT", _ARB_REJECT_RE),
+    ("STOP", _ARB_STOP_RE),
+    ("BLOCK", _ARB_BLOCK_RE),
+    ("ESCALATE", _ARB_ESCALATE_RE),
+)
+# Authoritative single-source English decision vocabulary matching _ARB_*_RE above (plus STOP synonyms).
+_ARB_AUTHORITATIVE_EN_VOCAB = {
+    "OVERTURN": "OVERTURN",
+    "DISMISS": "OVERTURN",
+    "APPROVE_DIRECTION": "APPROVE",
+    "APPROVE": "APPROVE",
+    "CONTINUE": "APPROVE",
+    "PROCEED": "APPROVE",
+    "ALLOW": "APPROVE",
+    "UNLOCK": "APPROVE",
+    "ACCEPT": "APPROVE",
+    "ADOPT": "APPROVE",
+    "PASS": "APPROVE",
+    "UPHOLD": "UPHOLD",
+    "SUSTAIN": "UPHOLD",
+    "KEEP": "UPHOLD",
+    "REWORK": "REWORK",
+    "SPLIT": "REWORK",
+    "REJECT": "REJECT",
+    "DENY": "REJECT",
+    "FAIL": "REJECT",
+    "REVERT": "REJECT",
+    "ROLLBACK": "REJECT",
+    "STOP": "STOP",
+    "HALT": "STOP",
+    "ABORT": "STOP",
+    "CANCEL": "STOP",
+    "BLOCK": "BLOCK",
+    "ESCALATE_USER": "ESCALATE",
+    "ESCALATE": "ESCALATE",
+}
+_ARB_UPPER_TOKEN_MAP = dict(_ARB_AUTHORITATIVE_EN_VOCAB)
+_ARB_UPPER_KEYS_SORTED = sorted(_ARB_UPPER_TOKEN_MAP.keys(), key=len, reverse=True)
+_ARB_UPPER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(" + "|".join(_ARB_UPPER_KEYS_SORTED) + r")(?![A-Za-z0-9])")
+_ARB_CI_CONFLICT_MAP = {k.lower(): v for k, v in _ARB_AUTHORITATIVE_EN_VOCAB.items()}
+_ARB_CI_KEYS_SORTED = sorted(_ARB_CI_CONFLICT_MAP.keys(), key=len, reverse=True)
+_ARB_CI_CONFLICT_RE = re.compile(r"(?<![A-Za-z0-9])(" + "|".join(_ARB_CI_KEYS_SORTED) + r")(?![A-Za-z0-9])", re.I)
+_ARB_BLOCK_NOUN_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:next|this|the|current|per|same|parent|child|new|old|prior|existing|a|another)\s+$",
+    re.I,
+)
+_ARB_KEEP_DECISION_CUE_RE = re.compile(r"(?:[:;/|&]|(?<![A-Za-z0-9])(?:or|vs\.?|versus|decision|verdict|ruling)(?![A-Za-z0-9]))\s*$", re.I)
+_ARB_ZH_POS_CONFLICT_RE = re.compile(r"(?:推翻|解封|放行|允许|批准|通过)")
+_ARB_ZH_HARD_STOP_CONFLICT_RE = re.compile(r"(?:驳回|拒绝|回滚|停止|暂停|中止|终止|暂缓|放弃|搁置|取消|打回|免于|免除|推迟|延后|切忌|阻断|阻塞|升级|失败)")
+_ARB_ZH_UPHOLD_CONFLICT_RE = re.compile(r"(?:维持)")
+
+
+def _classify_arb_tail(tail):
+    if _ARB_EXAMPLE_PROSE_RE.search(tail):
+        return None, None
+    if _ARB_NEGATED_RE.match(tail):
+        return "CONFLICT", None
+    matched_dec = None
+    matched_tok = None
+    rest = ""
+    for name, rx in _ARB_ALL_RULES:
+        m = rx.match(tail)
+        if m:
+            matched_dec = name
+            matched_tok = m.group(0).strip()
+            rest = tail[m.end():]
+            break
+    if not matched_dec:
+        return None, None
+    # Scan the ENTIRE ruling tail (not only `rest`): a recognized ruling containing negation, cessation,
+    # or retraction language returns CONFLICT so multiline reports NEVER silently drop contradictory rulings!
+    if _ARB_POST_NEGATION_RE.search(tail):
+        return "CONFLICT", None
+    m_sep = _ARB_CONJOINED_SEP_RE.match(rest)
+    if m_sep:
+        after_sep = rest[m_sep.end():].lstrip("*_`~ ").strip()
+        for other_name, other_rx in _ARB_ALL_RULES:
+            if other_name != matched_dec and other_rx.match(after_sep):
+                return "CONFLICT", None
+    for um in _ARB_UPPER_TOKEN_RE.finditer(tail):
+        other_dec = _ARB_UPPER_TOKEN_MAP.get(um.group(1))
+        if other_dec and other_dec != matched_dec:
+            return "CONFLICT", None
+    for cm in _ARB_CI_CONFLICT_RE.finditer(tail):
+        raw_word = cm.group(1)
+        word = raw_word.lower()
+        other_dec = _ARB_CI_CONFLICT_MAP.get(word)
+        if not other_dec or other_dec == matched_dec:
+            continue
+        if word == "block" and _ARB_BLOCK_NOUN_PREFIX_RE.search(tail[:cm.start()]):
+            continue
+        # Preserve ordinary lowercase prose like "REJECT — keep strict check", while rejecting uppercase KEEP or ruling cues
+        if word == "keep" and raw_word != "KEEP" and not _ARB_KEEP_DECISION_CUE_RE.search(tail[:cm.start()]):
+            continue
+        return "CONFLICT", None
+    if matched_dec in _ARB_REPAIR_DECISIONS and _ARB_ZH_HARD_STOP_CONFLICT_RE.search(tail):
+        return "CONFLICT", None
+    if matched_dec in ("OVERTURN", "APPROVE") and _ARB_ZH_UPHOLD_CONFLICT_RE.search(tail):
+        return "CONFLICT", None
+    if matched_dec in ("UPHOLD", "REJECT", "STOP", "BLOCK", "ESCALATE") and _ARB_ZH_POS_CONFLICT_RE.search(tail):
+        return "CONFLICT", None
+    return matched_dec, matched_tok
+
+
+def parse_arbitration_decision(report_text, *, allow_blockquote=False):
+    """Strictly parse structured arbitration decision (rejecting fenced, quoted, example, placeholder, withheld, or conflicting rulings)."""
+    invalid = {
+        "valid": False,
+        "decision": None,
+        "raw_token": None,
+        "allows_repair": False,
+        "unlocks_same_sha_fail": False,
+    }
     if not isinstance(report_text, str) or not report_text.strip():
-        return False
+        return invalid
     unquoted = _strip_fenced_code_blocks(report_text)
-    expanded = "\n".join(_expand_tabs_from_col(ln, 0) for ln in unquoted.splitlines())
+    expanded_lines = []
+    example_section_depth = None
+    for ln in unquoted.splitlines():
+        exp = _expand_tabs_from_col(ln, 0)
+        if not allow_blockquote and exp.lstrip(" ").startswith(">"):
+            continue
+        m_hdr = re.match(r"^\s*(#{1,6})\s+(.*)$", exp)
+        if m_hdr:
+            lvl = len(m_hdr.group(1))
+            htxt = m_hdr.group(2)
+            if example_section_depth is not None:
+                if lvl > example_section_depth:
+                    continue
+                example_section_depth = lvl if _ARB_EXAMPLE_HEADING_RE.search(htxt) else None
+                if example_section_depth is not None:
+                    continue
+            elif _ARB_EXAMPLE_HEADING_RE.search(htxt):
+                example_section_depth = lvl
+                continue
+        if example_section_depth is not None:
+            continue
+        expanded_lines.append(exp)
+    expanded = "\n".join(expanded_lines)
+    found = []
     for m in ARBITRATION_RE.finditer(expanded):
         tail = m.group(1).strip().strip("*_`~").strip()
-        if not tail or _ARB_TEMPLATE_PLACEHOLDER_RE.search(tail) or _ARB_NON_DECISION_RE.match(tail) or _ARB_WITHHELD_RE.search(tail):
+        if not tail or _ARB_TEMPLATE_PLACEHOLDER_RE.search(tail):
+            continue
+        # B05: Evaluate withheld / explicit negation / retraction / non-decision lines BEFORE
+        # _ARB_NON_DECISION_RE or _ARB_DECISION_OK_RE can skip them, so multiline rulings like
+        # "仲裁：推翻\n仲裁：无法推翻", "仲裁：推翻\n仲裁：尚未裁决", or
+        # "ARBITRATION: OVERTURN\nARBITRATION: pending final ruling" fail closed as CONFLICT!
+        if not _ARB_EXAMPLE_PROSE_RE.search(tail):
+            if _ARB_WITHHELD_RE.search(tail):
+                return invalid
+            if _ARB_NEGATED_RE.match(tail):
+                return invalid
+            if _ARB_POST_NEGATION_RE.search(tail) and (
+                _ARB_CI_CONFLICT_RE.search(tail)
+                or _ARB_ZH_POS_CONFLICT_RE.search(tail)
+                or _ARB_ZH_HARD_STOP_CONFLICT_RE.search(tail)
+                or _ARB_ZH_UPHOLD_CONFLICT_RE.search(tail)
+                or re.search(r"(?:ruling|decision|verdict|arbitration|裁决|决定|结论|修复|执行)", tail, re.I)
+            ):
+                return invalid
+            if _ARB_NON_DECISION_RE.match(tail):
+                return invalid
+        elif _ARB_NON_DECISION_RE.match(tail):
             continue
         word_chars = re.findall(r"[A-Za-z0-9\u4e00-\u9fff]", tail)
-        if len(word_chars) >= 2 and _ARB_DECISION_OK_RE.match(tail):
-            return True
-    return False
+        if len(word_chars) < 2 or not _ARB_DECISION_OK_RE.match(tail):
+            continue
+        dec, raw_tok = _classify_arb_tail(tail)
+        if dec == "CONFLICT":
+            return invalid
+        if dec:
+            found.append((dec, raw_tok))
+    if not found:
+        return invalid
+    distinct = {d for d, _ in found}
+    if len(distinct) > 1:
+        return invalid
+    dec, raw_tok = found[-1]
+    return {
+        "valid": True,
+        "decision": dec,
+        "raw_token": raw_tok,
+        "allows_repair": dec in _ARB_REPAIR_DECISIONS,
+        "unlocks_same_sha_fail": dec == "OVERTURN",
+    }
+
+
+def has_valid_arbitration_report(report_text):
+    """Return True if report_text has a non-fenced ARBITRATION/仲裁结论 line with a concrete non-template decision."""
+    return bool(parse_arbitration_decision(report_text, allow_blockquote=True)["valid"])
 
 
 def _norm_win_path(p):
@@ -2031,7 +2813,7 @@ _REF_TEXT_LINE_RE = re.compile(
     r"^(.+?)\s*(?:第\s*(\d{1,9})\s*行|\(\s*line\s+(\d{1,9})\s*\)|,\s*line\s+(\d{1,9}))$",
     re.I,
 )
-_TRANSIENT_NON_BILLABLE_REASONS = frozenset({"quota", "network", "auth", "interrupted", "orphaned"})
+_TRANSIENT_NON_BILLABLE_REASONS = frozenset({"quota", "network", "auth", "interrupted", "orphaned", "config_error"})
 
 
 def _normalize_file_line_ref(raw_ref):
@@ -2190,6 +2972,99 @@ def _record_fail_refs_into(rec, raw_refs):
         rec["fail_missing_refs_meta"] = True
 
 
+def index_arbitration_audit_rows(block_name, audit_rows):
+    """Build global run_id spawn/exit uniqueness counts across ALL blocks & roles and block-local arbitrator spawn index."""
+    global_spawn_counts = {}
+    global_exit_counts = {}
+    norm_rows = []
+    arb_spawns = {}
+    arb_spawn_idx = {}
+    for item in audit_rows or ():
+        row = item[2] if (isinstance(item, tuple) and len(item) == 3) else item
+        if not isinstance(row, dict) or row.get("source") == "standalone_exec":
+            continue
+        ev = row.get("event")
+        raw_rid = row.get("run_id")
+        if isinstance(raw_rid, str) and raw_rid.strip():
+            rid_key = raw_rid.strip()
+            if ev == "spawn":
+                global_spawn_counts[rid_key] = global_spawn_counts.get(rid_key, 0) + 1
+            elif ev == "exit":
+                global_exit_counts[rid_key] = global_exit_counts.get(rid_key, 0) + 1
+        if row.get("block") != block_name:
+            continue
+        idx = len(norm_rows)
+        norm_rows.append(row)
+        if row.get("role") == "arbitrator" and ev == "spawn" and isinstance(raw_rid, str) and raw_rid and raw_rid == raw_rid.strip():
+            if raw_rid not in arb_spawns:
+                arb_spawns[raw_rid] = row
+                arb_spawn_idx[raw_rid] = idx
+    return norm_rows, global_spawn_counts, global_exit_counts, arb_spawns, arb_spawn_idx
+
+
+def validate_arbitrator_pair(
+    row,
+    idx,
+    block_name,
+    global_spawn_counts,
+    global_exit_counts,
+    arb_spawns,
+    arb_spawn_idx,
+    *,
+    canonical_model_fn=None,
+    require_input_sha=True,
+    expected_frozen_digest=None,
+):
+    """Shared authoritative arbitrator spawn/exit pair validation used by BOTH same-SHA replay and budget replay."""
+    canon_fn = canonical_model_fn or (lambda m: str(m or "").strip().lower())
+    raw_rid = row.get("run_id")
+    rid = raw_rid if (isinstance(raw_rid, str) and raw_rid and raw_rid == raw_rid.strip()) else ""
+    if not rid:
+        return False, None
+    if global_spawn_counts.get(rid) != 1 or global_exit_counts.get(rid) != 1:
+        return False, None
+    if arb_spawn_idx.get(rid, idx) >= idx:
+        return False, None
+    sp = arb_spawns.get(rid)
+    if sp is None:
+        return False, None
+    if sp.get("block") != block_name or sp.get("role") != "arbitrator":
+        return False, None
+    if canon_fn(sp.get("model")) != canon_fn(row.get("model")):
+        return False, None
+    sp_sha = sp.get("input_sha")
+    hsha = row.get("head_sha")
+    if require_input_sha:
+        if not isinstance(sp_sha, str) or not sp_sha or sp_sha != hsha:
+            return False, None
+    elif sp_sha is not None and hsha is not None and sp_sha != hsha:
+        return False, None
+    if sp.get("frozen_digest") != row.get("frozen_digest"):
+        return False, None
+    if expected_frozen_digest is not None:
+        if row.get("frozen_digest") != expected_frozen_digest or sp.get("frozen_digest") != expected_frozen_digest:
+            return False, None
+    rc_val = row.get("rc")
+    cli_rc_val = row.get("cli_rc")
+    if isinstance(rc_val, bool) or rc_val != 0 or isinstance(cli_rc_val, bool) or cli_rc_val != 0:
+        return False, None
+    if row.get("final_status") != "ok" or row.get("reason") not in (None, "normal"):
+        return False, None
+    if row.get("isolation_verified") is not True:
+        return False, None
+    return True, sp
+
+
+def _canonical_model_id(model, policy=None):
+    m = str(model or "").strip()
+    if not m:
+        return ""
+    aliases = ((policy or DEFAULT_POLICY).get("aliases") or {})
+    if isinstance(aliases, dict) and m in aliases:
+        return str(aliases[m]).strip().lower()
+    return m.lower()
+
+
 def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0, family_fn=None):
     """Compute progress-aware round/commit/stagnation budget for `block_name` from audit_rows."""
     fam_of = family_fn or _family_of_model
@@ -2218,6 +3093,8 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
 
     consec_gate_fails = 0
     gate_arb_latched = False
+    arbitration_hard_stopped = False
+    arbitration_hard_stop_decision = None
     # Track stagnation per arbitration epoch, and non-convergence continuously across the block (ordered by commit seq).
     epoch_sha_order = []
     epoch_sha_outcomes = {}
@@ -2229,11 +3106,19 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
     seen_tw_fams = set()
     pending_ok_since_commit = 0
     prior_uncommitted_writers = 0
+    latest_frozen_digest = None
 
-    for _ev_file, _lineno, row in audit_rows:
-        if row.get("block") != block_name:
-            continue
+    norm_rows, global_spawn_counts, global_exit_counts, arb_spawns, arb_spawn_idx = index_arbitration_audit_rows(
+        block_name, audit_rows
+    )
+
+    for idx, row in enumerate(norm_rows):
         kind = row.get("event")
+        if kind == "freeze_tests":
+            fdig = row.get("digest")
+            if isinstance(fdig, str) and fdig:
+                latest_frozen_digest = fdig
+            continue
         if kind == "new":
             bsha = row.get("base_sha")
             if bsha:
@@ -2322,7 +3207,9 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
                 if sha and final_ok and reason not in _TRANSIENT_NON_BILLABLE_REASONS:
                     gated_or_reviewed_shas.add(sha)
                 verdict = row.get("review_verdict")
-                if verdict == "FAIL" and sha and final_ok:
+                raw_v = row.get("raw_review_verdict")
+                is_raw_fail = (raw_v == "FAIL") or (raw_v is None and verdict == "FAIL")
+                if is_raw_fail and sha and final_ok:
                     cum_review_fail_shas.add(sha)
                     raw_refs = row.get("review_file_line_refs")
                     _record_fail_refs_into(_ensure_epoch_sha(epoch_sha_order, epoch_sha_outcomes, sha), raw_refs)
@@ -2343,11 +3230,39 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
                     and arb_fam not in excluded_now
                 )
                 iso_ok = (row.get("isolation_verified") is True)
-                if final_ok and reason in (None, "normal") and arb_ok and indep_ok and iso_ok:
-                    consec_gate_fails = 0
-                    gate_arb_latched = False
-                    epoch_sha_order = []
-                    epoch_sha_outcomes = {}
+                raw_sv = row.get("schema_version", 1)
+                is_valid_legacy_sv = (
+                    isinstance(raw_sv, int)
+                    and not isinstance(raw_sv, bool)
+                    and raw_sv in (1, 2)
+                )
+                legacy_budget_only = (
+                    is_valid_legacy_sv
+                    and "arbitration_decision" not in row
+                    and "run_id" not in row
+                    and row.get("arbitration_valid") is True
+                )
+                if legacy_budget_only:
+                    pair_ok = (final_ok and reason in (None, "normal") and iso_ok)
+                else:
+                    pair_ok, _sp_arb = validate_arbitrator_pair(
+                        row, idx, block_name,
+                        global_spawn_counts, global_exit_counts, arb_spawns, arb_spawn_idx,
+                        canonical_model_fn=lambda m: _canonical_model_id(m, policy=policy),
+                        require_input_sha=True,
+                        expected_frozen_digest=latest_frozen_digest,
+                    )
+                if pair_ok and arb_ok and indep_ok:
+                    dec = row.get("arbitration_decision")
+                    if dec in _ARB_HARD_STOP_DECISIONS:
+                        arbitration_hard_stopped = True
+                        arbitration_hard_stop_decision = dec
+                    elif (dec in _ARB_REPAIR_DECISIONS or legacy_budget_only) and not arbitration_hard_stopped:
+                        consec_gate_fails = 0
+                        gate_arb_latched = False
+                        epoch_sha_order = []
+                        epoch_sha_outcomes = {}
+                        last_disputing_reviewer_models = []
         elif kind == "review_pass":
             sha = row.get("sha")
             if sha:
@@ -2386,6 +3301,8 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
         "consec_gate_fails": consec_gate_fails,
         "consec_gate_fail_arbitrate": consec_gate_fail_arb,
         "gate_arbitration_latched": gate_arb_latched,
+        "arbitration_hard_stopped": arbitration_hard_stopped,
+        "arbitration_hard_stop_decision": arbitration_hard_stop_decision,
         "stagnation_repeat_count": stagnation_repeat_count,
         "stagnation_repeat_arbitrate": stagnation_repeat_arb,
         "non_converging_streak": non_converging_streak,
@@ -2399,8 +3316,19 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
     }
 
 
-def select_arbitrator(writers, test_writers, disputing_reviewers, family_fn, policy=None):
-    """Select an eligible independent arbitrator excluding writer, test-writer, disputing reviewer, and unavailable families."""
+def select_arbitrator(
+    writers,
+    test_writers,
+    disputing_reviewers,
+    family_fn,
+    policy=None,
+    *,
+    platform=None,
+    risk="normal",
+    has_seatbelt=None,
+    allow_win_agy=False,
+):
+    """Select an eligible independent arbitrator excluding writer, test-writer, disputing, unavailable, and platform-ineligible families."""
     pol = policy or DEFAULT_POLICY
     unavail_raw = os.environ.get("MMM_UNAVAILABLE_FAMILIES", "")
     unavail = {x.strip().lower() for x in unavail_raw.split(",") if x.strip()}
@@ -2409,6 +3337,12 @@ def select_arbitrator(writers, test_writers, disputing_reviewers, family_fn, pol
         f = family_fn(m)
         if f and f != "unknown":
             excluded.add(f)
+    eff_plat = platform
+    eff_sb = has_seatbelt
+    if eff_sb is False or (eff_plat == "nt" and not eff_sb):
+        # Without OS-level Seatbelt (e.g. Windows or Linux without Seatbelt), agy has no pre-execution read-only sandbox (isolation_verified=False), so it can never authorize strict arbitration.
+        excluded.add("claude")
+        excluded.add("gemini")
     candidates = ((pol.get("routing") or {}).get("arbitrator_priority")
                   or DEFAULT_POLICY["routing"]["arbitrator_priority"])
     for cand in candidates:

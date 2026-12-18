@@ -725,6 +725,7 @@ class CodexCockpitFixture(unittest.TestCase):
                 cls.env.pop(k, None)
         cls.env["MMM_COORD_OWNER"] = "test-coord"
         cls.env["MMM_PI_BIN"] = cls.pi_cmd
+        cls.env["MMM_TEST_MODE"] = "1"
         cls.env["GIT_TERMINAL_PROMPT"] = "0"
         cls.env["PYTHONUNBUFFERED"] = "1"
         cls.env.pop("MMM_UNAVAILABLE_FAMILIES", None)

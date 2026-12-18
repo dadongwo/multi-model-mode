@@ -19,13 +19,16 @@ Security invariants:
 - Percent-encodes SQLite paths via Path.as_uri() so `?mode=ro` is never turned into a URI fragment.
 - Fails open independently per provider so one malformed/offline channel never crashes the report.
 """
+import concurrent.futures
 import datetime
 import json
+import math
 import os
 import pathlib
 import re
 import sqlite3
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -98,8 +101,16 @@ def _fmt_local_time(raw_iso_or_epoch):
         return "-"
 
 
+def _parse_agy_window_kind(window_low):
+    if "five hour" in window_low or "5 hour" in window_low or "5h" in window_low:
+        return "5h"
+    if "weekly" in window_low or "week" in window_low:
+        return "weekly"
+    return None
+
+
 def parse_agy_usage_output(text):
-    """Parse TSV output from `agy -p \"/usage\"` into structured gemini/claude quotas."""
+    """Parse TSV output from `agy usage` or `agy -p \"/usage\"` into structured gemini/claude quotas."""
     if not isinstance(text, str) or not text.strip():
         return {"ok": False, "error": "empty agy /usage output", "gemini": None, "claude": None}
 
@@ -114,14 +125,9 @@ def parse_agy_usage_output(text):
         if len(parts) < 3:
             continue
         group_low = parts[0].lower()
-        window_low = parts[1].lower()
-        m_pct = _PCT_RE.search(parts[2])
-        if not m_pct:
+        win_kind = _parse_agy_window_kind(parts[1].lower())
+        if win_kind is None:
             continue
-        pct_val = float(m_pct.group(1))
-        pct_num = int(pct_val) if pct_val.is_integer() else pct_val
-        reset_val = parts[3] if len(parts) >= 4 else None
-
         target = None
         if "gemini" in group_low:
             target = gemini
@@ -130,14 +136,23 @@ def parse_agy_usage_output(text):
         if target is None:
             continue
 
-        if "five hour" in window_low or "5 hour" in window_low or "5h" in window_low:
-            target["5h_remaining_pct"] = pct_num
-            target["5h_reset"] = reset_val
+        val_s = parts[2].strip()
+        if val_s.lower() == "disabled":
+            target["%s_status" % win_kind] = "disabled"
+            target["%s_remaining_pct" % win_kind] = None
+            target["%s_reset" % win_kind] = None
             matched += 1
-        elif "weekly" in window_low or "week" in window_low:
-            target["weekly_remaining_pct"] = pct_num
-            target["weekly_reset"] = reset_val
-            matched += 1
+            continue
+
+        m_pct = _PCT_RE.search(val_s)
+        if not m_pct:
+            continue
+        pct_val = float(m_pct.group(1))
+        pct_num = int(pct_val) if pct_val.is_integer() else pct_val
+        reset_val = parts[3] if len(parts) >= 4 else None
+        target["%s_remaining_pct" % win_kind] = pct_num
+        target["%s_reset" % win_kind] = reset_val
+        matched += 1
 
     if matched == 0:
         return {"ok": False, "error": "unrecognized agy /usage output format", "gemini": None, "claude": None}
@@ -149,20 +164,198 @@ def parse_agy_usage_output(text):
     }
 
 
+def parse_agy_usage_json(text):
+    """Parse native `agy usage --json` output, strictly letting disabled=True override remaining_fraction."""
+    if not isinstance(text, str) or not text.strip():
+        return {"ok": False, "error": "empty agy usage --json output", "gemini": None, "claude": None}
+    try:
+        payload = json.loads(text)
+    except Exception as exc:
+        return {"ok": False, "error": _sanitize_error_text("invalid agy usage JSON: %s" % exc), "gemini": None, "claude": None}
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "unexpected agy usage JSON root", "gemini": None, "claude": None}
+
+    cmd_obj = payload.get("command") if isinstance(payload.get("command"), dict) else {}
+    data_obj = cmd_obj.get("data") if isinstance(cmd_obj.get("data"), dict) else {}
+    groups = data_obj.get("groups")
+
+    gemini = {}
+    claude = {}
+    matched = 0
+    if isinstance(groups, list):
+        for grp in groups:
+            if not isinstance(grp, dict):
+                continue
+            gname = str(grp.get("name") or "").lower()
+            target = None
+            if "gemini" in gname:
+                target = gemini
+            elif "claude" in gname:
+                target = claude
+            if target is None:
+                continue
+            buckets = grp.get("buckets")
+            if not isinstance(buckets, list):
+                continue
+            for bkt in buckets:
+                if not isinstance(bkt, dict):
+                    continue
+                win_hint = " ".join(str(bkt.get(k) or "") for k in ("window", "name", "id")).lower()
+                win_kind = _parse_agy_window_kind(win_hint)
+                if win_kind is None:
+                    continue
+                if bkt.get("disabled") is True:
+                    target["%s_status" % win_kind] = "disabled"
+                    target["%s_remaining_pct" % win_kind] = None
+                    target["%s_reset" % win_kind] = None
+                    matched += 1
+                    continue
+                frac = _to_finite_float(bkt.get("remaining_fraction"))
+                if frac is None:
+                    continue
+                clamped = max(0.0, min(1.0, frac))
+                pct_num = int(math.floor(clamped * 100.0 + 1e-9))
+                target["%s_remaining_pct" % win_kind] = pct_num
+                target["%s_reset" % win_kind] = bkt.get("reset_time")
+                matched += 1
+
+    if matched > 0:
+        return {"ok": True, "gemini": gemini or None, "claude": claude or None}
+
+    resp_txt = payload.get("response")
+    if isinstance(resp_txt, str) and resp_txt.strip():
+        return parse_agy_usage_output(resp_txt)
+    return {"ok": False, "error": "unrecognized agy usage --json structure", "gemini": None, "claude": None}
+
+
+_AGY_ENV_ALLOWLIST = frozenset({
+    "path", "pathext", "systemroot", "windir", "comspec", "systemdrive",
+    "temp", "tmp", "tmpdir",
+    "userprofile", "homedrive", "homepath", "home",
+    "localappdata", "appdata", "programdata", "xdg_config_home", "xdg_data_home", "xdg_cache_home",
+    "lang", "lc_all", "lc_ctype", "term", "no_color", "colorterm",
+    "ssl_cert_file", "ssl_cert_dir", "node_extra_ca_certs",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "pythonutf8", "pythonioencoding",
+})
+_AGY_ENV_FORBIDDEN = frozenset({
+    "mmm_sub2api_admin_key", "sub2api_admin_key",
+    "openai_api_key", "mmm_codex_api_key", "openai_base_url",
+    "mmm_coord", "orca_coord", "mmm_coord_token",
+    "mmm_coord_owner", "orca_coord_owner",
+    "anthropic_api_key", "xai_api_key",
+})
+
+
 def _sanitized_agy_env(env=None):
-    """Build a child env for `agy /usage` with sub2api admin keys stripped and registry fallback disabled."""
+    """Build a least-privilege allowlisted child env for `agy usage`, stripping all Codex/admin/coordinator secrets."""
     src = os.environ if env is None else env
     out = {}
     for k, v in src.items():
-        if str(k).lower() in _ADMIN_ENV_STRIP:
+        kl = str(k).lower()
+        if kl in _AGY_ENV_FORBIDDEN:
             continue
-        out[k] = v
+        if kl in _AGY_ENV_ALLOWLIST or kl.startswith("agy_"):
+            out[k] = v
     out["MMM_NO_WIN_REG_KEY"] = "1"
     return out
 
 
-def collect_agy_quota(agy_bin=None, timeout=25, runner=None, env=None):
-    """Collect Gemini 4 & Claude 5.5 remaining quotas via `agy -p \"/usage\"`."""
+_AGY_UNSUPPORTED_RE = re.compile(
+    r"(?:unknown\s+(?:flag|option|command|subcommand)|unrecognized\s+(?:flag|option|argument|command)|"
+    r"invalid\s+flag|no\s+such\s+command|flag\s+provided\s+but\s+not\s+defined)",
+    re.I,
+)
+
+
+def _kill_proc_tree(pid):
+    if not pid or pid <= 1:
+        return
+    if os.name == "nt":
+        sys32 = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32")
+        tk = os.path.join(sys32, "taskkill.exe")
+        if not os.path.isfile(tk) or os.path.islink(tk):
+            return
+        try:
+            subprocess.run(
+                [tk, "/F", "/T", "/PID", str(pid)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.killpg(pid, 9)
+        except Exception:
+            try:
+                os.kill(pid, 9)
+            except Exception:
+                pass
+
+
+def _bounded_stream_drain(stream, max_bytes, out_box):
+    chunks = []
+    total = 0
+    try:
+        while True:
+            buf = stream.read(16384)
+            if not buf:
+                break
+            if total < max_bytes:
+                keep = buf[:max_bytes - total]
+                chunks.append(keep)
+                total += len(keep)
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+    out_box[0] = b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def _run_agy_cmd(cmd, rem_timeout, child_env, runner=None):
+    if runner is not None:
+        return runner(cmd, rem_timeout, env=child_env)
+    popen_kw = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": child_env,
+    }
+    if os.name != "nt":
+        popen_kw["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kw)
+    max_bytes = 2 * 1024 * 1024
+    out_box = [""]
+    err_box = [""]
+    t_out = threading.Thread(target=_bounded_stream_drain, args=(proc.stdout, max_bytes, out_box), daemon=True)
+    t_err = threading.Thread(target=_bounded_stream_drain, args=(proc.stderr, max_bytes, err_box), daemon=True)
+    t_out.start()
+    t_err.start()
+    try:
+        rc = proc.wait(timeout=max(0.5, float(rem_timeout)))
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        return rc, out_box[0], err_box[0]
+    except subprocess.TimeoutExpired:
+        _kill_proc_tree(proc.pid)
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        t_out.join(timeout=0.5)
+        t_err.join(timeout=0.5)
+        raise
+
+
+def collect_agy_quota(agy_bin=None, timeout=45, runner=None, env=None):
+    """Collect Gemini 4 & Claude 5.5 remaining quotas via native `agy usage --json` under one monotonic deadline."""
     exe = agy_bin
     if not exe:
         if os.name == "nt":
@@ -173,21 +366,51 @@ def collect_agy_quota(agy_bin=None, timeout=25, runner=None, env=None):
             exe = cand if os.path.isfile(cand) else "agy.exe"
         else:
             exe = "agy"
-    cmd = [exe, "--model", "gemini-4-neon", "--effort", "low", "-p", "/usage"]
     child_env = _sanitized_agy_env(env=env)
+    total_budget = max(1.0, float(timeout))
+    deadline = time.monotonic() + total_budget
+
+    def _rem():
+        return deadline - time.monotonic()
+
     try:
-        if runner is not None:
-            rc, out, err = runner(cmd, timeout, env=child_env)
-        else:
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, env=child_env,
-                encoding="utf-8", errors="replace", timeout=timeout,
-            )
-            rc, out, err = proc.returncode, proc.stdout or "", proc.stderr or ""
-        if rc != 0:
-            msg = _sanitize_error_text((err or out or ("agy exited with code %s" % rc)))
+        # 1) Primary: native `agy usage --json`
+        cmd_json = [exe, "usage", "--json"]
+        rc, out, err = _run_agy_cmd(cmd_json, max(0.5, _rem()), child_env, runner=runner)
+        if rc == 0:
+            parsed = parse_agy_usage_json(out)
+            if parsed.get("ok"):
+                return parsed
+            tsv_parsed = parse_agy_usage_output(out)
+            if tsv_parsed.get("ok"):
+                return tsv_parsed
+            return parsed
+
+        diag = (err or out or "")
+        unsupported = (rc == 2 or bool(_AGY_UNSUPPORTED_RE.search(diag)))
+        if not unsupported or _rem() < 1.0:
+            msg = _sanitize_error_text(diag or ("agy exited with code %s" % rc))
             return {"ok": False, "error": msg, "gemini": None, "claude": None}
-        return parse_agy_usage_output(out)
+
+        # 2) Fallback on unsupported `--json`: native `agy usage` TSV
+        cmd_tsv = [exe, "usage"]
+        rc2, out2, err2 = _run_agy_cmd(cmd_tsv, max(0.5, _rem()), child_env, runner=runner)
+        if rc2 == 0:
+            return parse_agy_usage_output(out2)
+
+        diag2 = (err2 or out2 or "")
+        unsupported2 = (rc2 == 2 or bool(_AGY_UNSUPPORTED_RE.search(diag2)))
+        if not unsupported2 or _rem() < 1.0:
+            msg = _sanitize_error_text(diag2 or ("agy exited with code %s" % rc2))
+            return {"ok": False, "error": msg, "gemini": None, "claude": None}
+
+        # 3) Legacy fallback on pre-1.5 agy without `usage` subcommand
+        cmd_legacy = [exe, "--model", "gemini-4-neon", "--effort", "low", "-p", "/usage"]
+        rc3, out3, err3 = _run_agy_cmd(cmd_legacy, max(0.5, _rem()), child_env, runner=runner)
+        if rc3 != 0:
+            msg = _sanitize_error_text((err3 or out3 or ("agy exited with code %s" % rc3)))
+            return {"ok": False, "error": msg, "gemini": None, "claude": None}
+        return parse_agy_usage_output(out3)
     except Exception as exc:
         return {"ok": False, "error": _sanitize_error_text(exc), "gemini": None, "claude": None}
 
@@ -201,43 +424,74 @@ def _open_sqlite_ro(path):
     return sqlite3.connect(_build_sqlite_ro_uri(path), uri=True, timeout=5.0)
 
 
-def _empty_codex_result(err):
+def _empty_codex_result(err, gateway_mode="local_cockpit"):
     return {
         "ok": False,
         "error": _sanitize_error_text(err),
         "pool_count": 0,
+        "pool_inventory_available": False,
         "quota_data_available": False,
+        "usage_data_available": False,
+        "authentication_status": "unknown",
+        "gateway_mode": gateway_mode,
         "plus": {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0},
         "team": {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0},
+        "api_key": {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0},
+        "other": {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0},
         "accounts": [],
     }
 
 
-def collect_codex_pool(cockpit_dir=None, env=None):
-    """Collect Codex/GPT pool account quotas from Cockpit Tools local read-only caches."""
+def _detect_codex_gateway_mode(env_src):
     try:
-        env_src = os.environ if env is None else env
+        gw = v2_mod.resolve_codex_gateway_config(v2_mod.DEFAULT_POLICY, env=env_src)
+        ht = gw.get("host_trust")
+        if ht == "rfc1918_lan":
+            return "remote_lan"
+        if ht == "remote_opt_in":
+            return "remote"
+        if ht == "untrusted":
+            return "untrusted"
+        return "local_cockpit"
+    except ValueError:
+        return "invalid"
+    except Exception:
+        return "invalid"
+
+
+def collect_codex_pool(cockpit_dir=None, env=None):
+    """Collect Codex/GPT pool account inventory, usage, and quotas from Cockpit Tools local read-only caches."""
+    env_src = os.environ if env is None else env
+    gateway_mode = _detect_codex_gateway_mode(env_src)
+    try:
         base = cockpit_dir or env_src.get("MMM_COCKPIT_DIR") or os.path.expanduser("~/.antigravity_cockpit")
         base = os.path.expanduser(str(base))
         if not os.path.isdir(base):
-            return _empty_codex_result("Cockpit Tools data directory not found")
+            return _empty_codex_result("Cockpit Tools data directory not found", gateway_mode=gateway_mode)
 
         la_path = os.path.join(base, "codex_local_access.json")
         if not os.path.isfile(la_path):
-            return _empty_codex_result("codex_local_access.json not found in Cockpit directory")
+            return _empty_codex_result("codex_local_access.json not found in Cockpit directory", gateway_mode=gateway_mode)
 
         with open(la_path, encoding="utf-8") as fh:
             la_data = json.load(fh)
         if not isinstance(la_data, dict):
-            return _empty_codex_result("invalid codex_local_access.json root")
+            return _empty_codex_result("invalid codex_local_access.json root", gateway_mode=gateway_mode)
         raw_ids = la_data.get("accountIds")
         # Immediately extract only accountIds and discard the loaded dict (which may hold apiKey).
         if not isinstance(raw_ids, list):
             del la_data
-            return _empty_codex_result("invalid codex_local_access.json: accountIds must be a list")
-        pool_ids = [str(x) for x in raw_ids if x]
+            return _empty_codex_result("invalid codex_local_access.json: accountIds must be a list", gateway_mode=gateway_mode)
+        pool_ids = []
+        pool_set = set()
+        for x in raw_ids:
+            if not x:
+                continue
+            sx = str(x)
+            if sx not in pool_set:
+                pool_set.add(sx)
+                pool_ids.append(sx)
         del la_data
-        pool_set = set(pool_ids)
 
         # Read account metadata (plan_type, email, subscription_active_until)
         acc_meta = {}
@@ -314,9 +568,11 @@ def collect_codex_pool(cockpit_dir=None, env=None):
 
         plus = {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0}
         team = {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0}
+        api_key = {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0}
         other = {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0}
         accounts = []
         total_sampled = 0
+        usage_available = False
 
         for aid in pool_ids:
             meta = acc_meta.get(aid) or {}
@@ -331,9 +587,15 @@ def collect_codex_pool(cockpit_dir=None, env=None):
             if reqs is None:
                 reqs = u.get("textRequestCount")
             toks = u.get("totalTokens")
+            if reqs is not None or toks is not None:
+                usage_available = True
 
             pl_low = plan.lower()
-            if "team" in pl_low:
+            if pl_low in ("api_key", "apikey") or (pl_low == "unknown" and aid.lower().startswith("codex_apikey")):
+                bucket = api_key
+                if pl_low == "unknown":
+                    plan = "API_KEY"
+            elif "team" in pl_low:
                 bucket = team
             elif "plus" in pl_low:
                 bucket = plus
@@ -358,23 +620,36 @@ def collect_codex_pool(cockpit_dir=None, env=None):
                 "total_tokens": toks,
             })
 
-        accounts.sort(key=lambda a: (0 if "plus" in a["plan"].lower() else 1, -(a["5h_remaining_pct"] if isinstance(a.get("5h_remaining_pct"), (int, float)) else -1)))
+        accounts.sort(key=lambda a: (
+            0 if "plus" in a["plan"].lower() else (1 if "team" in a["plan"].lower() else 2),
+            -(a["5h_remaining_pct"] if isinstance(a.get("5h_remaining_pct"), (int, float)) else -1),
+        ))
+        pool_inventory_available = len(accounts) > 0
         quota_available = bool(quota_db_readable and total_sampled > 0)
+        is_api_key_only = bool(pool_inventory_available and api_key["count"] == len(accounts))
+        ok_flag = bool(quota_available or is_api_key_only)
         out = {
-            "ok": True if quota_available else False,
+            "ok": ok_flag,
             "pool_count": len(accounts),
+            "pool_inventory_available": pool_inventory_available,
             "quota_data_available": quota_available,
+            "usage_data_available": usage_available,
+            "authentication_status": "unknown",
+            "gateway_mode": gateway_mode,
             "plus": plus,
             "team": team,
+            "api_key": api_key,
             "other": other,
             "latest_observed_at": latest_obs,
             "accounts": accounts,
         }
-        if not quota_available:
+        if not ok_flag:
             out["error"] = "Cockpit quota history database missing or contains no samples for active pool accounts"
+        elif is_api_key_only and not quota_available:
+            out["note"] = "当前号池为 API_KEY 模式（无 Plus/Team 百分比额度采样；认证状态未在线探测）"
         return out
     except Exception as exc:
-        return _empty_codex_result(exc)
+        return _empty_codex_result(exc, gateway_mode=gateway_mode)
 
 
 def resolve_sub2api_admin_key(env=None, allow_win_registry=True):
@@ -456,8 +731,43 @@ def _default_fetch_json(url, headers, timeout):
         handlers.insert(0, urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)
     req = urllib.request.Request(url, headers=headers)
-    with opener.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    max_bytes = 16 * 1024 * 1024
+    with opener.open(req, timeout=max(0.5, deadline - time.monotonic())) as resp:
+        raw_fp = getattr(resp, "fp", None)
+        raw_sock = getattr(getattr(raw_fp, "raw", None), "_sock", None)
+        chunks = []
+        total = 0
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("sub2api HTTP response read timed out")
+            if raw_sock is not None and hasattr(raw_sock, "settimeout"):
+                try:
+                    raw_sock.settimeout(max(0.05, rem))
+                except Exception:
+                    pass
+            try:
+                chunk = resp.read(min(65536, max_bytes - total + 1))
+            except TypeError:
+                chunk = resp.read()
+                if time.monotonic() > deadline:
+                    raise TimeoutError("sub2api HTTP response read timed out")
+                if chunk:
+                    if len(chunk) > max_bytes - total:
+                        raise ValueError("sub2api HTTP response exceeded maximum size limit")
+                    total += len(chunk)
+                    chunks.append(chunk)
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError("sub2api HTTP response read timed out")
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("sub2api HTTP response exceeded maximum size limit")
+            chunks.append(chunk)
+        return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
 
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -514,7 +824,10 @@ def _to_finite_float(val):
 
 def _normalize_grok_account(item, now_epoch):
     ex = item.get("extra") if isinstance(item.get("extra"), dict) else {}
-    bsnap = ex.get("grok_billing_snapshot") if isinstance(ex.get("grok_billing_snapshot"), dict) else {}
+    raw_bsnap = ex.get("grok_billing_snapshot")
+    if not isinstance(raw_bsnap, dict):
+        raw_bsnap = ex.get("billing_snapshot")
+    bsnap = raw_bsnap if isinstance(raw_bsnap, dict) else {}
     usnap = ex.get("grok_usage_snapshot") if isinstance(ex.get("grok_usage_snapshot"), dict) else {}
 
     status = str(item.get("status") or "").strip().lower()
@@ -527,37 +840,39 @@ def _normalize_grok_account(item, now_epoch):
     temp_ts = _parse_iso_ts(temp_until)
     ov_ts = _parse_iso_ts(overload_until)
 
-    used_pct = bsnap.get("usage_percent")
-    if used_pct is None:
-        used_pct = ex.get("usage_percent")
-    if used_pct is None:
-        used_pct = item.get("usage_percent")
+    # Require usage_percent and period_end from the SAME authoritative snapshot source to avoid
+    # combining stale top-level values with newer billing period timestamps.
+    auth_src = None
+    for src in (bsnap, ex, item):
+        if not isinstance(src, dict):
+            continue
+        if src.get("usage_percent") is not None or src.get("period_end") is not None:
+            auth_src = src
+            break
+
+    used_pct = auth_src.get("usage_percent") if auth_src is not None else None
+    period_end = auth_src.get("period_end") if auth_src is not None else None
+    p_ts = _parse_iso_ts(period_end)
+    weekly_period_expired = bool(p_ts is not None and p_ts <= now_epoch)
+
+    fetched_raw = bsnap.get("fetched_at") or bsnap.get("updated_at")
+    fetched_ts = _parse_iso_ts(fetched_raw)
+    billing_snapshot_stale = bool(fetched_ts is not None and (now_epoch - fetched_ts) > 86400.0)
 
     weekly_rem = None
     used_f = _to_finite_float(used_pct)
-    if used_f is not None:
+    if used_f is not None and not weekly_period_expired:
         weekly_rem = max(0, min(100, 100 - used_f))
         if isinstance(weekly_rem, float) and weekly_rem.is_integer():
             weekly_rem = int(weekly_rem)
 
-    period_end = bsnap.get("period_end") or ex.get("period_end") or item.get("period_end")
-
-    # Require usage_percent and period_end from the SAME authoritative snapshot source to confirm weekly exhaustion
-    # (prevents mixing a stale top-level 100% usage with a newer billing period's future period_end).
-    exhausted_confirmed = False
-    for src in (bsnap, ex, item):
-        if not isinstance(src, dict):
-            continue
-        has_u = src.get("usage_percent") is not None
-        has_p = src.get("period_end") is not None
-        if not (has_u or has_p):
-            continue
-        if has_u and has_p:
-            u_val = _to_finite_float(src.get("usage_percent"))
-            p_ts = _parse_iso_ts(src.get("period_end"))
-            if u_val is not None and (100.0 - u_val) <= 0.0 and p_ts is not None and p_ts > now_epoch:
-                exhausted_confirmed = True
-        break
+    exhausted_confirmed = bool(
+        auth_src is not None
+        and used_f is not None
+        and (100.0 - used_f) <= 0.0
+        and p_ts is not None
+        and p_ts > now_epoch
+    )
 
     if status != "active" or schedulable is False:
         state = "unavailable"
@@ -581,6 +896,7 @@ def _normalize_grok_account(item, now_epoch):
         usnap.get("plan_from_45_responses")
         or ex.get("plan_from_45_responses")
         or item.get("plan_from_45_responses")
+        or ex.get("plan")
         or ex.get("subscription_tier")
         or "grok"
     )
@@ -592,11 +908,17 @@ def _normalize_grok_account(item, now_epoch):
         "account": mask_email(raw_label),
         "plan": str(plan),
         "state": state,
+        "weekly_exhausted": bool(exhausted_confirmed),
         "weekly_remaining_pct": weekly_rem,
-        "weekly_reset": period_end,
+        "weekly_reset": None if weekly_period_expired else period_end,
+        "weekly_period_expired": weekly_period_expired,
+        "expired_period_end": period_end if weekly_period_expired else None,
+        "billing_snapshot_stale": billing_snapshot_stale,
+        "billing_fetched_at": fetched_raw,
         "monthly_used_usd": monthly_used,
         "rate_limit_reset_at": rl_reset if (rl_ts is not None and rl_ts > now_epoch) else None,
         "temp_unschedulable_until": temp_until if (temp_ts is not None and temp_ts > now_epoch) else None,
+        "overload_until": overload_until if (ov_ts is not None and ov_ts > now_epoch) else None,
         "concurrency": "%s/%s" % (item.get("current_concurrency", 0), item.get("concurrency", 0)),
         "window_req_remaining": req_obj.get("remaining"),
         "window_req_limit": req_obj.get("limit"),
@@ -667,9 +989,13 @@ def collect_grok_pool(
         max_pages = 10
         page = 1
         max_declared_pages = 1
+        deadline = time.monotonic() + max(1.0, float(timeout))
         while page <= max_pages:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return _empty_grok_result("sub2api Grok pool pagination timed out", truncated=(page > 1))
             url = "%s/api/v1/admin/accounts?page=%d&page_size=100&platform=grok" % (eff_origin.rstrip("/"), page)
-            payload = fetcher(url, headers, timeout)
+            payload = fetcher(url, headers, max(0.5, rem))
             if not isinstance(payload, dict):
                 return _empty_grok_result("unexpected sub2api response type")
             code_val = payload.get("code")
@@ -726,31 +1052,87 @@ def collect_grok_pool(
         return _empty_grok_result(exc)
 
 
-def collect_all_quotas(agy_bin=None, skip_agy=False, timeout=25, env=None):
-    """Collect unified quota report across Gemini, Claude, Codex pool, and Grok pool."""
+def collect_all_quotas(agy_bin=None, skip_agy=False, timeout=45, env=None):
+    """Collect unified quota report across Gemini, Claude, Codex pool, and Grok pool concurrently."""
     env_src = os.environ if env is None else env
     allow_reg = not any(str(k).lower() == "mmm_no_win_reg_key" and str(v or "").strip() for k, v in env_src.items())
-    if skip_agy:
-        agy_res = {"ok": False, "skipped": True, "error": "skipped (--no-agy)", "gemini": None, "claude": None}
-    else:
+    eff_timeout = max(3.0, float(timeout))
+    deadline = time.monotonic() + eff_timeout
+
+    def _run_agy():
+        if skip_agy:
+            return {"ok": False, "skipped": True, "error": "skipped (--no-agy)", "gemini": None, "claude": None}
         try:
-            agy_res = collect_agy_quota(agy_bin=agy_bin, timeout=timeout, env=env_src)
+            rem = max(1.0, deadline - time.monotonic())
+            return collect_agy_quota(agy_bin=agy_bin, timeout=rem, env=env_src)
         except Exception as exc:
-            agy_res = {"ok": False, "error": _sanitize_error_text(exc), "gemini": None, "claude": None}
+            return {"ok": False, "error": _sanitize_error_text(exc), "gemini": None, "claude": None}
+
+    def _run_codex():
+        try:
+            return collect_codex_pool(env=env_src)
+        except Exception as exc:
+            return _empty_codex_result(exc, gateway_mode=_detect_codex_gateway_mode(env_src))
+
+    def _run_grok():
+        try:
+            rem = min(max(1.0, deadline - time.monotonic()), 15.0)
+            return collect_grok_pool(env=env_src, allow_win_registry=allow_reg, timeout=rem)
+        except Exception as exc:
+            return _empty_grok_result(exc)
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
     try:
-        codex_res = collect_codex_pool(env=env_src)
-    except Exception as exc:
-        codex_res = _empty_codex_result(exc)
-    try:
-        grok_res = collect_grok_pool(env=env_src, allow_win_registry=allow_reg, timeout=min(timeout, 15))
-    except Exception as exc:
-        grok_res = _empty_grok_result(exc)
+        f_agy = pool.submit(_run_agy)
+        f_codex = pool.submit(_run_codex)
+        f_grok = pool.submit(_run_grok)
+
+        def _wait_future(fut, fallback_fn):
+            rem = max(0.05, deadline - time.monotonic())
+            try:
+                return fut.result(timeout=rem)
+            except concurrent.futures.TimeoutError:
+                return fallback_fn("quota collector timed out after %.1fs" % eff_timeout)
+            except Exception as exc:
+                return fallback_fn(_sanitize_error_text(exc))
+
+        codex_gw_mode = _detect_codex_gateway_mode(env_src)
+        agy_res = _wait_future(f_agy, lambda msg: {"ok": False, "error": msg, "gemini": None, "claude": None})
+        codex_res = _wait_future(f_codex, lambda msg: _empty_codex_result(msg, gateway_mode=codex_gw_mode))
+        grok_res = _wait_future(f_grok, _empty_grok_result)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
     return {
         "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "agy": agy_res,
         "codex_pool": codex_res,
         "grok_pool": grok_res,
     }
+
+
+def _fmt_agy_window(bucket, prefix, label):
+    if not isinstance(bucket, dict):
+        return "%s 未知" % label
+    if bucket.get("%s_status" % prefix) == "disabled":
+        return "%s 已停用" % label
+    pct = bucket.get("%s_remaining_pct" % prefix)
+    if pct is None:
+        return "%s 未知" % label
+    return "%s 剩余 %s%%（重置 %s）" % (label, pct, _fmt_local_time(bucket.get("%s_reset" % prefix)))
+
+
+def _fmt_tokens_human(toks):
+    if not isinstance(toks, (int, float)) or isinstance(toks, bool) or toks < 0:
+        return None
+    val = float(toks)
+    if val >= 1e9:
+        return "%.2fB" % (val / 1e9)
+    if val >= 1e6:
+        return "%.1fM" % (val / 1e6)
+    if val >= 1e3:
+        return "%.1fK" % (val / 1e3)
+    return str(int(val))
 
 
 def format_quota_report(report):
@@ -763,21 +1145,14 @@ def format_quota_report(report):
         g = agy.get("gemini") or {}
         c = agy.get("claude") or {}
         lines.append(
-            "   - Gemini 4   : 5h 剩余 %s%%（重置 %s） | 本周剩余 %s%%（重置 %s）"
-            % (
-                g.get("5h_remaining_pct", "?"), _fmt_local_time(g.get("5h_reset")),
-                g.get("weekly_remaining_pct", "?"), _fmt_local_time(g.get("weekly_reset")),
-            )
+            "   - Gemini 4   : %s | %s"
+            % (_fmt_agy_window(g, "5h", "5h"), _fmt_agy_window(g, "weekly", "本周"))
         )
         c_wk = c.get("weekly_remaining_pct")
         c_hint = " [已触及 30% 保护线]" if isinstance(c_wk, (int, float)) and c_wk < 30 else ""
         lines.append(
-            "   - Claude 5.5 : 5h 剩余 %s%%（重置 %s） | 本周剩余 %s%%（重置 %s）%s"
-            % (
-                c.get("5h_remaining_pct", "?"), _fmt_local_time(c.get("5h_reset")),
-                c.get("weekly_remaining_pct", "?"), _fmt_local_time(c.get("weekly_reset")),
-                c_hint,
-            )
+            "   - Claude 5.5 : %s | %s%s"
+            % (_fmt_agy_window(c, "5h", "5h"), _fmt_agy_window(c, "weekly", "本周"), c_hint)
         )
     else:
         lines.append("   - 状态：%s" % (agy.get("error") or "不可用"))
@@ -788,26 +1163,38 @@ def format_quota_report(report):
     if cp.get("ok"):
         pl = cp.get("plus") or {}
         tm = cp.get("team") or {}
-        pl_5h = ("%s%%" % pl["5h_sum"]) if pl.get("5h_sum") is not None else "未知"
-        pl_wk = ("%s%%" % pl["weekly_sum"]) if pl.get("weekly_sum") is not None else "未知"
-        tm_5h = ("%s%%" % tm["5h_sum"]) if tm.get("5h_sum") is not None else "未知"
-        tm_wk = ("%s%%" % tm["weekly_sum"]) if tm.get("weekly_sum") is not None else "未知"
-        lines.append(
-            "   - 在池合计 %d 个账号 | PLUS(%d): 5h %s / 周 %s | TEAM(%d): 5h %s / 周 %s | 最近采样 %s"
-            % (
-                cp.get("pool_count", 0),
-                pl.get("count", 0), pl_5h, pl_wk,
-                tm.get("count", 0), tm_5h, tm_wk,
-                _fmt_local_time(cp.get("latest_observed_at")),
-            )
-        )
+        ak = cp.get("api_key") or {}
+        parts = ["在池合计 %d 个账号" % cp.get("pool_count", 0)]
+        if pl.get("count", 0) or (not ak.get("count", 0)):
+            pl_5h = ("%s%%" % pl["5h_sum"]) if pl.get("5h_sum") is not None else "未知"
+            pl_wk = ("%s%%" % pl["weekly_sum"]) if pl.get("weekly_sum") is not None else "未知"
+            parts.append("PLUS(%d): 5h合计 %s / 周合计 %s" % (pl.get("count", 0), pl_5h, pl_wk))
+        if tm.get("count", 0) or (not ak.get("count", 0)):
+            tm_5h = ("%s%%" % tm["5h_sum"]) if tm.get("5h_sum") is not None else "未知"
+            tm_wk = ("%s%%" % tm["weekly_sum"]) if tm.get("weekly_sum") is not None else "未知"
+            parts.append("TEAM(%d): 5h合计 %s / 周合计 %s" % (tm.get("count", 0), tm_5h, tm_wk))
+        if ak.get("count", 0):
+            parts.append("API_KEY(%d): 百分比额度无采样(认证未探测)" % ak.get("count", 0))
+        if cp.get("latest_observed_at"):
+            parts.append("最近采样 %s" % _fmt_local_time(cp.get("latest_observed_at")))
+        lines.append("   - " + " | ".join(parts))
+        if cp.get("gateway_mode") in ("remote_lan", "remote"):
+            lines.append("   - 提示：当前 Codex 指向非本机网关（%s），本地 Cockpit 采样库仅反映本机缓存" % cp.get("gateway_mode"))
+        elif cp.get("gateway_mode") in ("untrusted", "invalid"):
+            lines.append("   - 警告：当前 Codex 网关配置不可信或非法（gateway_mode=%s），派工将被安全拦截" % cp.get("gateway_mode"))
+        if cp.get("note"):
+            lines.append("   - 说明：%s" % cp["note"])
         for a in (cp.get("accounts") or []):
             h5 = "%s%%" % a["5h_remaining_pct"] if a.get("5h_remaining_pct") is not None else "-"
             wk = "%s%%" % a["weekly_remaining_pct"] if a.get("weekly_remaining_pct") is not None else "-"
             req = a.get("requests") if a.get("requests") is not None else "-"
-            lines.append("     • %-20s [%-4s]  5h=%-4s  周=%-4s  累计请求=%s" % (a["account"], a["plan"], h5, wk, req))
+            tok_s = _fmt_tokens_human(a.get("total_tokens"))
+            tok_part = ("  tokens=%s" % tok_s) if tok_s else ""
+            lines.append("     • %-20s [%-7s]  5h=%-4s  周=%-4s  累计请求=%s%s" % (a["account"], a["plan"], h5, wk, req, tok_part))
     else:
         lines.append("   - 状态：%s" % (cp.get("error") or "不可用"))
+        if cp.get("gateway_mode") in ("untrusted", "invalid"):
+            lines.append("   - 警告：当前 Codex 网关配置不可信或非法（gateway_mode=%s），派工将被安全拦截" % cp.get("gateway_mode"))
     lines.append("")
 
     gp = report.get("grok_pool") or {}
@@ -817,14 +1204,29 @@ def format_quota_report(report):
             "   - 共 %d 个账号 | 可用 %d | 限流冷却 %d | 不可用 %d"
             % (gp.get("total", 0), gp.get("available_count", 0), gp.get("rate_limited_count", 0), gp.get("unavailable_count", 0))
         )
+        stale_accs = [a for a in (gp.get("accounts") or []) if a.get("billing_snapshot_stale")]
+        if stale_accs:
+            sample_ft = next((a.get("billing_fetched_at") for a in stale_accs if a.get("billing_fetched_at")), None)
+            lines.append("   - 提示：账单快照已超过 24h 未刷新（最后更新 %s），过期周期百分比已抑制" % _fmt_local_time(sample_ft))
         state_zh = {"available": "可用", "rate_limited": "限流冷却", "temp_paused": "暂停", "unavailable": "不可用", "exhausted": "额度耗尽"}
         for a in (gp.get("accounts") or []):
-            wk_s = "%s%%" % a["weekly_remaining_pct"] if a.get("weekly_remaining_pct") is not None else "-"
+            if a.get("weekly_period_expired"):
+                wk_s = "已过期"
+            elif a.get("weekly_remaining_pct") is not None:
+                wk_s = "%s%%" % a["weekly_remaining_pct"]
+            else:
+                wk_s = "-"
             extra_parts = []
             if a.get("rate_limit_reset_at"):
                 extra_parts.append("解封 %s" % _fmt_local_time(a["rate_limit_reset_at"]))
-            elif a.get("weekly_reset"):
+            if a.get("overload_until"):
+                extra_parts.append("过载冷却至 %s" % _fmt_local_time(a["overload_until"]))
+            if a.get("temp_unschedulable_until"):
+                extra_parts.append("暂停至 %s" % _fmt_local_time(a["temp_unschedulable_until"]))
+            if a.get("weekly_reset") and not a.get("weekly_period_expired"):
                 extra_parts.append("周重置 %s" % _fmt_local_time(a["weekly_reset"]))
+            elif a.get("weekly_period_expired"):
+                extra_parts.append("账期已过期/待刷新")
             if isinstance(a.get("monthly_used_usd"), (int, float)) and a["monthly_used_usd"]:
                 extra_parts.append("本月已用 $%.2f" % float(a["monthly_used_usd"]))
             if a.get("window_req_remaining") is not None and a.get("window_req_limit") is not None:
@@ -868,10 +1270,21 @@ def format_pool_cooldown_hint(family, pool_res):
                 for acc in raw_accs:
                     if not isinstance(acc, dict):
                         continue
-                    for key in ("rate_limit_reset_at", "temp_unschedulable_until"):
+                    if acc.get("state") == "unavailable":
+                        continue
+                    blockers = []
+                    for key in ("rate_limit_reset_at", "temp_unschedulable_until", "overload_until"):
                         ts = _parse_iso_ts(acc.get(key))
-                        if ts is not None and (earliest_ts is None or ts < earliest_ts):
-                            earliest_ts = ts
+                        if ts is not None:
+                            blockers.append(ts)
+                    if acc.get("weekly_exhausted") is True or acc.get("state") == "exhausted":
+                        wk_ts = _parse_iso_ts(acc.get("weekly_reset"))
+                        if wk_ts is not None:
+                            blockers.append(wk_ts)
+                    if blockers:
+                        acct_unblock = max(blockers)
+                        if earliest_ts is None or acct_unblock < earliest_ts:
+                            earliest_ts = acct_unblock
             if earliest_ts is not None:
                 details.append("预计最早解封 %s" % _fmt_local_time(earliest_ts))
             suffix = ("（%s）" % "，".join(details)) if details else ""
@@ -881,12 +1294,14 @@ def format_pool_cooldown_hint(family, pool_res):
         if not _is_real_int(pool_count) or pool_count < 0:
             return ""
         parts = []
-        for key, label in (("plus", "PLUS"), ("team", "TEAM")):
+        for key, label in (("plus", "PLUS"), ("team", "TEAM"), ("api_key", "API_KEY")):
             sub = pool_res.get(key)
-            if isinstance(sub, dict) and _is_real_int(sub.get("count")) and sub["count"] >= 0:
+            if isinstance(sub, dict) and _is_real_int(sub.get("count")) and sub["count"] > 0:
                 s5 = sub.get("5h_sum")
                 if isinstance(s5, (int, float)) and not isinstance(s5, bool):
                     parts.append("%s %d（5h 合计 %s%%）" % (label, sub["count"], int(s5) if float(s5).is_integer() else s5))
+                elif key == "api_key":
+                    parts.append("API_KEY %d（无百分比采样）" % sub["count"])
                 else:
                     parts.append("%s %d" % (label, sub["count"]))
         suffix = ("（%s）" % "，".join(parts)) if parts else ""

@@ -25,6 +25,41 @@ copy_tree_clean() {
   fi
 }
 
+invoke_privacy_check() {
+  local root_dir="$1"
+  python3 - "$root_dir" <<'PY'
+import os, re, sys
+root = sys.argv[1]
+pat = re.compile(
+    r'sk-[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]+|ghp_[A-Za-z0-9]+|AIza[0-9A-Za-z\-_]{20,}|'
+    r'agt_codex_(?!dummy|test|fake|DO_NOT_LEAK|example|placeholder|leak_should)[A-Za-z0-9._-]{24,}|'
+    r'adm_sc_(?!dummy|test|fake|FAKE|example|placeholder)[A-Za-z0-9._-]{24,}|'
+    r'@(?:qq|gmail|163|2925)\.com|ddwapi|dpdns\.org|'
+    r'C:\\Users\\(?!demo\b|username\b|<)[^\\"\'\s]+'
+)
+hits = []
+for dp, dn, fns in os.walk(root):
+    dn[:] = [d for d in dn if d not in ('.git', '__pycache__')]
+    for fn in fns:
+        if fn in ('sync.ps1', 'sync.sh') or fn.endswith(('.pyc', '.pyo')):
+            continue
+        fp = os.path.join(dp, fn)
+        try:
+            with open(fp, encoding='utf-8', errors='replace') as fh:
+                for idx, line in enumerate(fh, 1):
+                    if pat.search(line):
+                        hits.append(f"{os.path.relpath(fp, root)}:{idx}")
+        except OSError:
+            pass
+if hits:
+    print("[privacy] WARNING: potential personal paths/secrets detected (matched content omitted):", file=sys.stderr)
+    for h in hits:
+        print(f"  {h}", file=sys.stderr)
+    sys.exit(1)
+print("[privacy] Clean (no personal paths or tokens detected).")
+PY
+}
+
 case "$ACTION" in
   install)
     TS="$(date +%Y%m%d-%H%M%S)"
@@ -49,10 +84,15 @@ case "$ACTION" in
     copy_tree_clean "$LOCAL_SKILL" "$REPO_SKILL"
     [ -f "$LOCAL_RULE" ] && cp "$LOCAL_RULE" "$REPO_RULE"
     echo "[pull-local] Synced local skill & rule into repo."
+    if ! invoke_privacy_check "$REPO_ROOT"; then
+      echo "[pull-local] Review flagged file:line locations above before git commit / push." >&2
+    fi
     git -C "$REPO_ROOT" status -s || true
     ;;
   test)
-    python3 -m unittest discover -s "$REPO_SKILL/scripts/tests" -p "test_*.py" -v
+    TMP_UI_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mmm-live-ui-test-XXXXXX")"
+    trap '[ -n "${TMP_UI_DIR:-}" ] && [ -d "$TMP_UI_DIR" ] && python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$TMP_UI_DIR"' EXIT
+    MMM_ORCA_UI_DIR="$TMP_UI_DIR" MMM_TEST_MODE="1" python3 -m unittest discover -s "$REPO_SKILL/scripts/tests" -p "test_*.py" -v
     ;;
   *)
     echo "Repo root:   $REPO_ROOT"

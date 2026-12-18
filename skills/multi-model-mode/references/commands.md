@@ -1,4 +1,4 @@
-# 调用命令、把关脚本与在用模型清单（v2.6.0 · Windows PowerShell & Bash 对照）
+# 调用命令、把关脚本与在用模型清单（v2.7.0 · Windows PowerShell & Bash 对照）
 
 ## 一、环境变量与各家额度查询（Quota & Readiness Check）
 
@@ -9,25 +9,30 @@
 $env:MMM_HOME = if ($env:MMM_HOME) { $env:MMM_HOME } else { "$HOME\.gemini\config\skills\multi-model-mode" }
 $MMM = "$env:MMM_HOME\scripts\mmm-block.cmd"
 
-# 1. 一键查看四家额度与号池明细（推荐！无需锁与 coordDir）：
-#    同时输出 Gemini/Claude (agy /usage) + Codex Cockpit 号池 + Grok sub2api 管理员号池
+# 1. 一键查看四家额度与号池明细（v2.7.0 三通道并发，默认总超时 45s，无需锁与 coordDir）：
+#    同时输出 Gemini/Claude (agy usage --json，正确识别 disabled) + Codex Cockpit 号池（含 API_KEY 模式与局域网提示）+ Grok sub2api 号池（抑制过期账期、显示暂停/过载截止时间）
 & $MMM quota
 & $MMM quota --json           # 结构化 JSON 输出
 & $MMM quota --no-agy         # 仅查 Codex + Grok 号池（秒出）
+& $MMM quota --timeout 45     # 显式指定三通道共享单调截止时间（秒）
 
-# 单查 Gemini 4 与 Claude 5.5 精确剩余额度百分比及重置时间：
-& "$env:LOCALAPPDATA\agy\bin\agy.exe" --model gemini-4-neon --effort low -p "/usage"
+# 单查 Gemini 4 与 Claude 5.5 精确剩余额度（agy 1.5.30 原生子命令）：
+& "$env:LOCALAPPDATA\agy\bin\agy.exe" usage --json
 
 # sub2api Grok 号池管理员密钥（仅存用户级环境变量，绝不写进配置文件；所有派工子进程会自动剔除该变量）：
 # [Environment]::SetEnvironmentVariable("MMM_SUB2API_ADMIN_KEY", "<你的sub2api管理员密钥>", "User")
 
-# 2. Cockpit Tools Codex 本地网关密钥（默认零配置：mmm-block 与独立 pi 均自动读取 ~/.codex/auth.json 的 agt_codex_* 密钥）
-# 独立 pi 通过本机 ~/.pi/agent/models.json 的 `!node <HOME>/.pi/agent/read-codex-key.mjs`（填入本机绝对路径）动态解析（优先 MMM_CODEX_API_KEY，其次 ~/.codex/auth.json），无需明文写入配置。
+# 2. Codex / GPT 网关解析与凭据绑定（v2.7.0）：
+#    base_url 解析顺序：MMM_CODEX_BASE_URL -> ~/.codex/config.toml 当前选中 model_provider 的 base_url -> http://localhost:60031/v1
+#    凭据绑定：默认仅放行 loopback / RFC1918 私有局域网；公网 HTTPS 须显式设 MMM_ALLOW_REMOTE_CODEX_GATEWAY=1（公网 HTTP 永远拒绝）；
+#    隐式密钥（~/.codex/auth.json 或继承 OPENAI_API_KEY）访问非 loopback 地址时须与 ~/.codex/config.toml 规范目标一致，否则拦截退码 7。
 # 仅在需要显式覆盖时才设置环境变量：
 # $env:MMM_CODEX_API_KEY = "agt_codex_<你的密钥>"
-# 可选覆盖：
-# $env:MMM_CODEX_BASE_URL = "http://localhost:60031/v1"
-# $env:MMM_CODEX_MODEL_MAP = "gpt-6.2-sol=gpt-6.1-sol"   # 若需将逻辑模型名映射到 Cockpit 网关其他可用模型 ID
+# $env:MMM_CODEX_BASE_URL = "http://localhost:60031/v1"  # 或本机局域网网关地址（RFC1918）
+# $env:MMM_ALLOW_REMOTE_CODEX_GATEWAY = "1"              # 仅在确需访问公网 HTTPS 网关时显式启用
+# $env:MMM_CODEX_BIN = "<原生 codex.exe 绝对路径>"        # 显式指定兼容原生 codex 二进制（优先于自动发现）
+# $env:MMM_STRICT_CODEX_VERSION = "1"                    # 未知/无法解析的 codex 版本也直接阻断（默认对 gpt-6.3-astra 仅已知 <0.177.0 稳定版快速失败，未知版告警）
+# $env:MMM_CODEX_MODEL_MAP = "gpt-6.2-sol=gpt-6.1-sol"   # 若需将逻辑模型名映射到网关其他可用模型 ID
 # $env:MMM_GPT_WRITER_RUNNER = "pi"                      # 如需临时退回 pi 跑 GPT 写手
 
 # 3. 查看 GPT (Cockpit Tools `codex-pool`) 与 Grok (`grok-pool`) 渠道状态
@@ -114,7 +119,7 @@ $env:MMM_COORD_OWNER = "main-coord"
 #   -> 若放弃本次修订：
 & $MMM amend-tests <block> --abort
 
-# [纯文档/纯重构/纯样式块专用] 显式登记受审计的 TDD 豁免：
+# [仅限 risk=normal 纯文档/纯重构/纯样式块] 显式登记受审计的 TDD 豁免（risk=high 无论是否带 --approved-direction 均硬禁止）：
 & $MMM no-tdd <block> --reason "纯文档更新，无代码行为变更"
 ```
 
@@ -139,7 +144,8 @@ $env:MMM_COORD_OWNER = "main-coord"
   --prompt-file <coordDir>\blocks\<block>\work\TASK.md `
   --out <coordDir>\blocks\<block>\work\OUT.md
 
-# 连挂 2 次 gate 或连续 2 个修复 SHA 同点停滞被判 FAIL 时，按 status 推荐的独立可用仲裁者跑仲裁（报告须含非空 ARBITRATION [RULING|DECISION|VERDICT|RESULT]: 或 仲裁结论/裁决/结果：，兼容 Markdown 包裹，拒绝模板占位符 | / <...>）：
+# 连挂 2 次 gate 或连续 2 个修复 SHA 同点停滞被判 FAIL 时，按 status 推荐的独立可用仲裁者跑仲裁：
+# 结构化裁决语义：OVERTURN（唯一可解锁同 SHA FAIL）/ UPHOLD|REWORK|APPROVE（仅允提交新 SHA 修复）/ REJECT|STOP|BLOCK|ESCALATE（永久硬停，不可 override）
 & $MMM run <block> `
   --role arbitrator --model gpt-6.3-astra `
   --prompt-file <coordDir>\blocks\<block>\work\ARBITRATE.md `
@@ -208,15 +214,16 @@ $env:MMM_COORD_OWNER = "main-coord"
   --audit-log .tmp\xmodel-work\exec-events.jsonl
 ```
 
-### 8. 结构化退出码速查（`run` & `exec`）
+### 8. 结构化退出码速查（`run` & `exec`，审计日志统一落盘 `rc == cli_rc`、`proc_rc` 与 `will_retry`）
 | 退出码 | `reason` | 含义与处理方式 | 是否计入修复轮数 |
 |---|---|---|---|
 | `0` | `normal` | 正常完成（`final_status == "ok"`） | `writer` 正常计轮 |
-| `1` | `provider_error` / 其他 | 非配额/非网络运行失败，看日志排查 | 视角色 |
+| `1` | `provider_error` / `empty_output` | 非配额/非网络运行失败或空输出，看日志排查 | 视角色 |
+| `2` | `config_error`（`codex_version_incompatible`） | 原生 `codex` 版本低于模型最低要求（如 `gpt-6.3-astra` 要求 `>=0.177.0`），升级或设 `MMM_CODEX_BIN` | **否** |
 | `4` | `quota`（`no_credits` / `rate_limit`） | 额度用尽或 429 限流，立即换替补或向用户汇报 | **否** |
 | `5` | `timeout` | 超过 `--minutes` 总时长上限 | 是 |
 | `6` | `no_progress` / `thinking_runaway` | 超过 `--idle` 无进展，或纯思考零工具超过 `--max-think-min` | 是 |
-| `7` | `auth`（`missing_api_key` / `invalid_api_key`） | Cockpit Tools 密钥缺失或 401 失效（检查 `~/.codex/auth.json` 的 `agt_codex_*` 或 `MMM_CODEX_API_KEY`） | **否** |
+| `7` | `auth`（`missing_api_key` / `invalid_api_key` / `untrusted_codex_gateway`） | 密钥缺失/失效，或网关凭据绑定拦截（检查 `~/.codex/config.toml`、`~/.codex/auth.json` 或 `MMM_CODEX_API_KEY`） | **否** |
 | `8` | `network`（含 TLS 断流、502/503/504 `upstream_transient`、`concurrency_limit`） | 网络断连、上游瞬态故障或并发限流（只读角色自动带抖动退避重试最多 2 次；Grok 自带跨进程并发=1 槽位锁；前序连续 >=2 次逻辑失败跳过自动重试并附带冷却与号池实时诊断） | **否** |
 | `9` | `boundary_violation` | 只读守卫金丝雀缺失、工具越权或路径逃逸 | 视角色（立即核查） |
 | `10` | `no_worktree_change`（`test_writer_zero_writes`） | 仅 `run --role test-writer` 零写入假成功拦截（确需纯只读分析可加 `--allow-no-write`；`exec` 无此码） | **否** |
@@ -235,10 +242,11 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 # 1) mmm-block run / exec 显式控制 Orca 实时透屏（默认 MMM_ORCA_UI=auto，开着 Orca 自动启用）：
 & $MMM run <block> --role writer --model gpt-6.2-sol --prompt-file ... --orca-ui
 & $MMM exec --role reviewer --model gpt-6.3-astra --cwd <目录> --prompt-file ... --out ... --orca-ui
-# 临时禁用透屏（或设 $env:MMM_ORCA_UI = "off"）：
+# 临时禁用透屏（或设 $env:MMM_ORCA_UI = "off"；自动化测试请设 $env:MMM_TEST_MODE = "1" 与临时 $env:MMM_ORCA_UI_DIR）：
 & $MMM exec --role reviewer --model gpt-6.3-astra --cwd <目录> --prompt-file ... --out ... --no-orca-ui
 # 仅关闭异常未读红点提醒但保留实时透屏：
 # $env:MMM_ORCA_ATTENTION = "off"
+# Orca CLI 发现优先级：MMM_ORCA_BIN > 经绝对路径单文件原生可执行校验的 ORCA_CLI_COMMAND > PATH > 默认安装路径（全量离线回归测试共 431 条 = 382 + 49）
 
 # 2) 首次接入仓库（先核对真实路径，经用户确认后再注册或开启外部工作树可见性）：
 & $ORCA repo list --json
@@ -298,6 +306,6 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
    - `gpt-6.2-astra` / `gpt-6.1-terra`：旗舰顺位替补与前端/文档整理替补。
 3. **Claude 5.5 家（通过 `agy.exe`，额度 >= 30% 时积极用于三家交叉核验与辩论）**
    - `claude-sonnet-5-5`：日常 TDD 先红写测主力、前端视觉美感与设计原型对齐把关、细腻交互精修、三家方案互查。
-   - `claude-opus-5-5`：争议拍板仲裁第一顺位（额度为 0% 时通过 `MMM_UNAVAILABLE_FAMILIES=claude` 自动切至 `gpt-6.3-astra` 等动态独立仲裁候选）。
+   - `claude-opus-5-5`：在具备内核级只读沙箱（macOS Seatbelt）的环境下担任争议拍板仲裁第一顺位；在 Windows / 无 Seatbelt Linux 下因 `agy` 缺乏前置只读隔离，严禁充当严格仲裁者，脚本自动排除 `claude`/`gemini` 并择优调度强隔离 `pi` 家族（`gpt-6.3-astra` / `grok-4.7`），额度为 0% 时亦可通过 `MMM_UNAVAILABLE_FAMILIES=claude` 显式排除。
 4. **Grok 4.7 家（通过 `pi --provider grok-pool`，上游 `sub2api`）**
    - `grok-4.7` / `grok-4.6`：**专职实时联网与 X (Twitter) 资料调研**（`mmm-block.cmd exec --role researcher --model grok-4.7`，安全只读加载 `grok-search.ts` 的 `grok_web_search` 与 `grok-x-search.ts` 的 4 个 `grok_x_*` 工具，`search=1` 金丝雀校验，禁写禁 shell），以及 Windows `risk=high` 四家强隔离双盲审时的离线独立第二审（`search=0`，自动剥离全部搜索扩展）。不再负责日常写测杂活。

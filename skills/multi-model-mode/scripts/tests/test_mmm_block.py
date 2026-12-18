@@ -467,13 +467,23 @@ class TestStrictReviewProvenanceAndHighRiskDoubleReview(RepoFixture):
 
     def _high_ready(self, block):
         wt = self.new_block(block, risk="high")
-        self.no_tdd(block, high=True)
+        safe = "".join(c if (c.isalnum() or c == "_") else "_" for c in block)
+        _write(
+            os.path.join(wt, "tests", "test_%s.py" % safe),
+            "import unittest\n\nclass HighT(unittest.TestCase):\n"
+            "    def test_change(self):\n"
+            "        self.assertIn('high risk change', open('README.md', encoding='utf-8').read())\n",
+        )
+        red = self.mmm(["red-check", block, "--", sys.executable, "-m", "unittest", "discover", "-s", "tests"])
+        self.assertEqual(red.returncode, 0, _show(red))
+        frz = self.mmm(["freeze-tests", block])
+        self.assertEqual(frz.returncode, 0, _show(frz))
         self.note_writer(block, "grok-4.7")
         self.mutate(wt, text="high risk change %s\n" % block)
         committed = self.commit(block, "high")
         self.assertEqual(committed.returncode, 0, _show(committed))
         sha = self.head(wt)
-        gated = self.gate(block, sha)
+        gated = self.gate(block, sha, full=True)
         self.assertEqual(gated.returncode, 0, _show(gated))
         return sha
 

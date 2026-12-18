@@ -21,7 +21,7 @@
     在只读隔离副本中验证全部目标测试文件真实断言失败（绑定文件哈希到 red-check.json）
   freeze-tests <块>                                核对与 red-check.json 哈希一致后冻结测试文件 SHA256 与 digest
   amend-tests <块> (--reason "<原因>" | --abort)   受控打开/撤销块内测试修订窗口（窗口打开期间禁止提交/审/合）
-  no-tdd <块> --reason "<原因>"                    针对纯文档/纯重构/纯样式块登记受审计的 TDD 豁免（高风险块须带 --approved-direction）
+  no-tdd <块> --reason "<原因>"                    针对纯文档/纯重构/纯样式普通块登记受审计的 TDD 豁免（高风险块禁止豁免）
   run <块> --role test-writer|writer|reviewer|arbitrator --model <id> --prompt-file <f> [--out <f>] [--minutes 30] [--idle 10] [--max-think-min N] [--override-round-cap --reason "..."]
     Windows 下 pi 盲审启用前置拦截钩子 pi_ro_guard.ts + 无符号链接只读快照 + nonce 金丝雀；强制测写/写审异家与进度感知熔断（5 轮软提醒 / 同点停滞 2 轮交仲裁 / 不收敛 4 轮硬停 / 12 轮安全硬顶）
   exec --role ... --model <id> --cwd <目录> --prompt-file <f> --out <f> [--audit-log <f>] [--minutes 30] [--idle 10] [--max-think-min N]
@@ -43,7 +43,7 @@
   note <块> 键=值 ...   记录块元数据（writer_model reviewer_model test_writer_model model_role task_class risk tokens wall_clock attempts gate_failed finding escape）
   install-hooks     log <事件> [k=v ...]     baseline-init <SHA>
 """
-import contextlib, ctypes, errno, fnmatch, functools, json, math, os, random, re, select, shlex, shutil, signal, stat, subprocess, sys, tempfile, threading, time, hashlib
+import contextlib, ctypes, errno, fnmatch, functools, json, math, os, posixpath, random, re, select, shlex, shutil, signal, stat, subprocess, sys, tempfile, threading, time, hashlib
 try:
     import fcntl as _posix_fcntl
 except ImportError:
@@ -197,13 +197,27 @@ def _detect_pi_cmd_prefix():
     w = shutil.which("pi")
     return [w] if w else [os.path.expanduser("~/.local/bin/pi")]
 
-def _resolve_pi_provider(fam):
-    if fam == "gpt" and os.environ.get("MMM_PI_GPT_PROVIDER"):
-        return os.environ["MMM_PI_GPT_PROVIDER"]
-    if fam == "grok" and os.environ.get("MMM_PI_GROK_PROVIDER"):
-        return os.environ["MMM_PI_GROK_PROVIDER"]
-    models_p = os.path.expanduser("~/.pi/agent/models.json")
-    if os.path.isfile(models_p):
+def _resolve_user_home_dir(env=None):
+    """Authoritative platform-consistent home directory resolution shared with mmm_v2 (Codex + Pi)."""
+    return v2_mod.resolve_user_home_dir(env=env)
+
+
+def _pi_agent_config_dir(env=None):
+    home = _resolve_user_home_dir(env=env)
+    if not v2_mod.is_fully_qualified_home_dir(home):
+        return None
+    return os.path.join(home, ".pi", "agent")
+
+
+def _resolve_pi_provider(fam, env=None):
+    env_src = os.environ if env is None else env
+    if fam == "gpt" and env_src.get("MMM_PI_GPT_PROVIDER"):
+        return str(env_src["MMM_PI_GPT_PROVIDER"]).strip()
+    if fam == "grok" and env_src.get("MMM_PI_GROK_PROVIDER"):
+        return str(env_src["MMM_PI_GROK_PROVIDER"]).strip()
+    pi_dir = _pi_agent_config_dir(env=env_src)
+    models_p = os.path.join(pi_dir, "models.json") if pi_dir else None
+    if models_p and os.path.isfile(models_p):
         try:
             with open(models_p, encoding="utf-8") as mf:
                 mdata = json.load(mf)
@@ -229,23 +243,208 @@ def _resolve_pi_provider(fam):
         return "codex-pool"
     return "grok-pool" if _IS_WIN else "sub2api-grok"
 
-def _detect_codex_bin():
-    if os.environ.get("MMM_CODEX_BIN"):
-        return os.environ["MMM_CODEX_BIN"]
-    for cname in (("codex.exe", "codex") if _IS_WIN else ("codex",)):
-        w = shutil.which(cname)
-        if w and os.path.isfile(w):
-            return w
-    if _IS_WIN:
+def _nearest_git_root_real(start_dir):
+    """Walk upward from start_dir looking for a .git entry without spawning subprocesses."""
+    try:
+        cur = os.path.realpath(start_dir)
+    except OSError:
+        return None
+    visited = set()
+    while cur and cur not in visited:
+        visited.add(cur)
+        if os.path.exists(os.path.join(cur, ".git")):
+            return cur
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def _is_in_excluded_repo_tree(path_cand, cwd_real=None, git_root_real=None):
+    """Return True if path_cand resolves inside the current working directory or active git repository."""
+    if cwd_real is None:
+        cwd_real = os.path.realpath(os.getcwd())
+    if git_root_real is None:
+        git_root_real = _nearest_git_root_real(cwd_real)
+    if _is_under_dir(path_cand, cwd_real):
+        return True
+    if git_root_real and _is_under_dir(path_cand, git_root_real):
+        return True
+    return False
+
+
+def _trusted_npm_codex_vendor_candidates(path_val):
+    """Discover native @openai/codex vendor executables from trusted PATH roots (never executing .cmd/.bat/.ps1)."""
+    if not path_val:
+        return []
+    rel_layouts = (
+        ("node_modules", "@openai", "codex", "node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe"),
+        ("node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe"),
+        ("node_modules", "@openai", "codex", "node_modules", "@openai", "codex-win32-arm64", "vendor", "aarch64-pc-windows-msvc", "bin", "codex.exe"),
+        ("node_modules", "@openai", "codex-win32-arm64", "vendor", "aarch64-pc-windows-msvc", "bin", "codex.exe"),
+    ) if _IS_WIN else (
+        ("node_modules", "@openai", "codex", "node_modules", "@openai", "codex-darwin-arm64", "vendor", "aarch64-apple-darwin", "bin", "codex"),
+        ("node_modules", "@openai", "codex", "node_modules", "@openai", "codex-darwin-x64", "vendor", "x86_64-apple-darwin", "bin", "codex"),
+        ("node_modules", "@openai", "codex", "node_modules", "@openai", "codex-linux-x64", "vendor", "x86_64-unknown-linux-musl", "bin", "codex"),
+        ("node_modules", "@openai", "codex", "node_modules", "@openai", "codex-linux-arm64", "vendor", "aarch64-unknown-linux-musl", "bin", "codex"),
+    )
+    out = []
+    seen = set()
+    cwd_real = os.path.realpath(os.getcwd())
+    git_root_real = _nearest_git_root_real(cwd_real)
+    for raw_dir in str(path_val).split(os.pathsep):
+        d = raw_dir.strip().strip('"')
+        if not d or not os.path.isabs(d):
+            continue
+        if _IS_WIN and d.startswith("\\\\"):
+            continue
+        if not os.path.isdir(d):
+            continue
+        try:
+            d_real = os.path.realpath(d)
+        except OSError:
+            continue
+        # Reject current-directory and ANY repository-controlled root or descendant
+        if _is_in_excluded_repo_tree(d_real, cwd_real=cwd_real, git_root_real=git_root_real):
+            continue
+        # Only inspect roots containing a codex npm shim/package layout
+        has_hint = (
+            os.path.isfile(os.path.join(d_real, "codex.cmd"))
+            or os.path.isdir(os.path.join(d_real, "node_modules", "@openai", "codex"))
+            or os.path.isdir(os.path.join(os.path.dirname(d_real), "lib", "node_modules", "@openai", "codex"))
+        )
+        if not has_hint:
+            continue
+        roots_to_check = [d_real]
+        if not _IS_WIN:
+            parent_lib = os.path.join(os.path.dirname(d_real), "lib")
+            if os.path.isdir(parent_lib):
+                roots_to_check.append(parent_lib)
+        for root_dir in roots_to_check:
+            for layout in rel_layouts:
+                cand = os.path.join(root_dir, *layout)
+                if not v2_mod.is_safe_codex_binary_path(cand, env={}):
+                    continue
+                if not _is_under_dir(cand, root_dir):
+                    continue
+                if _is_in_excluded_repo_tree(cand, cwd_real=cwd_real, git_root_real=git_root_real):
+                    continue
+                key = os.path.normcase(os.path.realpath(cand))
+                if key not in seen:
+                    seen.add(key)
+                    out.append(cand)
+    return out
+
+
+def _validate_codex_bin_for_exec(codex_bin, env=None):
+    """Validate resolved Codex executable strictly before probing or spawning. Returns (ok, err_msg)."""
+    if not v2_mod.is_safe_codex_binary_path(codex_bin, env=env):
+        return False, (
+            "Codex 可执行文件路径不合法或非原生可执行文件（Windows 仅允许绝对路径普通 .exe，"
+            "POSIX 须为原生可执行二进制；严禁相对路径、符号链接及脚本）：%r" % (codex_bin,)
+        )
+    return True, None
+
+
+def _detect_codex_bin(model=None, wire_model=None, env=None):
+    env_src = os.environ if env is None else env
+    if env_src.get("MMM_CODEX_BIN"):
+        return str(env_src["MMM_CODEX_BIN"]).strip()
+    path_val = env_src.get("PATH")
+    cwd_real = os.path.realpath(os.getcwd())
+    git_root_real = _nearest_git_root_real(cwd_real)
+    primary = None
+    for cname in (("codex.exe",) if _IS_WIN else ("codex",)):
+        w = shutil.which(cname, path=path_val)
+        if (w and not _is_win_store_stub(w)
+                and v2_mod.is_safe_codex_binary_path(w, env={})
+                and not _is_in_excluded_repo_tree(w, cwd_real=cwd_real, git_root_real=git_root_real)):
+            primary = w
+            break
+    if primary is None and _IS_WIN:
         win_cand = os.path.join(
-            os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/AppData/Local"),
+            env_src.get("LOCALAPPDATA") or os.path.expanduser("~/AppData/Local"),
             "Programs", "OpenAI", "Codex", "bin", "codex.exe",
         )
-        if os.path.isfile(win_cand):
-            return win_cand
-    if os.path.isfile(_DEFAULT_CODEX_APP_BIN):
-        return _DEFAULT_CODEX_APP_BIN
-    return "codex.exe" if _IS_WIN else _DEFAULT_CODEX_APP_BIN
+        if v2_mod.is_safe_codex_binary_path(win_cand, env={}) and not _is_in_excluded_repo_tree(win_cand, cwd_real=cwd_real, git_root_real=git_root_real):
+            primary = win_cand
+    if primary is None and v2_mod.is_safe_codex_binary_path(_DEFAULT_CODEX_APP_BIN, env={}):
+        primary = _DEFAULT_CODEX_APP_BIN
+
+    # Never probe versions at module import time (when model is None)
+    if model is None:
+        return primary or ("codex.exe" if _IS_WIN else _DEFAULT_CODEX_APP_BIN)
+
+    min_ver = v2_mod.min_codex_version_for_model(MODELS_POLICY, model, wire_model=wire_model)
+    if min_ver is None:
+        return primary or ("codex.exe" if _IS_WIN else _DEFAULT_CODEX_APP_BIN)
+
+    if primary and os.path.isfile(primary):
+        _raw_p, p_ver = v2_mod.probe_codex_cli_version(primary, env=env_src)
+        if p_ver is not None and p_ver >= min_ver:
+            return primary
+
+    best_cand = None
+    best_ver = None
+    for cand in _trusted_npm_codex_vendor_candidates(path_val):
+        _raw_c, c_ver = v2_mod.probe_codex_cli_version(cand, env=env_src)
+        if c_ver is not None and c_ver >= min_ver:
+            if best_ver is None or c_ver > best_ver:
+                best_ver = c_ver
+                best_cand = cand
+    if best_cand is not None:
+        return best_cand
+    return primary or ("codex.exe" if _IS_WIN else _DEFAULT_CODEX_APP_BIN)
+
+
+def _check_codex_cli_version_for_run(codex_bin, model, wire_model, env=None):
+    """Validate resolved Codex binary version before real execution. Returns (ok, err_msg)."""
+    env_src = os.environ if env is None else env
+    min_ver = v2_mod.min_codex_version_for_model(MODELS_POLICY, model, wire_model=wire_model)
+    if min_ver is None:
+        return True, None
+    min_str = "%d.%d.%d" % min_ver
+    raw_ver, ver = v2_mod.probe_codex_cli_version(codex_bin, env=env_src)
+    if ver is not None and ver >= min_ver:
+        return True, None
+    if ver is not None and ver < min_ver:
+        return False, (
+            "Codex CLI 版本不兼容：当前 %s（%s）低于模型 %s 要求的最低稳定版本 %s；"
+            "请升级 codex 或通过 MMM_CODEX_BIN 指定兼容原生二进制。"
+            % (codex_bin, raw_ver or ("%d.%d.%d" % ver), model, min_str)
+        )
+    strict = str(env_src.get("MMM_STRICT_CODEX_VERSION") or "").strip().lower() in ("1", "true", "yes", "on")
+    if strict:
+        return False, (
+            "严格版本检查失败（MMM_STRICT_CODEX_VERSION=1）：无法解析 %s 的稳定版本号（output=%r），模型 %s 要求 >= %s"
+            % (codex_bin, raw_ver, model, min_str)
+        )
+    print(
+        "[版本警告] 无法识别 Codex CLI（%s）的稳定版本号（output=%r），模型 %s 要求 >= %s（设置 MMM_STRICT_CODEX_VERSION=1 可严格阻断）。"
+        % (codex_bin, raw_ver, model, min_str),
+        file=sys.stderr,
+    )
+    return True, None
+
+
+def _pi_provider_base_url(provider_name, env=None):
+    pi_dir = _pi_agent_config_dir(env=env)
+    if not provider_name or not pi_dir:
+        return None
+    models_p = os.path.join(pi_dir, "models.json")
+    if not os.path.isfile(models_p):
+        return None
+    try:
+        with open(models_p, encoding="utf-8") as mf:
+            mdata = json.load(mf)
+        provs = mdata.get("providers", mdata) if isinstance(mdata, dict) else {}
+        pobj = provs.get(provider_name) if isinstance(provs, dict) else None
+        if isinstance(pobj, dict) and isinstance(pobj.get("baseUrl"), str) and pobj["baseUrl"]:
+            return pobj["baseUrl"]
+    except Exception:
+        return None
+    return None
 
 
 def _is_under_dir(child, parent):
@@ -415,17 +614,528 @@ def _normalize_exec_argv(args, env=None):
         argv[0] = resolved
     return argv
 
-def _kill_tree_now(pid):
-    if not pid or pid <= 1:
+def _win_system32_exe(name):
+    sys32 = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32")
+    cand = os.path.join(sys32, name)
+    return cand if os.path.isfile(cand) else None
+
+
+class _WinJobObject:
+    """Kernel Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE for atomic owned-runner termination."""
+
+    def __init__(self):
+        self.handle = None
+        if not _IS_WIN:
+            return
+        try:
+            class _BASIC_LIMIT(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", _wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", _wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", _wintypes.DWORD),
+                    ("SchedulingClass", _wintypes.DWORD),
+                ]
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_uint64) for n in (
+                    "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                    "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+                )]
+
+            class _EXT_LIMIT(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BASIC_LIMIT),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            create_job = _KERNEL32.CreateJobObjectW
+            create_job.argtypes = [ctypes.c_void_p, _wintypes.LPCWSTR]
+            create_job.restype = _wintypes.HANDLE
+            set_info = _KERNEL32.SetInformationJobObject
+            set_info.argtypes = [_wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, _wintypes.DWORD]
+            set_info.restype = _wintypes.BOOL
+            jh = create_job(None, None)
+            if not jh:
+                return
+            info = _EXT_LIMIT()
+            info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not set_info(jh, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                _KERNEL32.CloseHandle(jh)
+                return
+            self.handle = jh
+        except Exception:
+            self.close()
+
+    def assign(self, proc):
+        if not self.handle or proc is None:
+            return False
+        try:
+            proc_h = getattr(proc, "_handle", None)
+            if not proc_h:
+                return False
+            asg = _KERNEL32.AssignProcessToJobObject
+            asg.argtypes = [_wintypes.HANDLE, _wintypes.HANDLE]
+            asg.restype = _wintypes.BOOL
+            return bool(asg(self.handle, int(proc_h)))
+        except Exception:
+            return False
+
+    def active_process_count(self):
+        if not self.handle:
+            return None
+        try:
+            class _PID_LIST(ctypes.Structure):
+                _fields_ = [
+                    ("NumberOfAssignedProcesses", _wintypes.DWORD),
+                    ("NumberOfProcessIdsInList", _wintypes.DWORD),
+                    ("ProcessIdList", ctypes.c_size_t * 64),
+                ]
+
+            q = _KERNEL32.QueryInformationJobObject
+            q.argtypes = [_wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, _wintypes.DWORD, ctypes.POINTER(_wintypes.DWORD)]
+            q.restype = _wintypes.BOOL
+            plist = _PID_LIST()
+            if not q(self.handle, 3, ctypes.byref(plist), ctypes.sizeof(plist), None):
+                return None
+            return int(plist.NumberOfAssignedProcesses)
+        except Exception:
+            return None
+
+    def terminate_and_verify(self, wait_sec=2.0):
+        if not self.handle:
+            return False
+        try:
+            term = _KERNEL32.TerminateJobObject
+            term.argtypes = [_wintypes.HANDLE, _wintypes.UINT]
+            term.restype = _wintypes.BOOL
+            if not term(self.handle, 1):
+                cnt = self.active_process_count()
+                return cnt == 0
+            deadline = time.monotonic() + max(0.2, float(wait_sec))
+            while time.monotonic() < deadline:
+                cnt = self.active_process_count()
+                if cnt == 0:
+                    return True
+                time.sleep(0.02)
+            return self.active_process_count() == 0
+        except Exception:
+            return False
+
+    def close(self):
+        if self.handle:
+            try:
+                close_h = _KERNEL32.CloseHandle
+                close_h.argtypes = [_wintypes.HANDLE]
+                close_h.restype = _wintypes.BOOL
+                close_h(self.handle)
+            except Exception:
+                pass
+            self.handle = None
+
+
+def _win_enum_process_children():
+    """Return (complete_ok, children_map) using Toolhelp32; complete_ok is True ONLY when GetLastError()==ERROR_NO_MORE_FILES(18)."""
+    if not _IS_WIN:
+        return False, {}
+    try:
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", _wintypes.DWORD),
+                ("cntUsage", _wintypes.DWORD),
+                ("th32ProcessID", _wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", _wintypes.DWORD),
+                ("cntThreads", _wintypes.DWORD),
+                ("th32ParentProcessID", _wintypes.DWORD),
+                ("pcPriClassBase", _wintypes.LONG),
+                ("dwFlags", _wintypes.DWORD),
+                ("szExeFile", _wintypes.WCHAR * 260),
+            ]
+
+        create_snap = _KERNEL32.CreateToolhelp32Snapshot
+        create_snap.argtypes = [_wintypes.DWORD, _wintypes.DWORD]
+        create_snap.restype = _wintypes.HANDLE
+        proc_first = _KERNEL32.Process32FirstW
+        proc_first.argtypes = [_wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        proc_first.restype = _wintypes.BOOL
+        proc_next = _KERNEL32.Process32NextW
+        proc_next.argtypes = [_wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        proc_next.restype = _wintypes.BOOL
+        close_h = _KERNEL32.CloseHandle
+        close_h.argtypes = [_wintypes.HANDLE]
+        close_h.restype = _wintypes.BOOL
+
+        snap = create_snap(0x00000002, 0)
+        if not snap or snap == _wintypes.HANDLE(-1).value:
+            return False, {}
+        children = {}
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ctypes.set_last_error(0)
+            ok = proc_first(snap, ctypes.byref(entry))
+            if not ok:
+                return False, {}
+            while ok:
+                children.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+                ctypes.set_last_error(0)
+                ok = proc_next(snap, ctypes.byref(entry))
+            err = ctypes.get_last_error()
+            return (err == 18), children  # ERROR_NO_MORE_FILES == 18
+        finally:
+            close_h(snap)
+    except Exception:
+        return False, {}
+
+
+def _win_terminate_pid_with_identity(pid, expected_ct=None):
+    """Terminate one Win32 PID iff its creation time matches expected_ct (when provided).
+
+    Returns (terminated_or_gone, status) where status in ('gone', 'reused_skipped', 'terminated', 'access_denied', 'failed').
+    """
+    if not _IS_WIN or not pid or int(pid) <= 1:
+        return True, "gone"
+    pid = int(pid)
+    cur_ct = orca_mod._pid_create_time(pid)
+    if not _win_pid_alive(pid):
+        return True, "gone"
+    if expected_ct is not None and cur_ct is not None and cur_ct != expected_ct:
+        return True, "reused_skipped"
+    if expected_ct is not None and cur_ct is None:
+        return False, "access_denied"
+    try:
+        open_proc = _KERNEL32.OpenProcess
+        open_proc.argtypes = [_wintypes.DWORD, _wintypes.BOOL, _wintypes.DWORD]
+        open_proc.restype = _wintypes.HANDLE
+        term_proc = _KERNEL32.TerminateProcess
+        term_proc.argtypes = [_wintypes.HANDLE, _wintypes.UINT]
+        term_proc.restype = _wintypes.BOOL
+        close_h = _KERNEL32.CloseHandle
+        close_h.argtypes = [_wintypes.HANDLE]
+        close_h.restype = _wintypes.BOOL
+        ctypes.set_last_error(0)
+        h = open_proc(0x0001 | 0x1000, False, pid)
+        if not h:
+            err = ctypes.get_last_error()
+            if not _win_pid_alive(pid):
+                return True, "gone"
+            return False, ("access_denied" if err == 5 else "failed")
+        try:
+            if expected_ct is not None:
+                re_ct = orca_mod._pid_create_time(pid)
+                if re_ct is None:
+                    if not _win_pid_alive(pid):
+                        return True, "gone"
+                    return False, "access_denied"
+                if re_ct != expected_ct:
+                    return True, "reused_skipped"
+            ok_t = bool(term_proc(h, 1))
+            if not ok_t and _win_pid_alive(pid):
+                return False, "failed"
+            return True, "terminated"
+        finally:
+            close_h(h)
+    except Exception:
+        return False, "failed"
+
+
+def _win_kill_tree_native(root_pid, expected_create_time=None, tracked_pids=None):
+    """Fail-closed Win32 process-tree termination: requires non-null root creation time unconditionally,
+    validates EVERY live seed's (pid, create_time) identity BEFORE expanding Toolhelp32 children, excludes
+    dead/reused/indeterminate seeds (including dead root) from BFS traversal, retains surviving unverified
+    descendants across retries, and verifies zero survivors."""
+    if not _IS_WIN or not root_pid or int(root_pid) <= 1:
+        return True
+    # N01-B1: Unconditionally fail closed on missing root creation time BEFORE seed processing or traversal!
+    if expected_create_time is None:
+        return False
+    root_pid = int(root_pid)
+    tracked = tracked_pids if tracked_pids is not None else {}
+    root_alive = _win_pid_alive(root_pid)
+    root_reused = False
+    root_unverified = False
+    excluded_pids = set()
+    # Step 1: Validate root identity BEFORE Toolhelp32 traversal; dead roots are EXCLUDED from BFS (N01-B2)!
+    if not root_alive:
+        tracked.pop(root_pid, None)
+        excluded_pids.add(root_pid)
+    else:
+        cur_root_ct = orca_mod._pid_create_time(root_pid)
+        if cur_root_ct is None:
+            root_unverified = True
+            excluded_pids.add(root_pid)
+            tracked[root_pid] = expected_create_time
+        elif cur_root_ct != expected_create_time:
+            root_reused = True  # PID reused by unrelated process; never touch root_pid or its children!
+            excluded_pids.add(root_pid)
+            tracked.pop(root_pid, None)
+    # Step 2: Validate EVERY reloaded tracked descendant seed's (pid, create_time) BEFORE BFS and populate excluded_pids!
+    verified_tracked_seeds = []
+    seed_unverified = False
+    for tpid in list(tracked.keys()):
+        if tpid == root_pid or tpid <= 1:
+            continue
+        exp_tct = tracked.get(tpid)
+        if not _win_pid_alive(tpid):
+            tracked.pop(tpid, None)
+            excluded_pids.add(tpid)
+            continue
+        cur_tct = orca_mod._pid_create_time(tpid)
+        if exp_tct is not None:
+            if cur_tct is None:
+                seed_unverified = True  # Indeterminate identity: keep tracked, EXCLUDE from BFS & termination!
+                excluded_pids.add(tpid)
+                continue
+            if cur_tct != exp_tct:
+                # Reused PID! Prune and EXCLUDE from BFS so unrelated children are NEVER rediscovered or touched!
+                tracked.pop(tpid, None)
+                excluded_pids.add(tpid)
+                continue
+            verified_tracked_seeds.append(tpid)
+        else:
+            # Indeterminate legacy tracked PID without creation time: fail closed & EXCLUDE from BFS traversal!
+            seed_unverified = True
+            excluded_pids.add(tpid)
+    if (root_reused or not root_alive) and not verified_tracked_seeds and not seed_unverified:
+        return True
+    if root_unverified and not verified_tracked_seeds:
+        return False
+    enum_ok, children = _win_enum_process_children()
+    if not enum_ok:
+        return False
+    order = []
+    seeds = []
+    verified_ct = {}
+    if root_alive and not root_reused and not root_unverified and root_pid not in excluded_pids:
+        seeds.append(root_pid)
+        verified_ct[root_pid] = expected_create_time
+    for tpid in verified_tracked_seeds:
+        if tpid not in seeds and tpid not in excluded_pids:
+            seeds.append(tpid)
+            verified_ct[tpid] = tracked.get(tpid)
+    queue = list(seeds)
+    seen = set(seeds)
+    while queue:
+        cur = queue.pop(0)
+        if cur in excluded_pids:
+            continue
+        parent_ct = verified_ct.get(cur)
+        # Re-verify parent wasn't reused between seed verification and Toolhelp32 snapshot
+        cur_live_ct = orca_mod._pid_create_time(cur)
+        if cur_live_ct is not None and parent_ct is not None and cur_live_ct != parent_ct:
+            excluded_pids.add(cur)
+            verified_ct.pop(cur, None)
+            tracked.pop(cur, None)
+            continue
+        order.append(cur)
+        for ch in children.get(cur, ()):
+            if ch in seen or ch in excluded_pids or ch <= 1:
+                continue
+            # N01-B3: Validate child creation time >= verified parent creation time on EVERY BFS edge!
+            ch_ct = orca_mod._pid_create_time(ch)
+            if ch_ct is None:
+                seed_unverified = True
+                excluded_pids.add(ch)
+                tracked[ch] = None
+                continue
+            if parent_ct is not None and ch_ct < parent_ct:
+                excluded_pids.add(ch)
+                continue
+            verified_ct[ch] = ch_ct
+            seen.add(ch)
+            queue.append(ch)
+    if not order:
+        return not (root_unverified or seed_unverified)
+    for p in order:
+        if p == root_pid:
+            tracked[p] = expected_create_time
+        else:
+            if p not in tracked or tracked[p] is None:
+                tracked[p] = verified_ct.get(p)
+    all_ok = not (root_unverified or seed_unverified)
+    for p in reversed(order):
+        ok_one, st = _win_terminate_pid_with_identity(p, expected_ct=tracked.get(p))
+        if st == "reused_skipped":
+            excluded_pids.add(p)
+            verified_ct.pop(p, None)
+            tracked.pop(p, None)
+        elif st == "access_denied":
+            excluded_pids.add(p)
+            verified_ct.pop(p, None)
+        if not ok_one:
+            all_ok = False
+    if not all_ok:
+        for p in order:
+            if not _win_pid_alive(p):
+                tracked.pop(p, None)
+            else:
+                exp_ct = verified_ct.get(p)
+                if exp_ct is None:
+                    exp_ct = tracked.get(p)
+                cur_ct = orca_mod._pid_create_time(p)
+                if exp_ct is not None and cur_ct is not None and cur_ct != exp_ct:
+                    excluded_pids.add(p)
+                    verified_ct.pop(p, None)
+                    tracked.pop(p, None)
+        return False
+    # Verify EVERY targeted PID (verified root + verified descendants) is dead or reused, and re-check no surviving children
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        still_alive = []
+        for p in order:
+            if p in excluded_pids:
+                continue
+            if _win_pid_alive(p):
+                exp_ct = verified_ct.get(p)
+                cur_ct = orca_mod._pid_create_time(p)
+                if exp_ct is not None and cur_ct is not None and cur_ct != exp_ct:
+                    excluded_pids.add(p)
+                    verified_ct.pop(p, None)
+                    tracked.pop(p, None)
+                    continue
+                still_alive.append(p)
+            else:
+                tracked.pop(p, None)
+        if not still_alive:
+            enum_ok2, children2 = _win_enum_process_children()
+            if not enum_ok2:
+                return False
+            check_parents = {p for p in order if p not in excluded_pids and p in verified_ct}
+            new_kids = []
+            for pp in check_parents:
+                parent_ct = verified_ct.get(pp)
+                live_p_ct = orca_mod._pid_create_time(pp)
+                if live_p_ct is not None and parent_ct is not None and live_p_ct != parent_ct:
+                    excluded_pids.add(pp)
+                    verified_ct.pop(pp, None)
+                    tracked.pop(pp, None)
+                    continue
+                if live_p_ct is None and _win_pid_alive(pp):
+                    # Indeterminate-live parent (e.g. ERROR_ACCESS_DENIED): sticky fail-closed across
+                    # all remaining verification iterations and preserve unresolved identity in tracked!
+                    seed_unverified = True
+                    excluded_pids.add(pp)
+                    verified_ct.pop(pp, None)
+                    if pp not in tracked or tracked[pp] is None:
+                        tracked[pp] = parent_ct
+                    new_kids.append(pp)
+                    continue
+                for ch in children2.get(pp, ()):
+                    if ch <= 1 or ch in check_parents or ch in excluded_pids:
+                        continue
+                    ch_ct = orca_mod._pid_create_time(ch)
+                    if ch_ct is None:
+                        seed_unverified = True
+                        excluded_pids.add(ch)
+                        tracked[ch] = None
+                        new_kids.append(ch)
+                        continue
+                    if parent_ct is not None and ch_ct < parent_ct:
+                        excluded_pids.add(ch)
+                        continue
+                    new_kids.append(ch)
+                    if ch not in tracked or tracked[ch] is None:
+                        tracked[ch] = ch_ct
+            if not new_kids and not tracked and not (root_unverified or seed_unverified):
+                return True
+        time.sleep(0.02)
+    return False
+
+
+def _serialize_tracked_descendants(tracked_pids, root_pid=None):
+    out = []
+    for pid, ct in sorted((tracked_pids or {}).items()):
+        try:
+            pi = int(pid)
+        except (TypeError, ValueError):
+            continue
+        if pi <= 1 or (root_pid is not None and pi == int(root_pid)):
+            continue
+        out.append({"pid": pi, "create_time": ct})
+    return out
+
+
+def _load_tracked_descendants_into(data, tracked_pids):
+    if not isinstance(data, dict) or tracked_pids is None:
         return
+    items = data.get("unresolved_descendants")
+    if not isinstance(items, list):
+        return
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            pi = int(entry.get("pid"))
+        except (TypeError, ValueError):
+            continue
+        if pi <= 1:
+            continue
+        ct = entry.get("create_time")
+        if pi not in tracked_pids or tracked_pids[pi] is None:
+            tracked_pids[pi] = ct
+
+
+def _persist_pgid_unresolved_descendants(pf_json, data, tracked_pids, root_pid=None):
+    if not isinstance(data, dict):
+        return
+    unres = _serialize_tracked_descendants(tracked_pids, root_pid=root_pid)
+    if not unres and not data.get("unresolved_descendants"):
+        return
+    updated = dict(data)
+    updated["unresolved_descendants"] = unres
+    try:
+        _atomic_write_no_symlink(pf_json, json.dumps(updated, ensure_ascii=False))
+    except OSError as exc:
+        print("[警告] 更新未清理子进程恢复记录 %s 失败：%s" % (pf_json, exc), file=sys.stderr)
+
+
+def _kill_tree_now(pid, expected_create_time=None, tracked_pids=None):
+    if not pid or pid <= 1:
+        return False
     if _IS_WIN:
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Align fallback identity requirement with native cleanup: never run taskkill without verified root create_time!
+        if expected_create_time is None:
+            return False
+        tracked = tracked_pids if tracked_pids is not None else {}
+        if _win_kill_tree_native(pid, expected_create_time=expected_create_time, tracked_pids=tracked):
+            return True
+        # Native verification failed (surviving descendants, access denied, or incomplete enum).
+        # Never convert root exit into success without verifying zero surviving tracked descendants!
+        if not _win_pid_alive(int(pid)):
+            return _win_kill_tree_native(pid, expected_create_time=expected_create_time, tracked_pids=tracked)
+        # Before taskkill fallback, strictly re-verify creation-time identity to prevent killing a reused PID.
+        cur_ct = orca_mod._pid_create_time(int(pid))
+        if cur_ct is None:
+            return False
+        if cur_ct != expected_create_time:
+            return _win_kill_tree_native(pid, expected_create_time=expected_create_time, tracked_pids=tracked)
+        tk_exe = _win_system32_exe("taskkill.exe")
+        if not tk_exe:
+            return False
+        try:
+            subprocess.run(
+                [tk_exe, "/F", "/T", "/PID", str(int(pid))],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0,
+            )
+        except Exception:
+            return False
+        return _win_kill_tree_native(pid, expected_create_time=expected_create_time, tracked_pids=tracked)
     else:
         try: os.killpg(pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError): pass
         time.sleep(0.2)
         try: os.killpg(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError): pass
+        return True
 
 def sh(args, cwd=None, check=True, env=None, capture=True, timeout=None, input_text=None, pass_fds=()):
     norm_args = _normalize_exec_argv(args, env=env)
@@ -626,12 +1336,13 @@ def _is_valid_block_name(b):
         and not b.endswith((".", ".lock"))
         and ".." not in b
         and b != "HEAD"
+        and b.lower() != "integration"
         and bool(re.fullmatch(r"[A-Za-z0-9._-]+", b))
     )
 
 def chkname(b):
     if not _is_valid_block_name(b):
-        die("块名不合法（仅限字母、数字、. _ -，禁止 HEAD、以 -/. 开头、以 . 或 .lock 结尾或含 ..）：" + repr(b))
+        die("块名不合法（仅限字母、数字、. _ -，禁止 HEAD、保留字 integration、以 -/. 开头、以 . 或 .lock 结尾或含 ..）：" + repr(b))
 
 def _require_valid_branch_name(br, label="分支名"):
     if (not isinstance(br, str) or not br or br == "@"
@@ -766,7 +1477,8 @@ def _read_audit_events():
         if ev_kind in BLOCK_SCOPED_EVENTS or "block" in row:
             blk = row.get("block")
             if not _is_valid_block_name(blk):
-                die("审计日志 %s 第 %d 行事件 %s 的 block 标识缺失或不符合块名规范（拒绝跳过损坏记录）：%s" % (ev, lineno, ev_kind, repr(blk)))
+                if not (ev_kind in ("gate", "release_xpass_gate", "retire_gate") and blk == "integration"):
+                    die("审计日志 %s 第 %d 行事件 %s 的 block 标识缺失或不符合块名规范（拒绝跳过损坏记录）：%s" % (ev, lineno, ev_kind, repr(blk)))
         rows.append((ev, lineno, row))
     return rows
 
@@ -1009,6 +1721,8 @@ def unpriv_runner_env(use_project_cfg=True):
         "mmm_sub2api_admin_key", "sub2api_admin_key",
         "mmm_ro_allow_search", "mmm_ro_roots", "mmm_ro_roots_json",
         "mmm_ro_guard_nonce", "mmm_ro_protected_re",
+        "openai_base_url", "openai_api_key", "mmm_codex_api_key",
+        "pi_coding_agent_dir", "pi_agent_dir", "pi_models_path", "pi_config_dir",
     })
     for k in list(env.keys()):
         if k.lower() in _STRIP_RUNNER_ENV:
@@ -1275,18 +1989,16 @@ def _reap_orphan_spawns(block=None):
         rid = sp["run_id"]
         role = sp.get("role")
         read_only_role = role in ("reviewer", "grok-reviewer", "arbitrator")
-        event("exit", block=b, run_id=rid, role=role, model=sp.get("model"),
-              rc=None, proc_rc=None, final_status="error",
-              reason="orphaned", error_subtype="reaped_orphan_spawn",
-              isolation_level=sp.get("isolation_level"),
-              isolation_verified=(False if read_only_role else None),
-              frozen_digest=sp.get("frozen_digest"),
-              review_verdict=None, raw_review_verdict=None,
-              review_invalid_reason=None, review_evidence_grade=None,
-              arbitration_valid=None, arbitrator_independent=None,
-              worktree_changed=None,
-              log=sp.get("log"), stderr_log=sp.get("stderr_log"),
-              out=sp.get("out"), out_sha256=None, head_sha=sp.get("input_sha"))
+        _emit_run_exit(
+            b, rid, role, sp.get("model"),
+            final_status="error", reason="orphaned", proc_rc=None,
+            error_subtype="reaped_orphan_spawn", will_retry=False,
+            isolation_level=sp.get("isolation_level"),
+            isolation_verified=(False if read_only_role else None),
+            frozen_digest=sp.get("frozen_digest"),
+            log=sp.get("log"), stderr_log=sp.get("stderr_log"),
+            out=sp.get("out"), head_sha=sp.get("input_sha"),
+        )
         if b:
             try:
                 pg_p = os.path.join(block_dir(b), "pgid-%s.json" % rid)
@@ -1410,8 +2122,15 @@ def cmd_status(a):
         tprob = tdd_problem(b)
         gprob = gate_problem(head_sha, True, b) if head_sha else "尚无分支提交"
         rprob = review_pass_problem(b, head_sha) if head_sha else "尚无分支提交"
-        arb_model, arb_excl = v2_mod.select_arbitrator(writers, tws, bud["disputing_reviewers"], model_family, MODELS_POLICY)
+        arb_model, arb_excl = v2_mod.select_arbitrator(
+            writers, tws, bud["disputing_reviewers"], model_family, MODELS_POLICY,
+            platform=os.name, risk=risk, has_seatbelt=_HAS_MACOS_SEATBELT,
+            allow_win_agy=bool(project_cfg().get("allow_win_agy_audited_review", False)),
+        )
         print("块：%s | 状态：%s | risk=%s" % (b, st, risk))
+        if bud.get("arbitration_hard_stopped"):
+            print("仲裁硬停：块 %s 已被独立仲裁裁定硬停（%s），禁止继续写入/提交/合入（需重新设计或向用户汇报）！" % (
+                b, bud.get("arbitration_hard_stop_decision") or "STOP"))
         print("协调者锁：%s" % owner_str)
         print("分支：%s | HEAD：%s" % (", ".join(brs) or "（未绑定）", head_sha[:12] if head_sha else "（无）"))
         print("轮次与提交：有效修复轮 %d/%d（软提醒 %d） | 裸提交 %d/%d | 同点停滞=%d/%d | 不收敛连败=%d/%d | 累计审查FAIL=%d | 连续gate失败=%d/%d" % (
@@ -1442,10 +2161,17 @@ def cmd_status(a):
         else:
             print("动态仲裁候选：独立仲裁家族不足（已排除/不可用家族：%s），需停机向用户汇报" % sorted(arb_excl))
         # Recommend exact next command (hard stops before arbitration; round-limit allows closing current HEAD)
-        if amend_open:
+        if bud.get("arbitration_hard_stopped"):
+            nxt = "已触发独立仲裁硬停（%s），禁止继续写入/提交/合入，请重新设计或向用户汇报（不可用 --override-round-cap 绕过）" % (
+                bud.get("arbitration_hard_stop_decision") or "STOP"
+            )
+        elif amend_open:
             nxt = "mmm-block red-check %s -- <测试命令> && mmm-block freeze-tests %s" % (b, b)
         elif tprob:
-            nxt = "mmm-block red-check %s -- <测试命令> （或 mmm-block no-tdd %s --reason \"...\"）" % (b, b)
+            if risk == "high":
+                nxt = "mmm-block red-check %s -- <测试命令> && mmm-block freeze-tests %s （高风险块禁止 no-tdd）" % (b, b)
+            else:
+                nxt = "mmm-block red-check %s -- <测试命令> （或 mmm-block no-tdd %s --reason \"...\"）" % (b, b)
         elif bud["non_converging_streak"] >= bud["non_converging_fail_limit"] or bud["raw_commits"] > bud["bare_limit"] or bud["effective_rounds_for_commit"] > bud["effective_limit"]:
             nxt = "已触及不收敛/安全硬顶，请先向用户汇报拆块，或经批准后一次性加 --override-round-cap --reason \"...\""
         elif bud["stagnation_repeat_count"] >= bud["stagnation_repeat_arbitrate"] or bud["consec_gate_fails"] >= bud["consec_gate_fail_arbitrate"]:
@@ -1992,27 +2718,110 @@ def cmd_red_check(a):
     print("red-check 通过（%d 个目标测试文件真实跑红，rc=%d%s），日志：%s" % (
         len(test_hashes), rc, ("，verify_red_on=%s" % verify_sha_full[:12]) if verify_sha_full else "", log_p))
 
-def has_red_check_pass(b):
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_canonical_rel_test_path(rel_p):
+    if not isinstance(rel_p, str) or not rel_p or "\\" in rel_p or rel_p.startswith("/"):
+        return False
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in rel_p):
+        return False
+    if posixpath.normpath(rel_p) != rel_p:
+        return False
+    parts = rel_p.split("/")
+    if not parts or any(pt in ("", ".", "..") for pt in parts):
+        return False
+    if ":" in parts[0]:
+        return False
+    return True
+
+
+def _valid_test_hash_map(fmap):
+    if not isinstance(fmap, dict) or not fmap:
+        return False
+    for k, v in fmap.items():
+        if not _is_canonical_rel_test_path(k):
+            return False
+        if not isinstance(v, str) or not _SHA256_HEX_RE.fullmatch(v):
+            return False
+    return True
+
+
+def _validate_red_check_data(b, rec):
+    """Validate red-check.json / red-check.pre-amend.json payload strictly against the full red-check contract."""
+    if not isinstance(rec, dict) or rec.get("block") != b:
+        return None
+    if not _valid_test_hash_map(rec.get("files")):
+        return None
+    rc_val = rec.get("rc")
+    if isinstance(rc_val, bool) or not isinstance(rc_val, int) or rc_val <= 0 or rc_val in (124, 125, 126, 127):
+        return None
+    cmd_val = rec.get("cmd")
+    if isinstance(cmd_val, list):
+        if not cmd_val or not all(isinstance(x, str) and x.strip() for x in cmd_val):
+            return None
+    elif not (isinstance(cmd_val, str) and cmd_val.strip()):
+        return None
+    return rec
+
+
+def _load_valid_red_check(b):
     p = os.path.join(block_dir(b), "red-check.json")
     if not os.path.isfile(p) or os.path.islink(p):
-        return False
+        return None
     try:
         with open(p, encoding="utf-8") as f:
             rec = json.load(f)
-        return (
-            isinstance(rec, dict)
-            and rec.get("block") == b
-            and isinstance(rec.get("files"), dict)
-            and bool(rec.get("files"))
-        )
     except Exception:
-        return False
+        return None
+    return _validate_red_check_data(b, rec)
+
+
+def has_red_check_pass(b):
+    return _load_valid_red_check(b) is not None
+
 
 def has_frozen_tests(b):
     p = os.path.join(block_dir(b), "frozen-tests.json")
-    return os.path.isfile(p) and not os.path.islink(p)
+    if not os.path.isfile(p) or os.path.islink(p):
+        return False
+    try:
+        with open(p, encoding="utf-8") as fh:
+            fmap = json.load(fh)
+    except Exception:
+        return False
+    if not _valid_test_hash_map(fmap):
+        return False
+    rc_rec = _load_valid_red_check(b)
+    if rc_rec is None:
+        return False
+    if rc_rec.get("files") != fmap:
+        return False
+    # If frozen-meta.json exists, strictly verify versioned digest & file list consistency against frozen-tests.json!
+    mp = os.path.join(block_dir(b), "frozen-meta.json")
+    if os.path.lexists(mp):
+        if os.path.islink(mp) or not os.path.isfile(mp):
+            return False
+        try:
+            with open(mp, encoding="utf-8") as mfh:
+                meta = json.load(mfh)
+        except Exception:
+            return False
+        if not isinstance(meta, dict):
+            return False
+        ver = meta.get("version")
+        if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
+            return False
+        exp_dig = hashlib.sha256(json.dumps({"version": ver, "files": fmap}, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        if meta.get("digest") != exp_dig:
+            return False
+        if meta.get("files") != sorted(fmap.keys()):
+            return False
+    return True
 
 def has_no_tdd(b):
+    if block_risk(b) == "high":
+        return False
     p = os.path.join(block_dir(b), "no-tdd.json")
     if not os.path.isfile(p) or os.path.islink(p):
         return False
@@ -2025,8 +2834,6 @@ def has_no_tdd(b):
         return False
     rsn = rec.get("reason")
     if not isinstance(rsn, str) or len(_sanitize_single_line(rsn)) < 6:
-        return False
-    if block_risk(b) == "high" and rec.get("approved_direction") is not True:
         return False
     return True
 
@@ -2047,15 +2854,15 @@ def _precheck_no_tdd(a):
 
 @_with_coord_guard(exclusive=False, help_parser=_parser_no_tdd, pre_validate=_precheck_no_tdd)
 def cmd_no_tdd(a):
-    """为纯文档/纯重构/纯样式块登记受审计的 TDD 豁免；高风险块必须附带 --approved-direction。"""
+    """为纯文档/纯重构/纯样式普通块登记受审计的 TDD 豁免；高风险块（risk=high）严禁豁免先红后绿。"""
     o = _precheck_no_tdd(a); need_lock(); b = o.block
     if get_state(b) != "in_progress":
         die("块 %s 不是 in_progress" % b)
     reason = _sanitize_single_line(o.reason)
     if len(reason) < 6:
         die("--reason 必须填写清晰的具体原因（至少 6 个字符）")
-    if block_risk(b) == "high" and not o.approved_direction:
-        die("高风险块（risk=high）默认禁止豁免先红后绿 TDD！若确有特殊原因，须经用户批准并传 --approved-direction")
+    if block_risk(b) == "high":
+        die("高风险块（risk=high）严禁豁免先红后绿 TDD（即使传 --approved-direction 也不放行），必须完成 red-check + freeze-tests！")
     rec = {"block": b, "reason": reason, "approved_direction": o.approved_direction, "t": now()}
     bd = block_dir(b)
     json.dump(rec, open(os.path.join(bd, "no-tdd.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=2)
@@ -2069,16 +2876,19 @@ def cmd_no_tdd(a):
     print("已登记块 %s 的 TDD 豁免（原因：%s）" % (b, reason))
 
 def tdd_problem(b):
-    """检查块是否处于补测开窗，以及是否完成了『red-check + freeze-tests』或已登记受审计的『no-tdd』。"""
+    """检查块是否处于补测开窗，以及是否完成了『red-check + freeze-tests』或已登记受审计的『no-tdd』（仅普通块）。"""
     if is_tests_amend_open(b):
         return "测试补测窗口正在开启中（tests-amend.json），禁止提交/签票/合入！请先完成补测、red-check 与 freeze-tests，或执行 mmm-block amend-tests %s --abort 撤销" % b
-    if has_no_tdd(b):
+    is_high = (block_risk(b) == "high")
+    if not is_high and has_no_tdd(b):
         return None
     if has_red_check_pass(b) and has_frozen_tests(b):
         return None
     missing = []
     if not has_red_check_pass(b): missing.append("red-check")
     if not has_frozen_tests(b): missing.append("freeze-tests")
+    if is_high:
+        return "高风险块（risk=high）缺少先红后绿记录（未完成 %s；高风险块禁止使用 no-tdd 豁免）" % (" + ".join(missing))
     return "缺少先红后绿记录（未完成 %s；若属纯文档/纯重构不需要新增测试，请先执行 mmm-block no-tdd %s --reason \"<原因>\"）" % (" + ".join(missing), b)
 
 def _parser_amend_tests():
@@ -2103,14 +2913,45 @@ def cmd_amend_tests(a):
     if get_state(b) != "in_progress":
         die("块 %s 不是 in_progress" % b)
     ap = tests_amend_path(b)
+    rc_p = os.path.join(block_dir(b), "red-check.json")
+    rc_bak = os.path.join(block_dir(b), "red-check.pre-amend.json")
     if o.abort:
         if os.path.lexists(ap):
+            if not (os.path.isfile(rc_bak) and not os.path.islink(rc_bak)):
+                die("拒绝撤销补测窗口：缺少原始 red-check 备份文件 %s（保留 tests-amend.json 阻断屏障以防残留不一致状态）" % rc_bak)
+            fp_cur = os.path.join(block_dir(b), "frozen-tests.json")
+            if not (os.path.isfile(fp_cur) and not os.path.islink(fp_cur)):
+                die("拒绝撤销补测窗口：缺少原始 frozen-tests.json（保留 tests-amend.json 阻断屏障）")
+            try:
+                with open(rc_bak, "rb") as bf:
+                    bak_bytes = bf.read()
+                bak_obj = json.loads(bak_bytes.decode("utf-8"))
+                if _validate_red_check_data(b, bak_obj) is None:
+                    die("拒绝撤销补测窗口：原始 red-check 备份未通过完整验红校验（rc/cmd/files 异常）：%s" % rc_bak)
+                with open(fp_cur, encoding="utf-8") as ffh:
+                    frozen_obj = json.load(ffh)
+                if not _valid_test_hash_map(frozen_obj) or bak_obj.get("files") != frozen_obj:
+                    die("拒绝撤销补测窗口：原始 red-check 备份与原 frozen-tests.json 哈希集合不一致（%s）" % rc_bak)
+            except SystemExit:
+                raise
+            except Exception as exc:
+                die("拒绝撤销补测窗口：无法读取原始 red-check 备份 %s（%s）" % (rc_bak, exc))
+            _atomic_write_no_symlink(rc_p, bak_bytes)
+            if not has_frozen_tests(b):
+                die("拒绝撤销补测窗口：恢复 red-check.json 后未能验证冻结一致性（保留 tests-amend.json 阻断屏障）")
             os.unlink(ap)
+            try:
+                os.unlink(rc_bak)
+            except OSError:
+                pass
         event("tests_amend_abort", block=b)
         print("已撤销块 %s 的补测窗口，恢复原冻结状态" % b)
         return
     if not has_frozen_tests(b):
         die("块 %s 尚未冻结测试（请先完成首次 red-check + freeze-tests）" % b)
+    if os.path.isfile(rc_p) and not os.path.islink(rc_p) and not os.path.lexists(rc_bak):
+        with open(rc_p, "rb") as rbf:
+            _atomic_write_no_symlink(rc_bak, rbf.read())
     reason = _sanitize_single_line(o.reason)
     rec = {"block": b, "reason": reason, "prev_digest": current_frozen_digest(b), "opened_at": now()}
     _atomic_write_no_symlink(ap, (json.dumps(rec, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
@@ -2157,10 +2998,9 @@ def cmd_freeze_tests(a):
     if get_state(b) != "in_progress":
         die("块 %s 不是 in_progress" % b)
     bd = block_dir(b)
-    rc_file = os.path.join(bd, "red-check.json")
-    if not os.path.isfile(rc_file):
-        die("拒绝 freeze-tests：块 %s 缺少 red-check.json，请先运行 mmm-block red-check" % b)
-    rc_data = json.load(open(rc_file, encoding="utf-8"))
+    rc_data = _load_valid_red_check(b)
+    if rc_data is None:
+        die("拒绝 freeze-tests：块 %s 缺少有效的 red-check.json（须含规范相对路径、64位十六进制 SHA256 与非零有效失败退出码），请先运行 mmm-block red-check" % b)
     rc_files = rc_data.get("files") or {}
     br = branches_of(b); wt = worktree_of(br[0]) if br else None
     if not wt: die("找不到块的工作树")
@@ -2186,23 +3026,21 @@ def cmd_freeze_tests(a):
     prev_meta = read_frozen_meta(b)
     prev_ver = int(prev_meta.get("version") or (1 if already_frozen else 0))
     next_ver = prev_ver + 1
+    ap = tests_amend_path(b)
+    amend_open_now = os.path.isfile(ap) and not os.path.islink(ap)
+    amend_reason = None
+    if amend_open_now:
+        try:
+            with open(ap, encoding="utf-8") as afh:
+                amend_reason = (json.load(afh) or {}).get("reason")
+        except Exception:
+            pass
     if already_frozen:
         bak_dir = os.path.join(bd, "bak")
         os.makedirs(bak_dir, exist_ok=True)
         shutil.copy2(fp, os.path.join(bak_dir, "frozen-tests.v%d.json" % max(1, prev_ver)))
-    # Keep frozen-tests.json strictly flat {rel_path: sha256} for mmm-hook compatibility!
-    _atomic_write_no_symlink(fp, (json.dumps(frozen, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     # Include version in digest so reverting to an earlier test map cannot resurrect stale pre-amend tickets!
     digest = hashlib.sha256(json.dumps({"version": next_ver, "files": frozen}, sort_keys=True).encode("utf-8")).hexdigest()[:16]
-    amend_reason = None
-    ap = tests_amend_path(b)
-    if os.path.isfile(ap) and not os.path.islink(ap):
-        try:
-            amend_reason = (json.load(open(ap, encoding="utf-8")) or {}).get("reason")
-        except Exception:
-            pass
-        os.unlink(ap)
-        event("tests_amend_close", block=b, version=next_ver, digest=digest, reason=amend_reason)
     meta_rec = {
         "version": next_ver,
         "digest": digest,
@@ -2212,7 +3050,45 @@ def cmd_freeze_tests(a):
         "verify_red_on": rc_data.get("verify_red_on"),
         "t": now(),
     }
-    _atomic_write_no_symlink(os.path.join(bd, "frozen-meta.json"), (json.dumps(meta_rec, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    # Transactional rollback-safe publication: snapshot BOTH frozen-tests.json AND frozen-meta.json AND include
+    # amendment-barrier closure (`os.unlink(ap)`) inside rollback protection so ANY failure restores both v1 files!
+    meta_p = os.path.join(bd, "frozen-meta.json")
+    prev_fp_bytes = None
+    prev_meta_bytes = None
+    if os.path.isfile(fp) and not os.path.islink(fp):
+        with open(fp, "rb") as pfh:
+            prev_fp_bytes = pfh.read()
+    if os.path.isfile(meta_p) and not os.path.islink(meta_p):
+        with open(meta_p, "rb") as mpfh:
+            prev_meta_bytes = mpfh.read()
+    try:
+        _atomic_write_no_symlink(fp, (json.dumps(frozen, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        _atomic_write_no_symlink(meta_p, (json.dumps(meta_rec, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        if not has_frozen_tests(b):
+            raise RuntimeError("frozen-tests.json / frozen-meta.json post-publish consistency verification failed")
+        chk_meta = read_frozen_meta(b)
+        if chk_meta.get("version") != next_ver or chk_meta.get("digest") != digest:
+            raise RuntimeError("frozen-meta.json versioned digest mismatch after publication")
+        if amend_open_now:
+            os.unlink(ap)
+    except BaseException:
+        for dst_p, prev_b in ((fp, prev_fp_bytes), (meta_p, prev_meta_bytes)):
+            try:
+                if prev_b is not None:
+                    _atomic_write_no_symlink(dst_p, prev_b)
+                elif os.path.lexists(dst_p):
+                    os.unlink(dst_p)
+            except OSError as rb_exc:
+                print("[警告] 冻结事务回滚恢复 %s 失败：%s" % (dst_p, rb_exc), file=sys.stderr)
+        raise
+    if amend_open_now:
+        event("tests_amend_close", block=b, version=next_ver, digest=digest, reason=amend_reason)
+    rc_bak = os.path.join(bd, "red-check.pre-amend.json")
+    if os.path.isfile(rc_bak) and not os.path.islink(rc_bak):
+        try:
+            os.unlink(rc_bak)
+        except OSError:
+            pass
     with open(state_file(b), "a", encoding="utf-8") as f:
         f.write("tests_frozen: version=%d count=%d digest=%s file=%s  [%s]\n" % (next_ver, len(frozen), digest, fp, now()))
     event("freeze_tests", block=b, version=next_ver, count=len(frozen), files=sorted(frozen.keys()), digest=digest)
@@ -2766,28 +3642,49 @@ def _pgrp_alive(pgid):
 def _terminate_spawn_and_verify(pgid, canary_tok=None, proc=None, grace=0.15, wait_dead=3.0, strict=True, use_project_cfg=True):
     """终止原进程组及所有脱离进程组的同沙箱残留子进程，并严格核验全部退出且扫描无异常后才放行。"""
     if _IS_WIN:
+        win_job = getattr(proc, "_mmm_win_job", None) if proc is not None else None
+        win_job_assigned = bool(getattr(proc, "_mmm_win_job_assigned", False)) if proc is not None else False
+        exp_ct = getattr(proc, "_mmm_child_ct", None) if proc is not None else None
         if proc is not None:
             try: proc.poll()
             except Exception: pass
-        if not _pgrp_alive(pgid):
+        tracked_win = getattr(proc, "_mmm_tracked_pids", None) if proc is not None else None
+        if tracked_win is None:
+            tracked_win = {}
+            if proc is not None:
+                try:
+                    proc._mmm_tracked_pids = tracked_win
+                except Exception:
+                    pass
+        if win_job is not None and win_job_assigned and win_job.handle:
+            if win_job.active_process_count() == 0 and not _pgrp_alive(pgid):
+                if not tracked_win or _win_kill_tree_native(pgid, expected_create_time=exp_ct, tracked_pids=tracked_win):
+                    return True
+            if win_job.terminate_and_verify(wait_sec=max(0.2, grace + wait_dead)):
+                if proc is not None:
+                    try: proc.poll()
+                    except Exception: pass
+                if not _pgrp_alive(pgid):
+                    if not tracked_win or _win_kill_tree_native(pgid, expected_create_time=exp_ct, tracked_pids=tracked_win):
+                        return True
+        if not _pgrp_alive(pgid) and _win_kill_tree_native(pgid, expected_create_time=exp_ct, tracked_pids=tracked_win):
             return True
         deadline_w = time.monotonic() + max(0.2, grace + wait_dead)
         while time.monotonic() < deadline_w:
             if proc is not None:
                 try: proc.poll()
                 except Exception: pass
-            if not _pgrp_alive(pgid):
-                return True
             protected = bool(pgid and is_protected_pid(pgid, use_project_cfg=use_project_cfg))
             if not protected:
-                if pgid and pgid > 1:
-                    _kill_tree_now(pgid)
+                if pgid and pgid > 1 and _kill_tree_now(pgid, expected_create_time=exp_ct, tracked_pids=tracked_win):
+                    if proc is not None:
+                        try: proc.poll()
+                        except Exception: pass
+                    return True
                 if proc is not None and proc.poll() is None:
                     try: proc.kill()
                     except OSError: pass
             time.sleep(0.05)
-        if not _pgrp_alive(pgid):
-            return True
         if strict:
             die("派工后台进程未能在 %.1fs 内确认彻底终止（PID=%s），为防竞争拒绝继续回滚或放行" % (wait_dead, pgid))
         return False
@@ -3238,25 +4135,35 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
         out_meta["codex_home"] = None
         out_meta["codex_last_msg"] = None
         out_meta["codex_gateway"] = None
+        out_meta["codex_gw_err"] = None
+        out_meta["pi_provider"] = None
         out_meta["isolation_level"] = "os_seatbelt" if _HAS_MACOS_SEATBELT else "none"
 
     if runner_kind == "codex":
+        gw_cfg = None
+        gw_err = None
         try:
             gw_cfg = v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=os.environ)
         except ValueError as exc:
-            die(str(exc))
+            gw_err = str(exc)
         wire_model = v2_mod.resolve_codex_model_id(MODELS_POLICY, model, env=os.environ)
+        # Defer version probing until AFTER gateway & credential authorization succeeds (zero child procs on rejected gateway!)
+        eff_codex_bin = _detect_codex_bin(model=None, env=os.environ) if gw_err is None else None
         codex_home = _choose_non_temp_codex_home(os.path.join(pdir, "codex-home"), ts)
         codex_last_msg = os.path.join(pdir, "codex-last-msg.md")
+        sbx_val = (gw_cfg or {}).get("sandbox") or "workspace-write"
         if isinstance(out_meta, dict):
+            out_meta["codex_bin"] = eff_codex_bin
             out_meta["codex_home"] = codex_home
             out_meta["codex_last_msg"] = codex_last_msg
             out_meta["codex_gateway"] = gw_cfg
+            out_meta["codex_gw_err"] = gw_err
             out_meta["wire_model"] = wire_model
+            out_meta["codex_bin_argv_idx"] = len(sb_prefix)
         return sb_prefix + [
-            CODEX_BIN, "exec",
+            eff_codex_bin or CODEX_BIN, "exec",
             "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
-            "--sandbox", gw_cfg["sandbox"],
+            "--sandbox", sbx_val,
             "--json",
             "-C", work_root,
             "-o", codex_last_msg,
@@ -3265,7 +4172,9 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
             "-",
         ]
     elif fam in ("gpt", "grok"):
-        provider = _resolve_pi_provider(fam)
+        provider = _resolve_pi_provider(fam, env=os.environ)
+        if isinstance(out_meta, dict):
+            out_meta["pi_provider"] = provider
         base = sb_prefix + list(PI_CMD_PREFIX) + [
             "--offline", "--no-approve",
             "--provider", provider, "--model", model, "--thinking", effort,
@@ -3322,6 +4231,129 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
         ]
     else:
         die("不支持的模型家族：%s（仅支持 gpt-* / grok-* / gemini-* / claude-*）" % model)
+
+@contextlib.contextmanager
+def _block_pgid_flock(b):
+    """Per-block exclusive flock serializing PGID recovery record reads, merges, persistence, and deletion across run/stop."""
+    bd = block_dir(b)
+    os.makedirs(bd, exist_ok=True)
+    flk_p = os.path.join(bd, ".pgid.flock")
+    if os.path.islink(flk_p):
+        die("拒绝使用符号链接 PGID 恢复锁文件：%s" % flk_p)
+    fd = os.open(flk_p, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
+    try:
+        _flock(fd, LOCK_EX)
+        yield
+    finally:
+        try:
+            _flock(fd, LOCK_UN)
+        except OSError:
+            pass
+        _close_lock_fd(fd)
+
+
+def _stop_run_proc_under_pgid_lock(b, run_id, proc, pgid_file, pgid_compat, canary_tok=None):
+    """Serialize timeout/watchdog kill_group() discovery through durable PGID persistence under _block_pgid_flock(b).
+    Loads and merges any previously persisted unresolved_descendants BEFORE calling kill_group() so stale local state
+    can NEVER overwrite or drop already-recorded survivors."""
+    if proc is None:
+        return True
+    with _block_pgid_flock(b):
+        tracked = getattr(proc, "_mmm_tracked_pids", None)
+        if tracked is None:
+            tracked = {}
+            try:
+                proc._mmm_tracked_pids = tracked
+            except Exception:
+                pass
+        child_ct = getattr(proc, "_mmm_child_ct", None)
+        matching_records = []
+        for pf_cand in (pgid_file, pgid_compat):
+            if os.path.isfile(pf_cand) and not os.path.islink(pf_cand):
+                try:
+                    with open(pf_cand, encoding="utf-8") as pfh:
+                        pdata = json.load(pfh)
+                    if isinstance(pdata, dict) and (
+                        pdata.get("run_id") == run_id
+                        or (pdata.get("pgid") == proc.pid and pdata.get("pgid_create_time") == child_ct)
+                    ):
+                        _load_tracked_descendants_into(pdata, tracked)
+                        matching_records.append((pf_cand, pdata))
+                except Exception:
+                    pass
+        k_ok = kill_group(proc.pid, expected_create_time=child_ct, tracked_pids=tracked)
+        if not k_ok and _IS_WIN and tracked:
+            if matching_records:
+                for pf_cand, pdata in matching_records:
+                    _persist_pgid_unresolved_descendants(pf_cand, pdata, tracked, root_pid=proc.pid)
+            elif pgid_file:
+                _persist_pgid_unresolved_descendants(
+                    pgid_file,
+                    {"pgid": proc.pid, "pgid_create_time": child_ct, "canary": canary_tok, "run_id": run_id},
+                    tracked,
+                    root_pid=proc.pid,
+                )
+        return k_ok
+
+
+def _reconcile_run_pgid_cleanup(b, run_id, proc, pgid_file, pgid_compat, canary_tok=None):
+    """Serialized under _block_pgid_flock(b): merge any persisted unresolved_descendants written by concurrent cmd_stop()
+    into proc._mmm_tracked_pids before verifying cleanup and deciding whether to delete or preserve/recreate PGID records."""
+    if proc is None:
+        return True
+    with _block_pgid_flock(b):
+        tracked = getattr(proc, "_mmm_tracked_pids", None)
+        if tracked is None:
+            tracked = {}
+            try:
+                proc._mmm_tracked_pids = tracked
+            except Exception:
+                pass
+        child_ct = getattr(proc, "_mmm_child_ct", None)
+        matching_records = []
+        for pf_cand in (pgid_file, pgid_compat):
+            if os.path.isfile(pf_cand) and not os.path.islink(pf_cand):
+                try:
+                    with open(pf_cand, encoding="utf-8") as pfh:
+                        pdata = json.load(pfh)
+                    if isinstance(pdata, dict) and (
+                        pdata.get("run_id") == run_id
+                        or (pdata.get("pgid") == proc.pid and pdata.get("pgid_create_time") == child_ct)
+                    ):
+                        _load_tracked_descendants_into(pdata, tracked)
+                        matching_records.append((pf_cand, pdata))
+                except Exception:
+                    pass
+        cleaned_ok = _terminate_spawn_and_verify(
+            proc.pid, canary_tok=canary_tok, proc=proc, strict=False
+        )
+        if cleaned_ok:
+            for pf_del, _pdata in matching_records:
+                if os.path.exists(pf_del):
+                    try:
+                        os.unlink(pf_del)
+                    except OSError:
+                        pass
+            if os.path.exists(pgid_file):
+                try:
+                    os.unlink(pgid_file)
+                except OSError:
+                    pass
+        elif _IS_WIN and tracked:
+            if matching_records:
+                for pf_keep, pdata in matching_records:
+                    _persist_pgid_unresolved_descendants(pf_keep, pdata, tracked, root_pid=proc.pid)
+            elif pgid_file:
+                # Reverse-order recovery guard: if a concurrent cleaner removed PGID files while descendants still survived,
+                # recreate the per-run recovery record durably before releasing _block_pgid_flock!
+                _persist_pgid_unresolved_descendants(
+                    pgid_file,
+                    {"pgid": proc.pid, "pgid_create_time": child_ct, "canary": canary_tok, "run_id": run_id},
+                    tracked,
+                    root_pid=proc.pid,
+                )
+        return cleaned_ok
+
 
 @contextlib.contextmanager
 def _block_budget_flock(b):
@@ -3506,16 +4538,28 @@ def enforce_block_budget(b, override=False, reason=None, action_label="派工/�
             rows = _read_audit_events()
             bud = v2_mod.compute_block_budget(b, rows, MODELS_POLICY, git_commit_count=git_cnt, family_fn=model_family)
 
+    if bud.get("arbitration_hard_stopped"):
+        die("触发『独立仲裁硬停机』铁律：块 %s 已被仲裁裁定 %s（--override-round-cap 不可覆盖）！请立即停止 %s 并向用户汇报重新设计。" % (
+            b, bud.get("arbitration_hard_stop_decision") or "STOP", action_label))
+
     if bud["consec_gate_fails"] >= bud["consec_gate_fail_arbitrate"]:
         risk, writers, tws, _revs = _read_validated_block_security(b)
-        arb, excl = v2_mod.select_arbitrator(writers, tws, bud["disputing_reviewers"], model_family, MODELS_POLICY)
+        arb, excl = v2_mod.select_arbitrator(
+            writers, tws, bud["disputing_reviewers"], model_family, MODELS_POLICY,
+            platform=os.name, risk=risk, has_seatbelt=_HAS_MACOS_SEATBELT,
+            allow_win_agy=bool(project_cfg().get("allow_win_agy_audited_review", False)),
+        )
         hint = ("mmm-block run %s --role arbitrator --model %s ..." % (b, arb)) if arb else ("独立仲裁家族不足（已排除 %s），请立即停下向用户汇报" % sorted(excl))
         die("触发『连挂 %d 次 gate 交仲裁』铁律：块 %s 连续 %d 次 gate 失败！请先完成有效仲裁（%s），禁止继续 %s。" % (
             bud["consec_gate_fail_arbitrate"], b, bud["consec_gate_fails"], hint, action_label))
 
     if bud["stagnation_repeat_count"] >= bud["stagnation_repeat_arbitrate"]:
         risk, writers, tws, _revs = _read_validated_block_security(b)
-        arb, excl = v2_mod.select_arbitrator(writers, tws, bud["disputing_reviewers"], model_family, MODELS_POLICY)
+        arb, excl = v2_mod.select_arbitrator(
+            writers, tws, bud["disputing_reviewers"], model_family, MODELS_POLICY,
+            platform=os.name, risk=risk, has_seatbelt=_HAS_MACOS_SEATBELT,
+            allow_win_agy=bool(project_cfg().get("allow_win_agy_audited_review", False)),
+        )
         hint = ("mmm-block run %s --role arbitrator --model %s ..." % (b, arb)) if arb else ("独立仲裁家族不足（已排除 %s），请立即停下向用户汇报" % sorted(excl))
         die("触发『同点停滞连续 %d 轮交仲裁』铁律：块 %s 已有连续 %d 个修复 SHA 在同一问题点停滞被审查判 FAIL！请先跑独立仲裁（%s），纯文本 note 无法解锁。" % (
             bud["stagnation_repeat_arbitrate"], b, bud["stagnation_repeat_count"], hint))
@@ -4206,6 +5250,110 @@ def _recent_exec_consec_network_fails(audit_log_path, model_name, exclude_logica
 _RO_RETRYABLE_SUBTYPES = frozenset({"upstream_transient", "connection", "concurrency_limit"})
 
 
+def _build_run_exit_record(
+    block, run_id, role, model, *,
+    final_status, reason, proc_rc=None, error_subtype=None, will_retry=False,
+    isolation_level=None, isolation_verified=None, frozen_digest=None,
+    review_verdict=None, raw_review_verdict=None, review_invalid_reason=None, review_evidence_grade=None,
+    arbitration_valid=None, arbitration_decision=None, arbitration_allows_repair=None,
+    arbitration_unlocks_same_sha=None, arbitrator_independent=None,
+    worktree_changed=None, log=None, stderr_log=None, out=None, out_sha256=None,
+    head_sha=None, extra=None,
+):
+    """Build unified cmd_run exit event kwargs with consistent rc == cli_rc, proc_rc, and will_retry."""
+    cli_rc = v2_mod.classify_cli_exit(reason, final_status)
+    kw = dict(
+        block=block, run_id=run_id, role=role, model=model,
+        rc=cli_rc, cli_rc=cli_rc, proc_rc=proc_rc, final_status=final_status,
+        reason=(reason or "normal"), error_subtype=error_subtype, will_retry=bool(will_retry),
+        isolation_level=isolation_level, isolation_verified=isolation_verified,
+        frozen_digest=frozen_digest, review_verdict=review_verdict,
+        raw_review_verdict=raw_review_verdict, review_invalid_reason=review_invalid_reason,
+        review_evidence_grade=review_evidence_grade,
+        arbitration_valid=arbitration_valid, arbitration_decision=arbitration_decision,
+        arbitration_allows_repair=arbitration_allows_repair,
+        arbitration_unlocks_same_sha=arbitration_unlocks_same_sha,
+        arbitrator_independent=arbitrator_independent,
+        worktree_changed=worktree_changed,
+        log=log, stderr_log=stderr_log, out=out, out_sha256=out_sha256,
+        head_sha=head_sha,
+    )
+    if extra:
+        kw.update(extra)
+    return cli_rc, kw
+
+
+def _emit_run_exit(*args, **kwargs):
+    """Single unified exit-audit emitter for cmd_run: always computes and records consistent rc/cli_rc/proc_rc/will_retry."""
+    cli_rc, kw = _build_run_exit_record(*args, **kwargs)
+    event("exit", **kw)
+    return cli_rc
+
+
+def _emit_exec_exit(
+    emit_fn, run_id, role, model, *,
+    final_status, reason, proc_rc=None, error_subtype=None, will_retry=False,
+    isolation_level=None, isolation_verified=None, out=None, log=None, extra=None,
+):
+    """Single unified exit-audit emitter for cmd_exec: always computes and records consistent rc/cli_rc/proc_rc/will_retry."""
+    cli_rc = v2_mod.classify_cli_exit(reason, final_status)
+    kw = dict(
+        run_id=run_id, role=role, model=model,
+        rc=cli_rc, cli_rc=cli_rc, proc_rc=proc_rc, final_status=final_status,
+        reason=(reason or "normal"), error_subtype=error_subtype, will_retry=bool(will_retry),
+        isolation_level=isolation_level, isolation_verified=isolation_verified,
+        out=out, log=log,
+    )
+    if extra:
+        kw.update(extra)
+    emit_fn("exit", **kw)
+    return cli_rc
+
+
+def _validate_gpt_pi_binding(pi_prov, env):
+    """Fail-closed GPT Pi gateway & credential binding validation.
+    Returns (ok, codex_key_or_none, validated_home_or_none, err_msg_or_none)."""
+    validated_home = _resolve_user_home_dir(env=env)
+    if not v2_mod.is_fully_qualified_home_dir(validated_home):
+        return False, None, None, (
+            "缺少有效的完全限定绝对路径用户主目录（HOME/USERPROFILE，Windows 须含盘符或 UNC 共享），拒绝在未固定 Pi 配置目录前查找供应商或注入凭据"
+        )
+    codex_key, codex_key_src = v2_mod.resolve_codex_api_key(env)
+    pi_url = _pi_provider_base_url(pi_prov, env=env)
+    if not pi_url:
+        return False, None, None, (
+            "缺少或无法读取 Pi GPT 供应商 %r 的 baseUrl（%s/models.json），拒绝在未验证目标网关前启动 Pi"
+            % (pi_prov or "gpt", _pi_agent_config_dir(env=env))
+        )
+    if codex_key:
+        p_ok, p_err = v2_mod.check_codex_gateway_credential_binding(
+            {"base_url": pi_url}, codex_key_src, env=env
+        )
+        if not p_ok:
+            return False, None, None, p_err
+        return True, codex_key, validated_home, None
+    try:
+        info = v2_mod.validate_codex_gateway_url(pi_url, env=env)
+    except ValueError as exc:
+        return False, None, None, str(exc)
+    if info["host_trust"] == "untrusted":
+        return False, None, None, (
+            "Refused untrusted Pi GPT gateway destination %s (only loopback, RFC1918 LAN, or HTTPS with "
+            "MMM_ALLOW_REMOTE_CODEX_GATEWAY=1 permitted)" % info["host"]
+        )
+    return True, None, validated_home, None
+
+
+def _pin_pi_config_env(runner_env, validated_home):
+    """Bind spawned Pi process to the exact validated fully-qualified home & ~/.pi/agent config directory (fail closed)."""
+    if not v2_mod.is_fully_qualified_home_dir(validated_home):
+        raise ValueError("refusing to spawn Pi without a fully qualified validated home directory")
+    runner_env["HOME"] = validated_home
+    if _IS_WIN:
+        runner_env["USERPROFILE"] = validated_home
+    runner_env["PI_CODING_AGENT_DIR"] = os.path.join(validated_home, ".pi", "agent")
+
+
 @_with_coord_guard(exclusive=False, help_parser=_parser_run, pre_validate=_precheck_run)
 def cmd_run(a):
     o = _precheck_run(a); need_lock()
@@ -4224,9 +5372,13 @@ def cmd_run(a):
         rows_arb = _read_audit_events()
         bud_arb = v2_mod.compute_block_budget(o.block, rows_arb, MODELS_POLICY, family_fn=model_family)
         _rk_a, w_a, tw_a, _rv_a = _read_validated_block_security(o.block)
-        _cand_a, excl_a = v2_mod.select_arbitrator(w_a, tw_a, bud_arb["disputing_reviewers"], model_family, MODELS_POLICY)
+        _cand_a, excl_a = v2_mod.select_arbitrator(
+            w_a, tw_a, bud_arb["disputing_reviewers"], model_family, MODELS_POLICY,
+            platform=os.name, risk=_rk_a, has_seatbelt=_HAS_MACOS_SEATBELT,
+            allow_win_agy=bool(project_cfg().get("allow_win_agy_audited_review", False)),
+        )
         if fam in excl_a:
-            die("违反独立仲裁原则：模型 %s（%s 家）属于本块已排除/不可用家族 %s（写手/测试手/争议审查者及不可用家族均不可担任仲裁），请换独立家族或停机向用户汇报！" % (o.model, fam, sorted(excl_a)))
+            die("违反独立仲裁原则：模型 %s（%s 家）属于本块已排除/不可用家族 %s（写手/测试手/争议审查者及不可用/无强隔离家族均不可担任仲裁），请换独立家族或停机向用户汇报！" % (o.model, fam, sorted(excl_a)))
     elif o.role == "writer":
         tprob = tdd_problem(o.block)
         if tprob:
@@ -4254,7 +5406,6 @@ def cmd_run(a):
     cfg = project_cfg()
     prot_re = re.compile(cfg["protected_path_regex"]) if cfg.get("protected_path_regex") else None
     pre_head = git("rev-parse", "HEAD", cwd=wt)
-    pre_wt_fp = _worktree_content_fingerprint(wt) if o.role in ("writer", "test-writer") else None
 
     if o.dry_run:
         ts_dry = time.strftime("%Y%m%d-%H%M%S")
@@ -4263,6 +5414,20 @@ def cmd_run(a):
         run_meta_dry = {}
         cmd_dry = build_runner_cmd(o.role, o.model, o.prompt_file, wt, effort, bd, rtag_dry, o.block,
                                    out_meta=run_meta_dry, snap_dir=None, cfg=cfg, head_sha=None)
+        if run_meta_dry.get("codex_gw_err"):
+            die(run_meta_dry["codex_gw_err"], code=7)
+        if run_meta_dry.get("runner_kind") == "codex":
+            explicit_bin = str(os.environ.get("MMM_CODEX_BIN") or "").strip()
+            if explicit_bin:
+                bin_ok, bin_err = _validate_codex_bin_for_exec(explicit_bin, env=os.environ)
+                if not bin_ok:
+                    die(bin_err, code=2)
+                dry_bin = explicit_bin
+            else:
+                dry_bin = _detect_codex_bin(model=None, env=os.environ)
+            idx_b = int(run_meta_dry.get("codex_bin_argv_idx") or 0)
+            if 0 <= idx_b < len(cmd_dry):
+                cmd_dry[idx_b] = dry_bin
         print(json.dumps(cmd_dry, ensure_ascii=False)); return
 
     # One-time setup before execution / retry loop
@@ -4309,41 +5474,38 @@ def cmd_run(a):
         rem_before_slot = overall_deadline - time.monotonic()
         if rem_before_slot <= 0.0:
             iso_lvl_to = ("os_seatbelt" if _HAS_MACOS_SEATBELT else ("pre_exec_guard" if (read_only and fam in ("gpt", "grok")) else "none"))
-            event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                  rc=5, proc_rc=None, final_status="error", reason="timeout",
-                  error_subtype=None, isolation_level=iso_lvl_to,
-                  isolation_verified=(False if read_only else None), frozen_digest=f_digest,
-                  review_verdict=None, raw_review_verdict=None, review_invalid_reason=None,
-                  review_evidence_grade=None, arbitration_valid=None, arbitrator_independent=None,
-                  worktree_changed=(False if o.role in ("writer", "test-writer") else None),
-                  log=log, stderr_log=err_log, out=out, out_sha256=None, head_sha=pre_head, **retry_meta)
-            sys.exit(5)
+            rc_to = _emit_run_exit(
+                o.block, run_id, o.role, o.model,
+                final_status="error", reason="timeout", proc_rc=None, will_retry=False,
+                isolation_level=iso_lvl_to, isolation_verified=(False if read_only else None),
+                frozen_digest=f_digest, worktree_changed=(False if o.role in ("writer", "test-writer") else None),
+                log=log, stderr_log=err_log, out=out, head_sha=pre_head, extra=retry_meta,
+            )
+            sys.exit(rc_to)
 
         try:
             with _acquire_provider_slot(fam, max_wait_override=rem_before_slot) as slot_wait_s:
                 # Revalidate block admission & live worktree state AFTER waiting for slot/backoff!
                 if get_state(o.block) != "in_progress":
                     iso_lvl_st = ("os_seatbelt" if _HAS_MACOS_SEATBELT else ("pre_exec_guard" if (read_only and fam in ("gpt", "grok")) else "none"))
-                    event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                          rc=7, proc_rc=None, final_status="error", reason="block_not_in_progress",
-                          error_subtype=None, isolation_level=iso_lvl_st,
-                          isolation_verified=(False if read_only else None), frozen_digest=f_digest,
-                          review_verdict=None, raw_review_verdict=None, review_invalid_reason=None,
-                          review_evidence_grade=None, arbitration_valid=None, arbitrator_independent=None,
-                          worktree_changed=None, log=log, stderr_log=err_log, out=out,
-                          out_sha256=None, head_sha=pre_head, **retry_meta)
-                    die("块 %s 在排队/重试期间状态已变更（不再是 in_progress），终止派工" % o.block, code=7)
+                    rc_st = _emit_run_exit(
+                        o.block, run_id, o.role, o.model,
+                        final_status="error", reason="block_not_in_progress", proc_rc=None, will_retry=False,
+                        isolation_level=iso_lvl_st, isolation_verified=(False if read_only else None),
+                        frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
+                        head_sha=pre_head, extra=retry_meta,
+                    )
+                    die("块 %s 在排队/重试期间状态已变更（不再是 in_progress），终止派工" % o.block, code=rc_st)
                 if o.role in ("writer", "reviewer", "grok-reviewer") and is_tests_amend_open(o.block):
                     iso_lvl_am = ("os_seatbelt" if _HAS_MACOS_SEATBELT else ("pre_exec_guard" if (read_only and fam in ("gpt", "grok")) else "none"))
-                    event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                          rc=1, proc_rc=None, final_status="error", reason="amend_tests_active",
-                          error_subtype=None, isolation_level=iso_lvl_am,
-                          isolation_verified=(False if read_only else None), frozen_digest=f_digest,
-                          review_verdict=None, raw_review_verdict=None, review_invalid_reason=None,
-                          review_evidence_grade=None, arbitration_valid=None, arbitrator_independent=None,
-                          worktree_changed=None, log=log, stderr_log=err_log, out=out,
-                          out_sha256=None, head_sha=pre_head, **retry_meta)
-                    die("块 %s 在排队/重试期间进入了 amend-tests 修订窗口，拒绝启动 %s" % (o.block, o.role))
+                    rc_am = _emit_run_exit(
+                        o.block, run_id, o.role, o.model,
+                        final_status="error", reason="amend_tests_active", proc_rc=None, will_retry=False,
+                        isolation_level=iso_lvl_am, isolation_verified=(False if read_only else None),
+                        frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
+                        head_sha=pre_head, extra=retry_meta,
+                    )
+                    die("块 %s 在排队/重试期间进入了 amend-tests 修订窗口，拒绝启动 %s" % (o.block, o.role), code=rc_am)
                 attempt_pre_head = git("rev-parse", "HEAD", cwd=wt)
                 attempt_pre_dirty_hashes = _worktree_file_hashes(wt)
                 attempt_pre_dirty = set(attempt_pre_dirty_hashes.keys())
@@ -4371,28 +5533,28 @@ def cmd_run(a):
                 attempt_pre_wt_fp = _worktree_content_fingerprint(wt) if o.role in ("writer", "test-writer") else None
                 if read_only and attempt_pre_head != pre_head:
                     iso_lvl_sh = ("os_seatbelt" if _HAS_MACOS_SEATBELT else ("pre_exec_guard" if fam in ("gpt", "grok") else "none"))
-                    event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                          rc=1, proc_rc=None, final_status="error", reason="stale_head",
-                          error_subtype="concurrent_head_change", isolation_level=iso_lvl_sh,
-                          isolation_verified=False, frozen_digest=f_digest,
-                          review_verdict=None, raw_review_verdict=None, review_invalid_reason=None,
-                          review_evidence_grade=None, arbitration_valid=None, arbitrator_independent=None,
-                          worktree_changed=None, log=log, stderr_log=err_log, out=out,
-                          out_sha256=None, head_sha=attempt_pre_head, **retry_meta)
-                    die("只读排队/重试期间块分支 HEAD 已变动（%s -> %s），拒绝审查旧快照" % (pre_head[:12], attempt_pre_head[:12]))
+                    rc_sh = _emit_run_exit(
+                        o.block, run_id, o.role, o.model,
+                        final_status="error", reason="stale_head", proc_rc=None,
+                        error_subtype="concurrent_head_change", will_retry=False,
+                        isolation_level=iso_lvl_sh, isolation_verified=False,
+                        frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
+                        head_sha=attempt_pre_head, extra=retry_meta,
+                    )
+                    die("只读排队/重试期间块分支 HEAD 已变动（%s -> %s），拒绝审查旧快照" % (pre_head[:12], attempt_pre_head[:12]), code=rc_sh)
                 elif not read_only and attempt == 0:
                     pre_head = attempt_pre_head
                 if o.role in ("reviewer", "grok-reviewer") and attempt_pre_dirty:
                     iso_lvl_dt = ("os_seatbelt" if _HAS_MACOS_SEATBELT else ("pre_exec_guard" if fam in ("gpt", "grok") else "none"))
-                    event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                          rc=1, proc_rc=None, final_status="error", reason="dirty_worktree",
-                          error_subtype="concurrent_worktree_change", isolation_level=iso_lvl_dt,
-                          isolation_verified=False, frozen_digest=f_digest,
-                          review_verdict=None, raw_review_verdict=None, review_invalid_reason=None,
-                          review_evidence_grade=None, arbitration_valid=None, arbitrator_independent=None,
-                          worktree_changed=None, log=log, stderr_log=err_log, out=out,
-                          out_sha256=None, head_sha=attempt_pre_head, **retry_meta)
-                    die("拒绝启动盲审：排队后工作树出现未提交改动 %s，拒绝回滚他人工作" % sorted(attempt_pre_dirty)[:10])
+                    rc_dt = _emit_run_exit(
+                        o.block, run_id, o.role, o.model,
+                        final_status="error", reason="dirty_worktree", proc_rc=None,
+                        error_subtype="concurrent_worktree_change", will_retry=False,
+                        isolation_level=iso_lvl_dt, isolation_verified=False,
+                        frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
+                        head_sha=attempt_pre_head, extra=retry_meta,
+                    )
+                    die("拒绝启动盲审：排队后工作树出现未提交改动 %s，拒绝回滚他人工作" % sorted(attempt_pre_dirty)[:10], code=rc_dt)
 
                 snap_dir = None
                 if read_only:
@@ -4420,38 +5582,123 @@ def cmd_run(a):
                 iso_level = run_meta.get("isolation_level") or "none"
                 pdir = run_meta.get("pdir")
                 runner_kind = run_meta.get("runner_kind") or ("pi" if fam in ("gpt", "grok") else "agy")
+                codex_bin_eff = run_meta.get("codex_bin") or CODEX_BIN
+                codex_wire_model = run_meta.get("wire_model") or o.model
                 codex_home = run_meta.get("codex_home")
                 codex_last_msg = run_meta.get("codex_last_msg")
                 codex_gw = run_meta.get("codex_gateway")
+                codex_gw_err = run_meta.get("codex_gw_err")
+                pi_prov_eff = run_meta.get("pi_provider")
+                outstanding_dispute_run_ids = (
+                    _collect_outstanding_dispute_run_ids(o.block, attempt_pre_head, _read_audit_events())
+                    if o.role == "arbitrator" else None
+                )
                 sub_cwd = snap_dir if (read_only and snap_dir) else wt
                 actual_prompt_file = run_meta.get("isolated_prompt") or o.prompt_file
                 prompt_sha = hashlib.sha256(open(actual_prompt_file, "rb").read()).hexdigest()
                 runner_env = unpriv_runner_env()
                 codex_tmp_info = None
                 if runner_kind == "codex":
-                    codex_key, _codex_key_src = v2_mod.resolve_codex_api_key(runner_env)
+                    if codex_gw_err:
+                        if snap_dir:
+                            v2_mod.make_dir_writable_and_rmtree(snap_dir)
+                        rc_gw = _emit_run_exit(
+                            o.block, run_id, o.role, o.model,
+                            final_status="error", reason="auth", proc_rc=None,
+                            error_subtype="untrusted_codex_gateway", will_retry=False,
+                            isolation_level=iso_level, isolation_verified=(False if read_only else None),
+                            frozen_digest=f_digest, worktree_changed=False,
+                            log=log, stderr_log=err_log, out=out, head_sha=attempt_pre_head, extra=retry_meta,
+                        )
+                        print("Codex 网关配置拦截：%s" % v2_mod.redact_secrets(codex_gw_err), file=sys.stderr)
+                        sys.exit(rc_gw)
+                    codex_key, _codex_key_src = v2_mod.resolve_codex_api_key(os.environ)
                     if not codex_key:
                         if snap_dir:
                             v2_mod.make_dir_writable_and_rmtree(snap_dir)
-                        event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                              rc=7, proc_rc=None, final_status="error", reason="auth",
-                              error_subtype="missing_api_key", isolation_level=iso_level,
-                              isolation_verified=None, frozen_digest=f_digest,
-                              review_verdict=None, raw_review_verdict=None, review_invalid_reason=None,
-                              review_evidence_grade=None, arbitration_valid=None, arbitrator_independent=None,
-                              worktree_changed=False, log=log, stderr_log=err_log, out=out,
-                              out_sha256=None, head_sha=attempt_pre_head, **retry_meta)
+                        rc_mk = _emit_run_exit(
+                            o.block, run_id, o.role, o.model,
+                            final_status="error", reason="auth", proc_rc=None,
+                            error_subtype="missing_api_key", will_retry=False,
+                            isolation_level=iso_level, isolation_verified=(False if read_only else None),
+                            frozen_digest=f_digest, worktree_changed=False,
+                            log=log, stderr_log=err_log, out=out, head_sha=attempt_pre_head, extra=retry_meta,
+                        )
                         print("未检测到 Cockpit Tools Codex API 密钥！请确认 ~/.codex/auth.json 包含有效的 Cockpit Tools 密钥或设置环境变量 MMM_CODEX_API_KEY（不消耗修复轮次）。", file=sys.stderr)
-                        sys.exit(7)
-                    gw_eff = codex_gw or v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=runner_env)
+                        sys.exit(rc_mk)
+                    try:
+                        gw_eff = codex_gw or v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=os.environ)
+                        bind_ok, bind_err = v2_mod.check_codex_gateway_credential_binding(gw_eff, _codex_key_src, env=os.environ)
+                    except ValueError as exc:
+                        bind_ok, bind_err = False, str(exc)
+                    if not bind_ok:
+                        if snap_dir:
+                            v2_mod.make_dir_writable_and_rmtree(snap_dir)
+                        rc_bd = _emit_run_exit(
+                            o.block, run_id, o.role, o.model,
+                            final_status="error", reason="auth", proc_rc=None,
+                            error_subtype="untrusted_codex_gateway", will_retry=False,
+                            isolation_level=iso_level, isolation_verified=(False if read_only else None),
+                            frozen_digest=f_digest, worktree_changed=False,
+                            log=log, stderr_log=err_log, out=out, head_sha=attempt_pre_head, extra=retry_meta,
+                        )
+                        print("Codex 网关凭据绑定拦截：%s" % v2_mod.redact_secrets(bind_err), file=sys.stderr)
+                        sys.exit(rc_bd)
+                    # Resolve & version-probe Codex binary ONLY AFTER gateway + credential authorization succeeds!
+                    codex_bin_eff = _detect_codex_bin(model=o.model, wire_model=codex_wire_model, env=os.environ)
+                    idx_cb = int(run_meta.get("codex_bin_argv_idx") or 0)
+                    if 0 <= idx_cb < len(cmd):
+                        cmd[idx_cb] = codex_bin_eff
+                    bin_ok, bin_err = _validate_codex_bin_for_exec(codex_bin_eff, env=os.environ)
+                    if not bin_ok:
+                        if snap_dir:
+                            v2_mod.make_dir_writable_and_rmtree(snap_dir)
+                        rc_bn = _emit_run_exit(
+                            o.block, run_id, o.role, o.model,
+                            final_status="error", reason="config_error", proc_rc=None,
+                            error_subtype="invalid_codex_bin", will_retry=False,
+                            isolation_level=iso_level, isolation_verified=(False if read_only else None),
+                            frozen_digest=f_digest, worktree_changed=False,
+                            log=log, stderr_log=err_log, out=out, head_sha=attempt_pre_head, extra=retry_meta,
+                        )
+                        print(bin_err, file=sys.stderr)
+                        sys.exit(rc_bn)
+                    ver_ok, ver_err = _check_codex_cli_version_for_run(codex_bin_eff, o.model, codex_wire_model, env=os.environ)
+                    if not ver_ok:
+                        if snap_dir:
+                            v2_mod.make_dir_writable_and_rmtree(snap_dir)
+                        rc_vr = _emit_run_exit(
+                            o.block, run_id, o.role, o.model,
+                            final_status="error", reason="config_error", proc_rc=None,
+                            error_subtype="codex_version_incompatible", will_retry=False,
+                            isolation_level=iso_level, isolation_verified=(False if read_only else None),
+                            frozen_digest=f_digest, worktree_changed=False,
+                            log=log, stderr_log=err_log, out=out, head_sha=attempt_pre_head, extra=retry_meta,
+                        )
+                        print(ver_err, file=sys.stderr)
+                        sys.exit(rc_vr)
                     runner_env["CODEX_HOME"] = codex_home
                     runner_env[gw_eff["env_key"]] = codex_key
                     if not read_only:
                         codex_tmp_info = _prepare_codex_private_temp(wt, run_tag, runner_env)
                 elif runner_kind == "pi" and fam == "gpt":
-                    codex_key, _codex_key_src = v2_mod.resolve_codex_api_key(runner_env)
-                    if codex_key and not runner_env.get("MMM_CODEX_API_KEY"):
-                        runner_env["MMM_CODEX_API_KEY"] = codex_key
+                    p_ok, p_key, p_home, p_err = _validate_gpt_pi_binding(pi_prov_eff, os.environ)
+                    if not p_ok:
+                        if snap_dir:
+                            v2_mod.make_dir_writable_and_rmtree(snap_dir)
+                        rc_pi = _emit_run_exit(
+                            o.block, run_id, o.role, o.model,
+                            final_status="error", reason="auth", proc_rc=None,
+                            error_subtype="untrusted_codex_gateway", will_retry=False,
+                            isolation_level=iso_level, isolation_verified=(False if read_only else None),
+                            frozen_digest=f_digest, worktree_changed=(False if o.role in ("writer", "test-writer") else None),
+                            log=log, stderr_log=err_log, out=out, head_sha=attempt_pre_head, extra=retry_meta,
+                        )
+                        print("Pi GPT 网关凭据绑定拦截：%s" % v2_mod.redact_secrets(p_err), file=sys.stderr)
+                        sys.exit(rc_pi)
+                    _pin_pi_config_env(runner_env, p_home)
+                    if p_key:
+                        runner_env["MMM_CODEX_API_KEY"] = p_key
                 allowed_roots = [sub_cwd, pdir] if (read_only and pdir) else None
                 if read_only and runner_kind == "pi":
                     ro_list = [r for r in (sub_cwd, pdir) if r]
@@ -4467,10 +5714,12 @@ def cmd_run(a):
                 pgid_file = os.path.join(bd, "pgid-%s.json" % run_id)
                 pgid_compat = os.path.join(bd, "pgid.json")
                 started_ts = int(time.time())
-                _atomic_write_no_symlink(pgid_file, json.dumps({"pgid": None, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
-                _atomic_write_no_symlink(pgid_compat, json.dumps({"pgid": None, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
+                with _block_pgid_flock(o.block):
+                    _atomic_write_no_symlink(pgid_file, json.dumps({"pgid": None, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
+                    _atomic_write_no_symlink(pgid_compat, json.dumps({"pgid": None, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
                 win_locked_frozen = []
                 proc = None
+                win_job = None
                 start = time.time(); last_wt_ts = start; last_wt_sig = None; last_git_poll = start
                 soft_ls_allowed = (
                     read_only
@@ -4499,16 +5748,15 @@ def cmd_run(a):
                         prompt_stdin_f = open(actual_prompt_file, "rb")
                     with (_block_budget_flock(o.block) if o.role == "writer" else contextlib.nullcontext()):
                         if time.monotonic() >= overall_deadline:
-                            event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                                  rc=5, proc_rc=None, final_status="error", reason="timeout",
-                                  error_subtype=None, isolation_level=iso_level,
-                                  isolation_verified=(False if read_only else None), frozen_digest=f_digest,
-                                  review_verdict=None, raw_review_verdict=None, review_invalid_reason=None,
-                                  review_evidence_grade=None, arbitration_valid=None, arbitrator_independent=None,
-                                  worktree_changed=(False if o.role in ("writer", "test-writer") else None),
-                                  log=log, stderr_log=err_log, out=out, out_sha256=None, head_sha=attempt_pre_head, **retry_meta)
+                            rc_to2 = _emit_run_exit(
+                                o.block, run_id, o.role, o.model,
+                                final_status="error", reason="timeout", proc_rc=None, will_retry=False,
+                                isolation_level=iso_level, isolation_verified=(False if read_only else None),
+                                frozen_digest=f_digest, worktree_changed=(False if o.role in ("writer", "test-writer") else None),
+                                log=log, stderr_log=err_log, out=out, head_sha=attempt_pre_head, extra=retry_meta,
+                            )
                             exit_emitted = True
-                            sys.exit(5)
+                            sys.exit(rc_to2)
                         orca_sess.start(
                             run_id=run_id, role=o.role, model=o.model, source="block_run",
                             block=o.block, family=fam, parent_pid=parent_pid,
@@ -4518,29 +5766,44 @@ def cmd_run(a):
                         # Recheck deadline AFTER synchronous Orca startup and BEFORE persisting writer_model or spawning!
                         if time.monotonic() >= overall_deadline:
                             orca_sess.abort("timeout")
-                            event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                                  rc=5, proc_rc=None, final_status="error", reason="timeout",
-                                  error_subtype=None, isolation_level=iso_level,
-                                  isolation_verified=(False if read_only else None), frozen_digest=f_digest,
-                                  review_verdict=None, raw_review_verdict=None, review_invalid_reason=None,
-                                  review_evidence_grade=None, arbitration_valid=None, arbitrator_independent=None,
-                                  worktree_changed=(False if o.role in ("writer", "test-writer") else None),
-                                  log=log, stderr_log=err_log, out=out, out_sha256=None, head_sha=attempt_pre_head, **retry_meta)
+                            rc_to3 = _emit_run_exit(
+                                o.block, run_id, o.role, o.model,
+                                final_status="error", reason="timeout", proc_rc=None, will_retry=False,
+                                isolation_level=iso_level, isolation_verified=(False if read_only else None),
+                                frozen_digest=f_digest, worktree_changed=(False if o.role in ("writer", "test-writer") else None),
+                                log=log, stderr_log=err_log, out=out, head_sha=attempt_pre_head, extra=retry_meta,
+                            )
                             exit_emitted = True
-                            sys.exit(5)
+                            sys.exit(rc_to3)
                         if o.role == "writer":
                             check_attempt_and_arbitration_limits(o.block, override=o.override_round_cap, reason=o.reason, dry_run=False)
                             with open(state_file(o.block), "a", encoding="utf-8") as f:
                                 f.write("writer_model: %s  [%s]\n" % (o.model, now()))
                             win_locked_frozen.extend(_win_acquire_frozen_ro(o.block, wt, run_id, parent_pid, parent_ct))
-                        proc = subprocess.Popen(_normalize_exec_argv(cmd, env=runner_env), cwd=sub_cwd, env=runner_env,
+                        exec_argv = (cmd if runner_kind == "codex" else _normalize_exec_argv(cmd, env=runner_env))
+                        proc = subprocess.Popen(exec_argv, cwd=sub_cwd, env=runner_env,
                                                 stdin=(prompt_stdin_f if prompt_stdin_f is not None else subprocess.DEVNULL),
                                                 stdout=lf, stderr=ef, start_new_session=True)
+                        proc._mmm_tracked_pids = {}
+                        if _IS_WIN:
+                            proc._mmm_win_job_assigned = False
+                            win_job = _WinJobObject()
+                            if win_job.handle and win_job.assign(proc):
+                                proc._mmm_win_job = win_job
+                                proc._mmm_win_job_assigned = True
+                            else:
+                                if proc.poll() is None:
+                                    print("[警告] Win32 Job Object 绑定失败（PID=%d），将退回完整 Toolhelp32 + 创建时间进程树校验" % proc.pid, file=sys.stderr)
+                                win_job.close()
+                                win_job = None
                         child_ct = orca_mod._pid_create_time(proc.pid)
+                        proc._mmm_child_ct = child_ct
                         if win_locked_frozen:
                             _win_update_frozen_owner_child(o.block, run_id, proc.pid, child_ct)
-                        _atomic_write_no_symlink(pgid_file, json.dumps({"pgid": proc.pid, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
-                        _atomic_write_no_symlink(pgid_compat, json.dumps({"pgid": proc.pid, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id}))
+                        pgid_payload = json.dumps({"pgid": proc.pid, "pgid_create_time": child_ct, "canary": canary_tok, "started": started_ts, "cmd": cmd[0], "run_id": run_id})
+                        with _block_pgid_flock(o.block):
+                            _atomic_write_no_symlink(pgid_file, pgid_payload)
+                            _atomic_write_no_symlink(pgid_compat, pgid_payload)
                         spawn_kw = dict(
                             block=o.block, run_id=run_id, role=o.role, model=o.model, family=fam,
                             prompt_sha256=prompt_sha, frozen_digest=f_digest, isolation_level=iso_level,
@@ -4548,18 +5811,23 @@ def cmd_run(a):
                             parent_pid=parent_pid, parent_create_time=parent_ct,
                             log=log, stderr_log=err_log, out=out, cwd=sub_cwd,
                         )
+                        if o.role == "arbitrator":
+                            spawn_kw["dispute_run_ids"] = list(outstanding_dispute_run_ids or [])
                         if slot_wait_s >= 0.05:
                             spawn_kw["queue_wait_s"] = round(slot_wait_s, 3)
                         spawn_kw.update(retry_meta)
                         event("spawn", **spawn_kw)
                         spawn_emitted = True
+                    poll_step = min(0.5, max(0.05, float(max_think_min) * 60.0 / 15.0))
                     while proc.poll() is None:
                         rem_wait = overall_deadline - time.monotonic()
                         if rem_wait <= 0.0:
                             why = "timeout"
-                            kill_group(proc.pid); break
+                            if not (win_job is not None and win_job.handle and win_job.terminate_and_verify()):
+                                _stop_run_proc_under_pgid_lock(o.block, run_id, proc, pgid_file, pgid_compat, canary_tok=canary_tok)
+                            break
                         try:
-                            proc.wait(timeout=min(0.5, max(0.01, rem_wait)))
+                            proc.wait(timeout=min(poll_step, max(0.01, rem_wait)))
                             break
                         except subprocess.TimeoutExpired:
                             pass
@@ -4589,7 +5857,9 @@ def cmd_run(a):
                         elif (now_t - max(wd_state.last_substantive_ts, last_wt_ts)) > o.idle * 60:
                             why = "no_progress"
                         if why:
-                            kill_group(proc.pid); break
+                            if not (win_job is not None and win_job.handle and win_job.terminate_and_verify()):
+                                _stop_run_proc_under_pgid_lock(o.block, run_id, proc, pgid_file, pgid_compat, canary_tok=canary_tok)
+                            break
                     try:
                         proc_rc = proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
@@ -4600,8 +5870,8 @@ def cmd_run(a):
                     teardown_failed = False
                     try:
                         if proc is not None:
-                            cleaned_ok = _terminate_spawn_and_verify(
-                                proc.pid, canary_tok=canary_tok, proc=proc, strict=False
+                            cleaned_ok = _reconcile_run_pgid_cleanup(
+                                o.block, run_id, proc, pgid_file, pgid_compat, canary_tok=canary_tok
                             )
                     except BaseException:
                         cleaned_ok = False
@@ -4613,18 +5883,21 @@ def cmd_run(a):
                             orca_sess.abort(abort_rsn)
                             if spawn_emitted and not exit_emitted:
                                 try:
-                                    event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                                          rc=None, proc_rc=None, final_status="error", reason=abort_rsn,
-                                          error_subtype=("runner_still_alive" if not cleaned_ok else None),
-                                          isolation_level=iso_level, isolation_verified=(False if read_only else None),
-                                          frozen_digest=f_digest, review_verdict=None,
-                                          raw_review_verdict=None, review_invalid_reason=None, review_evidence_grade=None,
-                                          arbitration_valid=None, arbitrator_independent=None,
-                                          worktree_changed=None, log=log, stderr_log=err_log, out=out,
-                                          out_sha256=None, head_sha=attempt_pre_head, **retry_meta)
+                                    _emit_run_exit(
+                                        o.block, run_id, o.role, o.model,
+                                        final_status="error", reason=abort_rsn, proc_rc=None,
+                                        error_subtype=("runner_still_alive" if not cleaned_ok else None),
+                                        will_retry=False, isolation_level=iso_level,
+                                        isolation_verified=(False if read_only else None),
+                                        frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
+                                        head_sha=attempt_pre_head, extra=retry_meta,
+                                    )
                                     exit_emitted = True
                                 except Exception:
                                     pass
+                        if win_job is not None:
+                            win_job.close()
+                            win_job = None
                         if win_locked_frozen and cleaned_ok:
                             _win_release_frozen_ro(o.block, run_id, win_locked_frozen)
                         lf.close()
@@ -4641,17 +5914,19 @@ def cmd_run(a):
                         if unwinding_exc and codex_last_msg and os.path.isfile(codex_last_msg):
                             try: os.unlink(codex_last_msg)
                             except OSError: pass
-                        if cleaned_ok:
-                            if os.path.exists(pgid_file):
-                                try: os.unlink(pgid_file)
-                                except OSError: pass
-                            if os.path.exists(pgid_compat):
-                                try:
-                                    cinfo = json.load(open(pgid_compat, encoding="utf-8"))
-                                    if isinstance(cinfo, dict) and cinfo.get("run_id") == run_id:
-                                        os.unlink(pgid_compat)
-                                except Exception:
-                                    pass
+                        if proc is None and cleaned_ok:
+                            with _block_pgid_flock(o.block):
+                                if os.path.exists(pgid_file):
+                                    try: os.unlink(pgid_file)
+                                    except OSError: pass
+                                if os.path.exists(pgid_compat):
+                                    try:
+                                        with open(pgid_compat, encoding="utf-8") as cfh_p:
+                                            cinfo_p = json.load(cfh_p)
+                                        if isinstance(cinfo_p, dict) and cinfo_p.get("run_id") == run_id:
+                                            os.unlink(pgid_compat)
+                                    except Exception:
+                                        pass
                 if not cleaned_ok:
                     die("派工进程 PID=%s 未能确认终止，拒绝解析日志与发布正式结果" % (proc.pid if proc is not None else "?"))
 
@@ -4719,11 +5994,15 @@ def cmd_run(a):
                                     event("boundary_violation", block=o.block, run_id=run_id, model=o.model,
                                           details=tool_viols or [wd_state.boundary_violation])
                                     if spawn_emitted and not exit_emitted:
-                                        event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                                              rc=9, proc_rc=proc_rc, final_status="error", reason="boundary_violation",
-                                              error_subtype=bv_sub,
-                                              isolation_level=iso_level, isolation_verified=False, frozen_digest=f_digest,
-                                              log=log, stderr_log=err_log, out=out, out_sha256=None, head_sha=post_head, **retry_meta)
+                                        _rc_bv, _kw_bv = _build_run_exit_record(
+                                            o.block, run_id, o.role, o.model,
+                                            final_status="error", reason="boundary_violation", proc_rc=proc_rc,
+                                            error_subtype=bv_sub, will_retry=False,
+                                            isolation_level=iso_level, isolation_verified=False,
+                                            frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
+                                            head_sha=post_head, extra=retry_meta,
+                                        )
+                                        event("exit", **_kw_bv)
                                         exit_emitted = True
                                     orca_sess.finish(
                                         proc_rc=proc_rc, cli_rc=9, final_status="error",
@@ -4732,14 +6011,18 @@ def cmd_run(a):
                                     )
                                     die("隔离快照盲审触发越界拦截且期间检测到外部修改工作树（未回滚外部改动）", code=9)
                                 orca_sess.abort("concurrent_worktree_change")
+                                rc_cw = v2_mod.classify_cli_exit("concurrent_worktree_change", "error")
                                 if spawn_emitted and not exit_emitted:
-                                    event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                                          rc=1, proc_rc=proc_rc, final_status="error", reason="concurrent_worktree_change",
-                                          error_subtype="concurrent_worktree_change",
-                                          isolation_level=iso_level, isolation_verified=False, frozen_digest=f_digest,
-                                          log=log, stderr_log=err_log, out=out, out_sha256=None, head_sha=post_head, **retry_meta)
+                                    rc_cw = _emit_run_exit(
+                                        o.block, run_id, o.role, o.model,
+                                        final_status="error", reason="concurrent_worktree_change", proc_rc=proc_rc,
+                                        error_subtype="concurrent_worktree_change", will_retry=False,
+                                        isolation_level=iso_level, isolation_verified=False,
+                                        frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
+                                        head_sha=post_head, extra=retry_meta,
+                                    )
                                     exit_emitted = True
-                                die("隔离快照盲审期间检测到外部并发修改了工作树或分支头，本轮审查作废（未回滚外部改动）")
+                                die("隔离快照盲审期间检测到外部并发修改了工作树或分支头，本轮审查作废（未回滚外部改动）", code=rc_cw)
                             if post_head != attempt_pre_head:
                                 git("reset", "--hard", attempt_pre_head, cwd=wt)
                             new_dirty = sorted(modified_dirty | stray_mmm_tmp)
@@ -4748,10 +6031,14 @@ def cmd_run(a):
                             bad_list = sorted(touched | dirty_violation)
                             event("reviewer_write_violation", block=o.block, run_id=run_id, model=o.model, files=bad_list)
                             if spawn_emitted and not exit_emitted:
-                                event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                                      rc=9, proc_rc=proc_rc, final_status="error", reason="reviewer_write_violation",
-                                      isolation_level=iso_level, isolation_verified=False, frozen_digest=f_digest,
-                                      log=log, stderr_log=err_log, out=out, out_sha256=None, head_sha=attempt_pre_head, **retry_meta)
+                                _rc_rw, _kw_rw = _build_run_exit_record(
+                                    o.block, run_id, o.role, o.model,
+                                    final_status="error", reason="reviewer_write_violation", proc_rc=proc_rc,
+                                    will_retry=False, isolation_level=iso_level, isolation_verified=False,
+                                    frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
+                                    head_sha=attempt_pre_head, extra=retry_meta,
+                                )
+                                event("exit", **_kw_rw)
                                 exit_emitted = True
                             orca_sess.finish(
                                 proc_rc=proc_rc, cli_rc=9, final_status="error",
@@ -4784,16 +6071,20 @@ def cmd_run(a):
                             event("test_writer_violation", block=o.block, run_id=run_id, model=o.model, bad_files=bad_test, bak=bak_dir,
                                   index_restore_error=idx_restore_err)
                             orca_sess.abort("test_writer_violation")
+                            rc_tw = v2_mod.classify_cli_exit("test_writer_violation", "error")
                             if spawn_emitted and not exit_emitted:
-                                event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                                      rc=1, proc_rc=proc_rc, final_status="error", reason="test_writer_violation",
-                                      error_subtype=("index_restore_failed" if idx_restore_err else None),
-                                      isolation_level=iso_level, isolation_verified=None, frozen_digest=f_digest,
-                                      log=log, stderr_log=err_log, out=out, out_sha256=None, head_sha=attempt_pre_head, **retry_meta)
+                                rc_tw = _emit_run_exit(
+                                    o.block, run_id, o.role, o.model,
+                                    final_status="error", reason="test_writer_violation", proc_rc=proc_rc,
+                                    error_subtype=("index_restore_failed" if idx_restore_err else None),
+                                    will_retry=False, isolation_level=iso_level, isolation_verified=None,
+                                    frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
+                                    head_sha=attempt_pre_head, extra=retry_meta,
+                                )
                                 exit_emitted = True
                             if idx_restore_err:
-                                die("test-writer 越权修改了非法文件 %s，且回滚恢复 Git 索引失败（%s）；备份位于 %s" % (bad_test, idx_restore_err, bak_dir))
-                            die("test-writer 越权修改了非测试文件或不在 allowed.txt 的文件：%s（已自动回滚并隔离备份至 %s）" % (bad_test, bak_dir))
+                                die("test-writer 越权修改了非法文件 %s，且回滚恢复 Git 索引失败（%s）；备份位于 %s" % (bad_test, idx_restore_err, bak_dir), code=rc_tw)
+                            die("test-writer 越权修改了非测试文件或不在 allowed.txt 的文件：%s（已自动回滚并隔离备份至 %s）" % (bad_test, bak_dir), code=rc_tw)
 
                     # Determine isolation_verified (stderr-only strict canary with exact nonce + sha256 on ALL platforms for pi!)
                     iso_verified = None
@@ -4860,6 +6151,9 @@ def cmd_run(a):
                     review_evidence_grade = None
                     review_file_line_refs = None
                     arb_valid = None
+                    arb_decision = None
+                    arb_allows_repair = None
+                    arb_unlocks_same_sha = None
                     arb_independent = None
                     wt_changed = None
                     if o.role in ("writer", "test-writer") and attempt_pre_wt_fp is not None:
@@ -4878,12 +6172,29 @@ def cmd_run(a):
                         with open(state_file(o.block), "a", encoding="utf-8") as f:
                             f.write("reviewer_model: %s  [%s]\n" % (o.model, now()))
                     elif o.role == "arbitrator" and final_status == "ok":
-                        arb_valid = v2_mod.has_valid_arbitration_report(out_text)
-                        rows_post = _read_audit_events()
-                        bud_post = v2_mod.compute_block_budget(o.block, rows_post, MODELS_POLICY, family_fn=model_family)
-                        _rk_p, w_p, tw_p, _rv_p = _read_validated_block_security(o.block)
-                        _cand_p, excl_post = v2_mod.select_arbitrator(w_p, tw_p, bud_post["disputing_reviewers"], model_family, MODELS_POLICY)
-                        arb_independent = (fam not in excl_post)
+                        if not out_text.strip():
+                            final_status = "error"
+                            why = "empty_output"
+                            arb_valid = False
+                            arb_decision = None
+                            arb_allows_repair = False
+                            arb_unlocks_same_sha = False
+                            arb_independent = False
+                        else:
+                            arb_det = v2_mod.parse_arbitration_decision(out_text)
+                            arb_valid = arb_det["valid"]
+                            arb_decision = arb_det["decision"]
+                            arb_allows_repair = arb_det["allows_repair"]
+                            arb_unlocks_same_sha = arb_det["unlocks_same_sha_fail"]
+                            rows_post = _read_audit_events()
+                            bud_post = v2_mod.compute_block_budget(o.block, rows_post, MODELS_POLICY, family_fn=model_family)
+                            _rk_p, w_p, tw_p, _rv_p = _read_validated_block_security(o.block)
+                            _cand_p, excl_post = v2_mod.select_arbitrator(
+                                w_p, tw_p, bud_post["disputing_reviewers"], model_family, MODELS_POLICY,
+                                platform=os.name, risk=_rk_p, has_seatbelt=_HAS_MACOS_SEATBELT,
+                                allow_win_agy=bool(cfg.get("allow_win_agy_audited_review", False)),
+                            )
+                            arb_independent = (fam not in excl_post)
 
                     # Decide retry eligibility BEFORE publishing tmp_out so failed retries never clobber --out!
                     can_retry = (
@@ -4903,47 +6214,35 @@ def cmd_run(a):
                     if (not will_retry) and why != "boundary_violation" and out_bytes:
                         _publish_exec_out_safely(out_bytes, out, os.path.dirname(out), run_tag)
 
-                    effective_rc = 0 if final_status == "ok" else (proc_rc if proc_rc != 0 else 1)
-                    exit_kw = dict(
-                        block=o.block, run_id=run_id, role=o.role, model=o.model,
-                        rc=effective_rc, proc_rc=proc_rc, final_status=final_status,
-                        reason=why or "normal", error_subtype=error_subtype,
+                    extra_exit = dict(retry_meta)
+                    if o.role == "arbitrator":
+                        extra_exit["arbitrated_dispute_run_ids"] = list(outstanding_dispute_run_ids or [])
+                    if review_file_line_refs is not None:
+                        extra_exit["review_file_line_refs"] = review_file_line_refs
+                    if soft_probes_list:
+                        extra_exit["soft_boundary_probes"] = list(soft_probes_list)
+                    cli_rc = _emit_run_exit(
+                        o.block, run_id, o.role, o.model,
+                        final_status=final_status, reason=(why or "normal"), proc_rc=proc_rc,
+                        error_subtype=error_subtype, will_retry=bool(will_retry),
                         isolation_level=iso_level, isolation_verified=iso_verified,
                         frozen_digest=f_digest, review_verdict=review_verdict,
                         raw_review_verdict=raw_review_verdict,
                         review_invalid_reason=review_invalid_reason,
                         review_evidence_grade=review_evidence_grade,
-                        arbitration_valid=arb_valid, arbitrator_independent=arb_independent,
+                        arbitration_valid=arb_valid, arbitration_decision=arb_decision,
+                        arbitration_allows_repair=arb_allows_repair,
+                        arbitration_unlocks_same_sha=arb_unlocks_same_sha,
+                        arbitrator_independent=arb_independent,
                         worktree_changed=wt_changed,
                         log=log, stderr_log=err_log, out=out,
                         out_sha256=(out_sha if not will_retry else None),
-                        head_sha=post_head,
+                        head_sha=post_head, extra=extra_exit,
                     )
-                    if review_file_line_refs is not None:
-                        exit_kw["review_file_line_refs"] = review_file_line_refs
-                    if soft_probes_list:
-                        exit_kw["soft_boundary_probes"] = list(soft_probes_list)
-                    exit_kw.update(retry_meta)
-                    event("exit", **exit_kw)
+                    last_cli_rc = cli_rc
                     exit_emitted = True
                     print("退出码 %s（proc_rc=%s），状态 %s，原因 %s，裁决 %s，日志 %s，输出 %s" % (
-                        effective_rc, proc_rc, final_status, why or "normal", review_verdict or "-", log, out))
-                    exit_map = {
-                        None: 0 if final_status == "ok" else 1,
-                        "empty_output": 1,
-                        "provider_error": 1,
-                        "quota": 4,
-                        "timeout": 5,
-                        "no_progress": 6,
-                        "thinking_runaway": 6,
-                        "auth": 7,
-                        "block_not_in_progress": 7,
-                        "network": 8,
-                        "boundary_violation": 9,
-                        "no_worktree_change": 10,
-                    }
-                    cli_rc = exit_map.get(why, 1)
-                    last_cli_rc = cli_rc
+                        cli_rc, proc_rc, final_status, why or "normal", review_verdict or arb_decision or "-", log, out))
                     orca_sess.finish(
                         proc_rc=proc_rc, cli_rc=cli_rc, final_status=final_status,
                         reason=why or "normal", review_verdict=review_verdict,
@@ -4955,32 +6254,32 @@ def cmd_run(a):
                     if spawn_emitted and not exit_emitted:
                         exc_info = sys.exc_info()[1]
                         try:
-                            event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                                  rc=1, proc_rc=proc_rc, final_status="error", reason="internal_error",
-                                  error_subtype=(type(exc_info).__name__ if exc_info is not None else "post_exit_failure"),
-                                  isolation_level=iso_level, isolation_verified=(False if read_only else None),
-                                  frozen_digest=f_digest, review_verdict=None,
-                                  raw_review_verdict=None, review_invalid_reason=None, review_evidence_grade=None,
-                                  arbitration_valid=None, arbitrator_independent=None,
-                                  worktree_changed=None, log=log, stderr_log=err_log, out=out,
-                                  out_sha256=None, head_sha=attempt_pre_head, **retry_meta)
+                            _emit_run_exit(
+                                o.block, run_id, o.role, o.model,
+                                final_status="error", reason="internal_error", proc_rc=proc_rc,
+                                error_subtype=(type(exc_info).__name__ if exc_info is not None else "post_exit_failure"),
+                                will_retry=False, isolation_level=iso_level,
+                                isolation_verified=(False if read_only else None),
+                                frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
+                                head_sha=attempt_pre_head, extra=retry_meta,
+                            )
                             exit_emitted = True
                         except Exception:
                             pass
         except _ProviderSlotTimeoutError as slot_exc:
             iso_lvl_to = ("os_seatbelt" if _HAS_MACOS_SEATBELT else ("pre_exec_guard" if (read_only and fam in ("gpt", "grok")) else "none"))
-            event("exit", block=o.block, run_id=run_id, role=o.role, model=o.model,
-                  rc=8, proc_rc=None, final_status="error", reason="network",
-                  error_subtype="concurrency_limit", isolation_level=iso_lvl_to,
-                  isolation_verified=(False if read_only else None), frozen_digest=f_digest,
-                  review_verdict=None, raw_review_verdict=None, review_invalid_reason=None,
-                  review_evidence_grade=None, arbitration_valid=None, arbitrator_independent=None,
-                  worktree_changed=(False if o.role in ("writer", "test-writer") else None),
-                  log=log, stderr_log=err_log, out=out, out_sha256=None, head_sha=pre_head, **retry_meta)
+            rc_sl = _emit_run_exit(
+                o.block, run_id, o.role, o.model,
+                final_status="error", reason="network", proc_rc=None,
+                error_subtype="concurrency_limit", will_retry=False,
+                isolation_level=iso_lvl_to, isolation_verified=(False if read_only else None),
+                frozen_digest=f_digest, worktree_changed=(False if o.role in ("writer", "test-writer") else None),
+                log=log, stderr_log=err_log, out=out, head_sha=pre_head, extra=retry_meta,
+            )
             print("并发槽位等待超时（%s）：%.1fs 内未能获得 %s 并发锁（不消耗修复轮次）。" % (
                 slot_exc, slot_exc.waited_sec, fam), file=sys.stderr)
             _maybe_print_cooldown_advice(o.block, o.model, "network")
-            sys.exit(8)
+            sys.exit(rc_sl)
 
         # Outside provider slot lock: sleep for backoff if retrying, else emit cooldown advice and exit.
         if will_retry:
@@ -4996,11 +6295,41 @@ def cmd_run(a):
 
 def _proc_cmdline_or_name(pid):
     if _IS_WIN:
-        r = subprocess.run(["tasklist", "/FI", "PID eq %d" % int(pid), "/FO", "CSV", "/NH"],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace")
-        lines = (r.stdout or "").strip().splitlines()
-        if lines and lines[0].startswith('"'):
-            return lines[0].split('"', 2)[1]
+        try:
+            open_proc = _KERNEL32.OpenProcess
+            open_proc.argtypes = [_wintypes.DWORD, _wintypes.BOOL, _wintypes.DWORD]
+            open_proc.restype = _wintypes.HANDLE
+            query_img = _KERNEL32.QueryFullProcessImageNameW
+            query_img.argtypes = [_wintypes.HANDLE, _wintypes.DWORD, _wintypes.LPWSTR, ctypes.POINTER(_wintypes.DWORD)]
+            query_img.restype = _wintypes.BOOL
+            close_h = _KERNEL32.CloseHandle
+            close_h.argtypes = [_wintypes.HANDLE]
+            close_h.restype = _wintypes.BOOL
+            h = open_proc(0x1000, False, int(pid))
+            if h:
+                try:
+                    sz = _wintypes.DWORD(1024)
+                    buf = ctypes.create_unicode_buffer(sz.value)
+                    if query_img(h, 0, buf, ctypes.byref(sz)) and buf.value:
+                        return os.path.basename(buf.value)
+                finally:
+                    close_h(h)
+        except Exception:
+            pass
+        tl_exe = _win_system32_exe("tasklist.exe")
+        if not tl_exe:
+            return ""
+        try:
+            r = subprocess.run(
+                [tl_exe, "/FI", "PID eq %d" % int(pid), "/FO", "CSV", "/NH"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=5.0,
+            )
+            lines = (r.stdout or "").strip().splitlines()
+            if lines and lines[0].startswith('"'):
+                return lines[0].split('"', 2)[1]
+        except Exception:
+            return ""
         return ""
     ps = sh(["ps", "-o", "command=", "-p", str(pid)], check=False)
     return (ps.stdout or "").strip()
@@ -5050,22 +6379,37 @@ def is_protected_pid(pgid, use_project_cfg=True):
             return True
     return False
 
-def kill_group(pgid, use_project_cfg=True):
+def kill_group(pgid, use_project_cfg=True, expected_create_time=None, tracked_pids=None):
     pgid = int(pgid)
     if is_protected_pid(pgid, use_project_cfg=use_project_cfg):
         die("拒绝终止受保护进程 %d" % pgid)
+    if _IS_WIN:
+        tracked_win = tracked_pids if tracked_pids is not None else {}
+        # Fail closed when root creation time is missing (e.g. legacy pgid text file): never terminate an unverified PID!
+        if expected_create_time is None:
+            return False
+        root_alive = _win_pid_alive(pgid)
+        if not root_alive:
+            # Root exited; MUST still enumerate & clean up any surviving/tracked descendants before reporting success!
+            return _win_kill_tree_native(pgid, expected_create_time=expected_create_time, tracked_pids=tracked_win)
+        cur_ct = orca_mod._pid_create_time(pgid)
+        if cur_ct is None:
+            return False
+        if cur_ct != expected_create_time:
+            return _win_kill_tree_native(pgid, expected_create_time=expected_create_time, tracked_pids=tracked_win) if tracked_win else True
+        cmd_line = _proc_cmdline_or_name(pgid)
+        if cmd_line and not RUNNER_PROC_RE.search(cmd_line):
+            die("拒绝终止非派工进程 %d（当前进程命令：%s）" % (pgid, cmd_line))
+        if _kill_tree_now(pgid, expected_create_time=expected_create_time, tracked_pids=tracked_win):
+            return True
+        for _ in range(40):
+            if _win_kill_tree_native(pgid, expected_create_time=expected_create_time, tracked_pids=tracked_win):
+                return True
+            time.sleep(0.05)
+        return _win_kill_tree_native(pgid, expected_create_time=expected_create_time, tracked_pids=tracked_win)
     cmd_line = _proc_cmdline_or_name(pgid)
     if cmd_line and not RUNNER_PROC_RE.search(cmd_line):
         die("拒绝终止非派工进程 %d（当前进程命令：%s）" % (pgid, cmd_line))
-    if _IS_WIN:
-        if not _win_pid_alive(pgid):
-            return True
-        _kill_tree_now(pgid)
-        for _ in range(20):
-            if not _win_pid_alive(pgid):
-                return True
-            time.sleep(0.25)
-        return not _win_pid_alive(pgid)
     for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 2)):
         try:
             os.killpg(pgid, sig)
@@ -5119,40 +6463,93 @@ def cmd_stop(a):
                 pgid_candidates.append(os.path.join(bd_stop, fn))
     pf_legacy = os.path.join(bd_stop, "pgid")
     killed = None
-    if pgid_candidates:
-        all_ok = True
-        for pf_json in pgid_candidates:
-            try:
-                with open(pf_json, encoding="utf-8") as pf_fh:
-                    data = json.load(pf_fh)
-            except FileNotFoundError:
-                continue
-            except Exception as e:
-                die("无法读取派工进程记录 %s（%s），拒绝删除记录以保留清理线索" % (pf_json, e))
-            raw_pgid = data.get("pgid")
-            canary_tok = data.get("canary")
-            safe_pgid = 0
-            if raw_pgid is not None:
-                pgid_int = int(raw_pgid)
-                cmd_line = _proc_cmdline_or_name(pgid_int)
-                if not cmd_line or RUNNER_PROC_RE.search(cmd_line):
-                    safe_pgid = pgid_int
-            if canary_tok:
-                k_one = _terminate_spawn_and_verify(safe_pgid, canary_tok=canary_tok, strict=False)
-            elif raw_pgid is not None:
-                k_one = kill_group(raw_pgid)
-            else:
-                k_one = False
-            if k_one:
-                try: os.unlink(pf_json)
+    with _block_pgid_flock(b):
+        pgid_candidates = []
+        if os.path.isdir(bd_stop):
+            for fn in sorted(os.listdir(bd_stop)):
+                if fn == "pgid.json" or (fn.startswith("pgid-") and fn.endswith(".json")):
+                    pgid_candidates.append(os.path.join(bd_stop, fn))
+        if pgid_candidates:
+            all_ok = True
+            tracked_by_key = {}
+            loaded_records = []
+            for pf_json in pgid_candidates:
+                try:
+                    with open(pf_json, encoding="utf-8") as pf_fh:
+                        data = json.load(pf_fh)
+                except FileNotFoundError:
+                    continue
+                except Exception as e:
+                    die("无法读取派工进程记录 %s（%s），拒绝删除记录以保留清理线索" % (pf_json, e))
+                loaded_records.append((pf_json, data))
+                r_pg = data.get("pgid") if isinstance(data, dict) else None
+                r_ct = data.get("pgid_create_time") if isinstance(data, dict) else None
+                if r_pg is not None:
+                    _load_tracked_descendants_into(data, tracked_by_key.setdefault((int(r_pg), r_ct), {}))
+            for pf_json, data in loaded_records:
+                raw_pgid = data.get("pgid")
+                raw_ct = data.get("pgid_create_time")
+                canary_tok = data.get("canary")
+                safe_pgid = 0
+                pid_reused = False
+                if raw_pgid is not None:
+                    pgid_int = int(raw_pgid)
+                    if _IS_WIN and raw_ct is not None and _win_pid_alive(pgid_int):
+                        live_ct = orca_mod._pid_create_time(pgid_int)
+                        if live_ct is not None and live_ct != raw_ct:
+                            pid_reused = True
+                    if not pid_reused:
+                        cmd_line = _proc_cmdline_or_name(pgid_int)
+                        if cmd_line and RUNNER_PROC_RE.search(cmd_line):
+                            safe_pgid = pgid_int
+                        elif not cmd_line and not _pgrp_alive(pgid_int):
+                            safe_pgid = pgid_int
+                shared_tracked = tracked_by_key.setdefault((int(raw_pgid), raw_ct), {}) if raw_pgid is not None else {}
+                if pid_reused and not shared_tracked:
+                    k_one = True
+                elif _IS_WIN and raw_pgid is not None:
+                    if safe_pgid > 0:
+                        k_one = kill_group(safe_pgid, expected_create_time=raw_ct, tracked_pids=shared_tracked)
+                    elif shared_tracked:
+                        k_one = _win_kill_tree_native(int(raw_pgid), expected_create_time=raw_ct, tracked_pids=shared_tracked)
+                    else:
+                        k_one = False
+                elif canary_tok:
+                    k_one = _terminate_spawn_and_verify(safe_pgid, canary_tok=canary_tok, strict=False)
+                elif raw_pgid is not None:
+                    if safe_pgid > 0:
+                        k_one = kill_group(safe_pgid, expected_create_time=raw_ct, tracked_pids=shared_tracked)
+                    else:
+                        k_one = False
+                else:
+                    k_one = False
+                if k_one:
+                    try: os.unlink(pf_json)
+                    except OSError: pass
+                else:
+                    if _IS_WIN and raw_pgid is not None and shared_tracked:
+                        _persist_pgid_unresolved_descendants(pf_json, data, shared_tracked, root_pid=raw_pgid)
+                    all_ok = False
+            killed = all_ok
+        elif os.path.exists(pf_legacy):
+            legacy_tracked = {}
+            with open(pf_legacy, encoding="utf-8") as lfh:
+                legacy_pgid_raw = lfh.read().strip()
+            killed = kill_group(legacy_pgid_raw, tracked_pids=legacy_tracked)
+            if killed:
+                try: os.unlink(pf_legacy)
                 except OSError: pass
-            else:
-                all_ok = False
-        killed = all_ok
-    elif os.path.exists(pf_legacy):
-        killed = kill_group(open(pf_legacy).read().strip())
-        try: os.unlink(pf_legacy)
-        except OSError: pass
+            elif _IS_WIN and legacy_tracked:
+                try:
+                    l_int = int(legacy_pgid_raw)
+                    _persist_pgid_unresolved_descendants(
+                        os.path.join(bd_stop, "pgid-legacy-recovery.json"),
+                        {"pgid": l_int, "pgid_create_time": None},
+                        legacy_tracked,
+                        root_pid=l_int,
+                    )
+                except (TypeError, ValueError):
+                    pass
     locked = []
     for br in shas:
         wt = worktree_of(br)
@@ -5490,7 +6887,7 @@ def _atomic_write_no_symlink(path, content):
 def _kill_proc_group(proc, grace=0.2):
     if _IS_WIN:
         if proc.poll() is None:
-            _kill_tree_now(proc.pid)
+            _kill_tree_now(proc.pid, expected_create_time=getattr(proc, "_mmm_child_ct", None))
         if proc.poll() is None:
             try: proc.kill()
             except OSError: pass
@@ -5520,6 +6917,8 @@ def _run_bounded_capture(args, cwd=None, env=None, timeout=900, max_bytes=DEFAUL
         stderr=subprocess.PIPE if separate_stderr else subprocess.STDOUT,
         text=False, start_new_session=True,
     )
+    if _IS_WIN:
+        proc._mmm_child_ct = orca_mod._pid_create_time(proc.pid)
     chunks_out = []
     chunks_err = []
     timed_out = False
@@ -6127,13 +7526,14 @@ def _cmd_gate_std(a):
     for t in inv:
         if r["status"].get(t) != "PASSED": fails.append("隐私不变量没通过：%s（%s）" % (t, r["status"].get(t, "没跑到")))
     verdict = "pass" if not fails and not alarms and not dirn else ("direction" if dirn and not fails else "fail")
-    rep = {"block": b, "sha": sha, "base": base, "full": full, "verdict": verdict, "files": files, "fails": fails, "alarms": alarms,
+    gate_scope = _infer_gate_scope(b, sha)
+    rep = {"block": b, "gate_scope": gate_scope, "sha": sha, "base": base, "full": full, "verdict": verdict, "files": files, "fails": fails, "alarms": alarms,
            "direction": dirn, "pytest": r["pytest_summary"], "counts": c, "vitest_files": r["vitest_files"], "vitest_tests": r["vitest_tests"],
            "exits": ex, "privacy_checked": len(inv), "dir": d, "t": now()}
     if rel: rep["release_xpass"] = rel_detail
     os.makedirs(os.path.join(coord(), "gates"), exist_ok=True)
     json.dump(rep, open(os.path.join(coord(), "gates", sha + ".json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    event("gate", block=b, sha=sha, verdict=verdict, full=full, fails=len(fails), alarms=len(alarms), gate_scope=_infer_gate_scope(b, sha))
+    event("gate", block=b, sha=sha, verdict=verdict, full=full, fails=len(fails), alarms=len(alarms), gate_scope=gate_scope)
     print(json.dumps({k: rep[k] for k in rep if k not in ("files",)}, ensure_ascii=False, indent=1)); print("files:", files)
     sys.exit({"pass": 0, "fail": 1, "direction": 3}[verdict])
 
@@ -6261,7 +7661,8 @@ def cmd_gate(a):
     for t in inv:
         if r["status"].get(t) != "PASSED": fails.append("隐私不变量没通过：%s（%s）" % (t, r["status"].get(t, "没跑到")))
     verdict = "pass" if not fails and not alarms and not dirn else ("direction" if dirn and not fails else "fail")
-    rep = {"block": b, "sha": sha, "base": merge_base, "full": full, "verdict": verdict, "files": files, "fails": fails, "alarms": alarms,
+    gate_scope = _infer_gate_scope(b, sha)
+    rep = {"block": b, "gate_scope": gate_scope, "sha": sha, "base": merge_base, "full": full, "verdict": verdict, "files": files, "fails": fails, "alarms": alarms,
            "direction": dirn, "pytest": r["pytest_summary"], "counts": c, "vitest_files": r["vitest_files"], "vitest_tests": r["vitest_tests"],
            "exits": ex, "privacy_checked": len(inv), "dir": d, "t": now()}
     retire["final_verdict"] = verdict
@@ -6270,11 +7671,11 @@ def cmd_gate(a):
     rep["retire"] = retire
     os.makedirs(os.path.join(coord(), "gates"), exist_ok=True)
     json.dump(rep, open(os.path.join(coord(), "gates", sha + ".json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    event("gate", block=b, sha=sha, verdict=verdict, full=full, fails=len(fails), alarms=len(alarms), gate_scope=_infer_gate_scope(b, sha))
+    event("gate", block=b, sha=sha, verdict=verdict, full=full, fails=len(fails), alarms=len(alarms), gate_scope=gate_scope)
     print(json.dumps({k: rep[k] for k in rep if k not in ("files",)}, ensure_ascii=False, indent=1)); print("files:", files)
     sys.exit({"pass": 0, "fail": 1, "direction": 3}[verdict])
 
-def gate_problem(sha, full, block=None):
+def gate_problem(sha, full, block=None, allow_integration=False, expected_scope=None):
     p = os.path.join(coord(), "gates", sha + ".json")
     try:
         with open(p, encoding="utf-8") as f: r = json.load(f)
@@ -6290,14 +7691,33 @@ def gate_problem(sha, full, block=None):
         return "门槛记录的 sha 与当前提交不符（记录=%s）：%s" % (r.get("sha"), p)
     if not isinstance(r.get("full"), bool):
         return "门槛记录缺少布尔字段 full：" + p
-    if block is not None and r.get("block") not in (block, "integration"):
-        return "门槛记录属于块 %s，不是本块 %s（分支没有本块自己的提交时不能标 done）：%s" % (r.get("block"), block, p)
+    rec_scope = r.get("gate_scope")
+    if expected_scope is not None:
+        if rec_scope != expected_scope:
+            return "门槛记录作用域不匹配（期望 gate_scope=%s，实际=%r）：%s" % (expected_scope, rec_scope, p)
+    if block is not None:
+        if block == "integration":
+            if r.get("block") != "integration" or rec_scope != "integration":
+                return "门槛记录非集成作用域（block=%r, gate_scope=%r），不能满足集成门禁要求：%s" % (r.get("block"), rec_scope, p)
+        elif allow_integration:
+            ok_own = (r.get("block") == block and rec_scope == "block")
+            ok_int = (r.get("block") in (block, "integration") and rec_scope == "integration")
+            if not (ok_own or ok_int):
+                return "门槛记录归属或作用域不合法（block=%r, gate_scope=%r，期望块 %s 或 integration）：%s" % (r.get("block"), rec_scope, block, p)
+        else:
+            if r.get("block") != block:
+                return "门槛记录属于块 %s，不是本块 %s（禁止用 integration 或其他块门槛替代本块门禁）：%s" % (r.get("block"), block, p)
+            if rec_scope != "block":
+                return "门槛记录作用域非法（gate_scope=%r，块级门禁必须显式为 'block'）：%s" % (rec_scope, p)
+    elif expected_scope is None:
+        if rec_scope not in ("block", "integration"):
+            return "门槛记录缺少有效作用域（gate_scope=%r，仅允许 'block' 或 'integration'）：%s" % (rec_scope, p)
     if full and r.get("full") is not True:
         return "不是全量门槛通过记录（full 必须为 true）：" + p
     return None
 
-def gate_ok(sha, full):
-    return gate_problem(sha, full) is None
+def gate_ok(sha, full, block=None, allow_integration=False, expected_scope=None):
+    return gate_problem(sha, full, block=block, allow_integration=allow_integration, expected_scope=expected_scope) is None
 
 
 # ---------- 异家盲审登记与核验（含事件溯源、报告哈希/提交绑定与 high 风险异家双审强制） ----------
@@ -6394,20 +7814,52 @@ def _parser_review_pass():
     p.add_argument("--self-review", action="store_true")
     return p
 
-def _same_sha_unreconciled_fail_problem(b, target_shas, audit_rows):
-    """Block same-SHA reroll laundering: if any reviewer exited ok with raw FAIL (or legacy FAIL) on a target SHA,
-    forbid signing/accepting PASS on that SHA unless a subsequent valid independent isolated arbitrator unlocked it."""
+def _replay_unreconciled_fails_by_sha(b, target_shas, audit_rows):
+    """Chronologically replay block b disputes and strict OVERTURN reconciliations.
+
+    Enforces:
+    - Global run_id uniqueness across ALL blocks and ALL roles (pre-indexed before filtering).
+    - Strict spawn.input_sha == exit.head_sha (no head_sha fallback on spawn).
+    - Strict cli_rc == 0 and rc == 0 on arbitrator exit.
+    - Authoritative versioned frozen-meta.json digest on high-risk blocks (no synthesized fallback).
+    - Temporal provenance: covered IDs must be duplicate-free, whitespace-clean, equal to spawn.dispute_run_ids,
+      and a subset of disputes that were ACTUALLY outstanding at arbitrator spawn time.
+    """
     target_set = {str(s) for s in (target_shas or []) if s}
     if not target_set:
-        return None
+        return {}
     unreconciled = {}
     disputing_fams_by_sha = {}
     seen_writer_fams = set()
     seen_tw_fams = set()
-    for item in audit_rows:
-        row = item[2] if (isinstance(item, tuple) and len(item) == 3) else item
-        if not isinstance(row, dict) or row.get("block") != b or row.get("source") == "standalone_exec":
-            continue
+    fmeta = read_frozen_meta(b)
+    meta_fdig = str(fmeta.get("digest")) if fmeta.get("digest") else None
+    has_valid_frozen = has_frozen_tests(b)
+    cur_fdig = current_frozen_digest(b)
+    is_high = (block_risk(b) == "high")
+
+    # Pre-index run_ids GLOBALLY across all blocks and all roles via shared mmm_v2 validator index!
+    norm_rows, global_spawn_counts, global_exit_counts, arb_spawns, arb_spawn_idx = v2_mod.index_arbitration_audit_rows(
+        b, audit_rows
+    )
+
+    outstanding_at_spawn = {}
+
+    def _clean_strict_id_list(val):
+        if not isinstance(val, list) or not val:
+            return None
+        out_l = []
+        seen_l = set()
+        for x in val:
+            if not isinstance(x, str) or not x or x != x.strip():
+                return None
+            if x in seen_l:
+                return None
+            seen_l.add(x)
+            out_l.append(x)
+        return out_l
+
+    for idx, row in enumerate(norm_rows):
         ev = row.get("event")
         if ev == "note":
             if row.get("writer_model"):
@@ -6420,6 +7872,11 @@ def _same_sha_unreconciled_fail_problem(b, target_shas, audit_rows):
                 seen_writer_fams.add(model_family(row["model"]))
             elif row.get("role") == "test-writer" and row.get("model"):
                 seen_tw_fams.add(model_family(row["model"]))
+            elif row.get("role") == "arbitrator":
+                rid_sp = row.get("run_id")
+                sp_in_sha = row.get("input_sha")
+                if isinstance(rid_sp, str) and rid_sp == rid_sp.strip() and rid_sp and isinstance(sp_in_sha, str) and sp_in_sha:
+                    outstanding_at_spawn[rid_sp] = set(unreconciled.get(sp_in_sha, ()))
             continue
         if ev == "commit":
             if row.get("writer_mode") == "coordinator_direct" and row.get("coordinator_model"):
@@ -6436,28 +7893,83 @@ def _same_sha_unreconciled_fail_problem(b, target_shas, audit_rows):
             raw_v = row.get("raw_review_verdict")
             is_raw_fail = (raw_v == "FAIL") or (raw_v is None and row.get("review_verdict") == "FAIL")
             if final_ok and is_raw_fail:
-                label = row.get("run_id") or row.get("model") or "legacy"
-                unreconciled.setdefault(hsha, []).append(str(label))
+                label = str(row.get("run_id") or row.get("model") or "legacy")
+                unreconciled.setdefault(hsha, []).append(label)
                 rfam = model_family(row.get("model"))
                 if rfam != "unknown":
                     disputing_fams_by_sha.setdefault(hsha, set()).add(rfam)
         elif role == "arbitrator":
+            raw_rid_e = row.get("run_id")
+            rid_e = raw_rid_e if (isinstance(raw_rid_e, str) and raw_rid_e and raw_rid_e == raw_rid_e.strip()) else ""
+            pair_ok, sp = v2_mod.validate_arbitrator_pair(
+                row, idx, b,
+                global_spawn_counts, global_exit_counts, arb_spawns, arb_spawn_idx,
+                canonical_model_fn=canonical_model_id,
+                require_input_sha=True,
+            )
             arb_fam = model_family(row.get("model"))
             excluded_now = (seen_writer_fams | seen_tw_fams | disputing_fams_by_sha.get(hsha, set())) - {"unknown"}
-            arb_ok = (row.get("arbitration_valid") is True)
+            arb_ok = (
+                row.get("arbitration_valid") is True
+                and row.get("arbitration_decision") == "OVERTURN"
+            )
             indep_ok = (
                 row.get("arbitrator_independent") is True
                 and arb_fam != "unknown"
                 and arb_fam not in excluded_now
             )
-            iso_ok = (row.get("isolation_verified") is True)
-            if final_ok and row.get("reason") in (None, "normal") and arb_ok and indep_ok and iso_ok:
-                unreconciled.pop(hsha, None)
+            row_fdig = row.get("frozen_digest")
+            if is_high:
+                digest_ok = bool(meta_fdig and has_valid_frozen and row_fdig == meta_fdig and sp is not None and sp.get("frozen_digest") == meta_fdig)
+            elif meta_fdig:
+                digest_ok = (row_fdig == meta_fdig and sp is not None and sp.get("frozen_digest") == meta_fdig)
+            elif has_valid_frozen and cur_fdig:
+                digest_ok = (row_fdig == cur_fdig and sp is not None and sp.get("frozen_digest") == cur_fdig)
+            else:
+                digest_ok = has_no_tdd(b)
+            cov_clean = _clean_strict_id_list(row.get("arbitrated_dispute_run_ids"))
+            sp_clean = _clean_strict_id_list(sp.get("dispute_run_ids") if sp is not None else None)
+            snap_outstanding = outstanding_at_spawn.get(rid_e, set())
+            cov_valid = bool(
+                cov_clean is not None
+                and sp_clean is not None
+                and bool(snap_outstanding)
+                and set(cov_clean) == set(sp_clean)
+                and set(sp_clean) == snap_outstanding
+            )
+            if pair_ok and arb_ok and indep_ok and digest_ok and cov_valid:
+                cov_set = set(cov_clean)
+                rem = [lbl for lbl in unreconciled.get(hsha, []) if lbl not in cov_set]
+                if rem:
+                    unreconciled[hsha] = rem
+                else:
+                    unreconciled.pop(hsha, None)
+    return unreconciled
+
+
+def _collect_outstanding_dispute_run_ids(b, target_sha, audit_rows):
+    """Collect ONLY currently unreconciled reviewer FAIL run_ids on target_sha before dispatching an arbitrator."""
+    if not target_sha:
+        return []
+    unrec = _replay_unreconciled_fails_by_sha(b, [target_sha], audit_rows)
+    out = []
+    seen = set()
+    for rid in unrec.get(str(target_sha), ()):
+        if rid not in seen:
+            seen.add(rid)
+            out.append(rid)
+    return out
+
+
+def _same_sha_unreconciled_fail_problem(b, target_shas, audit_rows):
+    """Block same-SHA reroll laundering: if any reviewer exited ok with raw FAIL (or legacy FAIL) on a target SHA,
+    forbid signing/accepting PASS on that SHA unless a subsequent unique, valid, independent isolated arbitrator explicitly ruled OVERTURN."""
+    unreconciled = _replay_unreconciled_fails_by_sha(b, target_shas, audit_rows)
     if unreconciled:
         bad_sha, labels = next(iter(unreconciled.items()))
         return (
-            "同 SHA（%s）此前已有未仲裁的审查 FAIL 记录（%s），禁止原地重跑洗白为 PASS；"
-            "请修改代码提交新 SHA 或先执行独立隔离仲裁（arbitrator）解锁"
+            "同 SHA（%s）此前已有未推翻（OVERTURN）的审查 FAIL 记录（%s），禁止原地重跑洗白为 PASS；"
+            "请修改代码提交新 SHA 或由独立隔离仲裁者明确裁定 ARBITRATION: OVERTURN 解锁"
             % (bad_sha[:12], ", ".join(labels[-3:]))
         )
     return None
@@ -6484,8 +7996,11 @@ def cmd_review_pass(a):
     if o.self_review and block_risk(o.block) == "high":
         die("拒绝登记 review-pass：高风险块（risk=high）严禁使用 --self-review 亲审充当双审票数，双票均须为独立子进程审查凭据！")
     sha = git("rev-parse", "--verify", o.sha + "^{commit}")
-    if not gate_ok(sha, False):
-        die("拒绝登记 review-pass：SHA %s 尚未通过 gate 门槛（请先跑 mmm-block gate）" % sha[:12])
+    need_full_rp = (block_risk(o.block) == "high")
+    gprob_rp = gate_problem(sha, need_full_rp, o.block)
+    if gprob_rp is not None:
+        die("拒绝登记 review-pass：%s（请先对本块执行 mmm-block gate %s %s%s）" % (
+            gprob_rp, o.block, sha[:12], " --full" if need_full_rp else ""))
     if not block_writers(o.block):
         die("拒绝登记 review-pass：块 %s 尚未记录任何 writer_model" % o.block)
     enforce_cross_family(o.block, o.model)
@@ -6589,11 +8104,12 @@ def review_pass_problem(b, sha, allow_merge_second_parent=False):
         has_v2_fmeta = bool(read_frozen_meta(b))
         cfg = project_cfg()
         allow_win_agy = bool(cfg.get("allow_win_agy_audited_review", False))
-        audit_rows = [row for _, _, row in _read_audit_events() if row.get("block") == b]
+        all_audit_rows = _read_audit_events()
+        audit_rows = [row for _, _, row in all_audit_rows if row.get("block") == b]
         lock_shas = set(candidate_shas)
         if rec_sha:
             lock_shas.add(rec_sha)
-        same_sha_err = _same_sha_unreconciled_fail_problem(b, lock_shas, audit_rows)
+        same_sha_err = _same_sha_unreconciled_fail_problem(b, lock_shas, all_audit_rows)
         if same_sha_err:
             return same_sha_err
         spawn_by_run = {
@@ -6707,6 +8223,28 @@ def _precheck_merge(a):
 def _check_not_over_budget_for_merge(b):
     rows = _read_audit_events()
     bud = v2_mod.compute_block_budget(b, rows, MODELS_POLICY, git_commit_count=_block_git_commit_count(b), family_fn=model_family)
+    if bud.get("arbitration_hard_stopped"):
+        die("拒绝合并/收尾：块 %s 已被独立仲裁裁定硬停（%s），禁止合入或标 done（--override-round-cap 不可绕过）！" % (
+            b, bud.get("arbitration_hard_stop_decision") or "STOP"))
+    if bud.get("gate_arbitration_latched"):
+        risk, writers, tws, _revs = _read_validated_block_security(b)
+        arb, excl = v2_mod.select_arbitrator(
+            writers, tws, bud["disputing_reviewers"], model_family, MODELS_POLICY,
+            platform=os.name, risk=risk, has_seatbelt=_HAS_MACOS_SEATBELT,
+            allow_win_agy=bool(project_cfg().get("allow_win_agy_audited_review", False)),
+        )
+        hint = ("mmm-block run %s --role arbitrator --model %s ..." % (b, arb)) if arb else ("独立仲裁家族不足（已排除 %s）" % sorted(excl))
+        die("拒绝合并/收尾：块 %s 触发连挂 gate 仲裁锁存（gate_arbitration_latched），必须先完成独立仲裁（%s）解锁！" % (b, hint))
+    if bud["stagnation_repeat_count"] >= bud["stagnation_repeat_arbitrate"]:
+        risk, writers, tws, _revs = _read_validated_block_security(b)
+        arb, excl = v2_mod.select_arbitrator(
+            writers, tws, bud["disputing_reviewers"], model_family, MODELS_POLICY,
+            platform=os.name, risk=risk, has_seatbelt=_HAS_MACOS_SEATBELT,
+            allow_win_agy=bool(project_cfg().get("allow_win_agy_audited_review", False)),
+        )
+        hint = ("mmm-block run %s --role arbitrator --model %s ..." % (b, arb)) if arb else ("独立仲裁家族不足（已排除 %s）" % sorted(excl))
+        die("拒绝合并/收尾：块 %s 存在未解除的同点停滞仲裁锁定（%d/%d），请先完成独立仲裁（%s）！" % (
+            b, bud["stagnation_repeat_count"], bud["stagnation_repeat_arbitrate"], hint))
     if bud["non_converging_streak"] >= bud["non_converging_fail_limit"]:
         die("拒绝合并/收尾：块 %s 连续 %d 个修复 SHA 审查不收敛（上限 %d），请先向用户汇报拍板或经批准使用 --override-round-cap！" % (
             b, bud["non_converging_streak"], bud["non_converging_fail_limit"]))
@@ -6717,7 +8255,7 @@ def _check_not_over_budget_for_merge(b):
         die("拒绝合并/收尾：块 %s 有效修复轮数（%d）已超过上限 %d，请拆块或走批准流程！" % (
             b, bud["effective_rounds"], bud["effective_limit"]))
 
-@_with_coord_guard(exclusive=False, pre_validate=_precheck_merge)
+@_with_coord_guard(exclusive=True, pre_validate=_precheck_merge)
 def cmd_merge(a):
     """用法：mmm-block merge <块> <SHA>"""
     _precheck_merge(a)
@@ -6728,7 +8266,10 @@ def cmd_merge(a):
     _check_not_over_budget_for_merge(b)
     heads = {br: git("rev-parse", br) for br in branches_of(b)}
     if sha not in heads.values(): die("块分支头 %s 不等于测过的 SHA %s" % (heads, sha))
-    if not gate_ok(sha, False): die("这个 SHA 没有通过门槛记录：gates/%s.json" % sha)
+    need_full_m = (block_risk(b) == "high")
+    gprob_m = gate_problem(sha, need_full_m, b)
+    if gprob_m is not None:
+        die("拒绝合并块 %s：%s" % (b, gprob_m))
     rprob = review_pass_problem(b, sha)
     if rprob: die("拒绝合并块 %s (%s)：%s" % (b, sha[:12], rprob))
     w = integ_wt()
@@ -7639,7 +9180,7 @@ def cmd_ff_main(a):
     need_lock(); sha = git("rev-parse", a[0]); old = git("rev-parse", "main")
     if old == sha: print("main 已经是 " + sha); return
     if git("rev-parse", "integration") != sha: die("SHA 不是 integration 当前头")
-    if not gate_ok(sha, True): die("这个 SHA 没有全量门槛通过记录（gate ... --full）")
+    if not gate_ok(sha, True, expected_scope="integration"): die("这个 SHA 没有集成作用域全量门槛通过记录（gate integration <SHA> --full 或 finish 合后全量门槛）")
     if sh(["git", "merge-base", "--is-ancestor", old, sha], check=False).returncode != 0: die("main 不是 SHA 的祖先，不能快进")
     base_ts = time.strftime("%Y%m%d-%H%M%S")
     ts = base_ts; seq = 1
@@ -8448,27 +9989,36 @@ def cmd_exec(a):
         att_codex_home = None
         att_codex_last = None
         att_codex_gw = None
+        att_codex_bin = None
+        att_wire_model = o.model
+        att_codex_gw_err = None
+        att_pi_provider = None
         if runner_kind == "codex":
             try:
                 att_codex_gw = v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=os.environ)
             except ValueError as exc:
-                die(str(exc))
-            wire_model = v2_mod.resolve_codex_model_id(MODELS_POLICY, o.model, env=os.environ)
+                att_codex_gw = None
+                att_codex_gw_err = str(exc)
+            att_wire_model = v2_mod.resolve_codex_model_id(MODELS_POLICY, o.model, env=os.environ)
+            # Defer version probing until AFTER gateway + credential authorization succeeds!
+            att_codex_bin = _detect_codex_bin(model=None, env=os.environ) if att_codex_gw_err is None else None
             att_codex_home = _choose_non_temp_codex_home(os.path.join(exec_out_dir, ".codex-home-%s" % att_run_tag), att_run_id)
             att_codex_last = os.path.join(exec_out_dir, ".codex-last-%s.md" % att_run_tag)
+            sbx_val = (att_codex_gw or {}).get("sandbox") or "workspace-write"
             att_cmd = [
-                CODEX_BIN, "exec",
+                att_codex_bin or CODEX_BIN, "exec",
                 "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
-                "--sandbox", att_codex_gw["sandbox"],
+                "--sandbox", sbx_val,
                 "--json",
                 "-C", sub_cwd,
                 "-o", att_codex_last,
-                "-m", wire_model,
+                "-m", att_wire_model,
                 "-c", 'model_reasoning_effort="%s"' % effort,
                 "-",
             ]
         elif fam in ("gpt", "grok"):
-            provider = _resolve_pi_provider(fam)
+            provider = _resolve_pi_provider(fam, env=os.environ)
+            att_pi_provider = provider
             att_cmd = list(PI_CMD_PREFIX)
             if not allow_search:
                 att_cmd.append("--offline")
@@ -8508,6 +10058,8 @@ def cmd_exec(a):
             "prompt_dir": att_pdir, "prompt_copy": att_pcopy, "ext_dir": att_ext_dir,
             "guard_nonce": att_nonce, "guard_sha": att_sha, "iso_level": att_iso,
             "codex_home": att_codex_home, "codex_last_msg": att_codex_last, "codex_gw": att_codex_gw,
+            "codex_bin": att_codex_bin, "wire_model": att_wire_model, "codex_gw_err": att_codex_gw_err,
+            "pi_provider": att_pi_provider,
         }
 
     first_run_id = v2_mod.new_run_id()
@@ -8517,6 +10069,18 @@ def cmd_exec(a):
         if allow_search:
             _read_verified_grok_search_extensions(check_stage_root=True)
         dry_spec = _build_exec_attempt(first_run_id, first_run_tag)
+        if dry_spec.get("codex_gw_err"):
+            die(dry_spec["codex_gw_err"], code=7)
+        if runner_kind == "codex":
+            explicit_bin = str(os.environ.get("MMM_CODEX_BIN") or "").strip()
+            if explicit_bin:
+                bin_ok, bin_err = _validate_codex_bin_for_exec(explicit_bin, env=os.environ)
+                if not bin_ok:
+                    die(bin_err, code=2)
+                dry_bin = explicit_bin
+            else:
+                dry_bin = _detect_codex_bin(model=None, env=os.environ)
+            dry_spec["cmd"][0] = dry_bin
         print(json.dumps(dry_spec["cmd"], ensure_ascii=False)); return
 
     def _emit_exec(ev_name, **kw):
@@ -8550,6 +10114,10 @@ def cmd_exec(a):
         codex_home = spec["codex_home"]
         codex_last_msg = spec["codex_last_msg"]
         codex_gw = spec["codex_gw"]
+        codex_bin_eff = spec.get("codex_bin") or CODEX_BIN
+        codex_wire_model = spec.get("wire_model") or o.model
+        codex_gw_err = spec.get("codex_gw_err")
+        pi_prov_eff = spec.get("pi_provider")
         why = None
         error_subtype = None
         will_retry = False
@@ -8557,28 +10125,88 @@ def cmd_exec(a):
 
         rem_before_slot = overall_deadline - time.monotonic()
         if rem_before_slot <= 0.0:
-            _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=None,
-                       final_status="error", reason="timeout", error_subtype=None,
-                       isolation_level=iso_level, isolation_verified=False, out=out, log=log, **retry_meta)
-            sys.exit(5)
+            rc_to = _emit_exec_exit(
+                _emit_exec, run_id, o.role, o.model,
+                final_status="error", reason="timeout", proc_rc=None, will_retry=False,
+                isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
+            )
+            sys.exit(rc_to)
 
         runner_env = unpriv_runner_env(use_project_cfg=False)
         codex_tmp_info = None
         if runner_kind == "codex":
-            codex_key, _codex_key_src = v2_mod.resolve_codex_api_key(runner_env)
+            if codex_gw_err:
+                rc_gw = _emit_exec_exit(
+                    _emit_exec, run_id, o.role, o.model,
+                    final_status="error", reason="auth", proc_rc=None,
+                    error_subtype="untrusted_codex_gateway", will_retry=False,
+                    isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
+                )
+                print("Codex 网关配置拦截：%s" % v2_mod.redact_secrets(codex_gw_err), file=sys.stderr)
+                sys.exit(rc_gw)
+            codex_key, _codex_key_src = v2_mod.resolve_codex_api_key(os.environ)
             if not codex_key:
-                _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=None,
-                           final_status="error", reason="auth", error_subtype="missing_api_key",
-                           isolation_level=iso_level, isolation_verified=False, out=out, log=log, **retry_meta)
+                rc_mk = _emit_exec_exit(
+                    _emit_exec, run_id, o.role, o.model,
+                    final_status="error", reason="auth", proc_rc=None,
+                    error_subtype="missing_api_key", will_retry=False,
+                    isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
+                )
                 print("未检测到 Cockpit Tools Codex API 密钥！请确认 ~/.codex/auth.json 包含有效的 Cockpit Tools 密钥或设置环境变量 MMM_CODEX_API_KEY。", file=sys.stderr)
-                sys.exit(7)
-            gw_eff = codex_gw or v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=runner_env)
+                sys.exit(rc_mk)
+            try:
+                gw_eff = codex_gw or v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=os.environ)
+                bind_ok, bind_err = v2_mod.check_codex_gateway_credential_binding(gw_eff, _codex_key_src, env=os.environ)
+            except ValueError as exc:
+                bind_ok, bind_err = False, str(exc)
+            if not bind_ok:
+                rc_bd = _emit_exec_exit(
+                    _emit_exec, run_id, o.role, o.model,
+                    final_status="error", reason="auth", proc_rc=None,
+                    error_subtype="untrusted_codex_gateway", will_retry=False,
+                    isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
+                )
+                print("Codex 网关凭据绑定拦截：%s" % v2_mod.redact_secrets(bind_err), file=sys.stderr)
+                sys.exit(rc_bd)
+            # Resolve & version-probe Codex binary ONLY AFTER gateway + credential authorization succeeds!
+            codex_bin_eff = _detect_codex_bin(model=o.model, wire_model=codex_wire_model, env=os.environ)
+            cmd[0] = codex_bin_eff
+            bin_ok, bin_err = _validate_codex_bin_for_exec(codex_bin_eff, env=os.environ)
+            if not bin_ok:
+                rc_bn = _emit_exec_exit(
+                    _emit_exec, run_id, o.role, o.model,
+                    final_status="error", reason="config_error", proc_rc=None,
+                    error_subtype="invalid_codex_bin", will_retry=False,
+                    isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
+                )
+                print(bin_err, file=sys.stderr)
+                sys.exit(rc_bn)
+            ver_ok, ver_err = _check_codex_cli_version_for_run(codex_bin_eff, o.model, codex_wire_model, env=os.environ)
+            if not ver_ok:
+                rc_vr = _emit_exec_exit(
+                    _emit_exec, run_id, o.role, o.model,
+                    final_status="error", reason="config_error", proc_rc=None,
+                    error_subtype="codex_version_incompatible", will_retry=False,
+                    isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
+                )
+                print(ver_err, file=sys.stderr)
+                sys.exit(rc_vr)
             runner_env["CODEX_HOME"] = codex_home
             runner_env[gw_eff["env_key"]] = codex_key
         elif runner_kind == "pi" and fam == "gpt":
-            codex_key, _codex_key_src = v2_mod.resolve_codex_api_key(runner_env)
-            if codex_key and not runner_env.get("MMM_CODEX_API_KEY"):
-                runner_env["MMM_CODEX_API_KEY"] = codex_key
+            p_ok, p_key, p_home, p_err = _validate_gpt_pi_binding(pi_prov_eff, os.environ)
+            if not p_ok:
+                rc_pi = _emit_exec_exit(
+                    _emit_exec, run_id, o.role, o.model,
+                    final_status="error", reason="auth", proc_rc=None,
+                    error_subtype="untrusted_codex_gateway", will_retry=False,
+                    isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
+                )
+                print("Pi GPT 网关凭据绑定拦截：%s" % v2_mod.redact_secrets(p_err), file=sys.stderr)
+                sys.exit(rc_pi)
+            _pin_pi_config_env(runner_env, p_home)
+            if p_key:
+                runner_env["MMM_CODEX_API_KEY"] = p_key
         allowed_roots = [sub_cwd, exec_prompt_dir] if read_only else None
         if read_only and runner_kind == "pi":
             runner_env["MMM_RO_ROOTS"] = os.pathsep.join([sub_cwd, exec_prompt_dir])
@@ -8596,6 +10224,7 @@ def cmd_exec(a):
         lf = None
         ef = None
         proc = None
+        win_job = None
         proc_rc = None
         cleaned_ok = False
         spawn_emitted = False
@@ -8624,11 +10253,13 @@ def cmd_exec(a):
                         v2_mod.write_isolated_codex_home(codex_home, gw_eff)
                         exec_stdin_f = open(exec_prompt_copy, "rb")
                     if time.monotonic() >= overall_deadline:
-                        _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=None,
-                                   final_status="error", reason="timeout", error_subtype=None,
-                                   isolation_level=iso_level, isolation_verified=False, out=out, log=log, **retry_meta)
+                        rc_to2 = _emit_exec_exit(
+                            _emit_exec, run_id, o.role, o.model,
+                            final_status="error", reason="timeout", proc_rc=None, will_retry=False,
+                            isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
+                        )
                         exit_emitted = True
-                        sys.exit(5)
+                        sys.exit(rc_to2)
                     orca_sess.start(
                         run_id=run_id, role=o.role, model=o.model, source="standalone_exec",
                         block=None, family=fam, parent_pid=parent_pid,
@@ -8638,18 +10269,34 @@ def cmd_exec(a):
                     # Recheck deadline AFTER synchronous Orca startup and stage verified extensions immediately BEFORE Popen!
                     if time.monotonic() >= overall_deadline:
                         orca_sess.abort("timeout")
-                        _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=None,
-                                   final_status="error", reason="timeout", error_subtype=None,
-                                   isolation_level=iso_level, isolation_verified=False, out=out, log=log, **retry_meta)
+                        rc_to3 = _emit_exec_exit(
+                            _emit_exec, run_id, o.role, o.model,
+                            final_status="error", reason="timeout", proc_rc=None, will_retry=False,
+                            isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
+                        )
                         exit_emitted = True
-                        sys.exit(5)
+                        sys.exit(rc_to3)
                     if allow_search and exec_ext_dir:
                         _se, _st, ext_stage_pins = _stage_grok_search_extensions(exec_ext_dir, sub_cwd)
                         ext_dir_created = True
-                    proc = subprocess.Popen(_normalize_exec_argv(cmd, env=runner_env), cwd=sub_cwd, env=runner_env,
+                    exec_argv = (cmd if runner_kind == "codex" else _normalize_exec_argv(cmd, env=runner_env))
+                    proc = subprocess.Popen(exec_argv, cwd=sub_cwd, env=runner_env,
                                             stdin=(exec_stdin_f if exec_stdin_f is not None else subprocess.DEVNULL),
                                             stdout=lf, stderr=ef, start_new_session=True)
+                    proc._mmm_tracked_pids = {}
+                    if _IS_WIN:
+                        proc._mmm_win_job_assigned = False
+                        win_job = _WinJobObject()
+                        if win_job.handle and win_job.assign(proc):
+                            proc._mmm_win_job = win_job
+                            proc._mmm_win_job_assigned = True
+                        else:
+                            if proc.poll() is None:
+                                print("[警告] Win32 Job Object 绑定失败（PID=%d），将退回完整 Toolhelp32 + 创建时间进程树校验" % proc.pid, file=sys.stderr)
+                            win_job.close()
+                            win_job = None
                     child_ct = orca_mod._pid_create_time(proc.pid)
+                    proc._mmm_child_ct = child_ct
                     _emit_exec("spawn", run_id=run_id, role=o.role, model=o.model, family=fam,
                                isolation_level=iso_level, cwd=sub_cwd, out=out, log=log,
                                pgid=proc.pid, pgid_create_time=child_ct,
@@ -8659,7 +10306,9 @@ def cmd_exec(a):
                         rem_wait = overall_deadline - time.monotonic()
                         if rem_wait <= 0.0:
                             why = "timeout"
-                            kill_group(proc.pid, use_project_cfg=False); break
+                            if not (win_job is not None and win_job.handle and win_job.terminate_and_verify()):
+                                kill_group(proc.pid, use_project_cfg=False, expected_create_time=getattr(proc, "_mmm_child_ct", None), tracked_pids=getattr(proc, "_mmm_tracked_pids", None))
+                            break
                         try:
                             proc.wait(timeout=min(0.5, max(0.01, rem_wait)))
                             break
@@ -8677,7 +10326,9 @@ def cmd_exec(a):
                         elif (now_t - wd_state.last_substantive_ts) > o.idle * 60:
                             why = "no_progress"
                         if why:
-                            kill_group(proc.pid, use_project_cfg=False); break
+                            if not (win_job is not None and win_job.handle and win_job.terminate_and_verify()):
+                                kill_group(proc.pid, use_project_cfg=False, expected_create_time=getattr(proc, "_mmm_child_ct", None), tracked_pids=getattr(proc, "_mmm_tracked_pids", None))
+                            break
                     try:
                         proc_rc = proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
@@ -8699,18 +10350,27 @@ def cmd_exec(a):
                                     try: orca_sess.abort("terminate_failed")
                                     except Exception: pass
                                     if spawn_emitted and not exit_emitted:
-                                        _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=None,
-                                                   final_status="error", reason="terminate_failed", error_subtype="runner_still_alive",
-                                                   isolation_level=iso_level, isolation_verified=False, out=out, log=log, **retry_meta)
+                                        _emit_exec_exit(
+                                            _emit_exec, run_id, o.role, o.model,
+                                            final_status="error", reason="terminate_failed", proc_rc=None,
+                                            error_subtype="runner_still_alive", will_retry=False,
+                                            isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
+                                        )
                                         exit_emitted = True
                                 else:
                                     orca_sess.abort("interrupted")
                                     if spawn_emitted and not exit_emitted:
-                                        _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=None,
-                                                   final_status="error", reason="interrupted", error_subtype=None,
-                                                   isolation_level=iso_level, isolation_verified=False, out=out, log=log, **retry_meta)
+                                        _emit_exec_exit(
+                                            _emit_exec, run_id, o.role, o.model,
+                                            final_status="error", reason="interrupted", proc_rc=None,
+                                            will_retry=False, isolation_level=iso_level, isolation_verified=False,
+                                            out=out, log=log, extra=retry_meta,
+                                        )
                                         exit_emitted = True
                         finally:
+                            if win_job is not None:
+                                win_job.close()
+                                win_job = None
                             if lf is not None:
                                 try: lf.close()
                                 except OSError: pass
@@ -8820,15 +10480,15 @@ def cmd_exec(a):
                     if (not will_retry) and why != "boundary_violation" and out_bytes:
                         _publish_exec_out_safely(out_bytes, out, exec_out_dir, run_tag)
 
-                    _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=proc_rc,
-                               final_status=final_status, reason=why or "normal", error_subtype=error_subtype,
-                               isolation_level=iso_level, isolation_verified=isolation_verified,
-                               out=out, log=log, **retry_meta)
-                    exit_emitted = True
-                    exit_map = {None: 0 if final_status == "ok" else 1, "empty_output": 1, "quota": 4, "timeout": 5,
-                                "no_progress": 6, "thinking_runaway": 6, "auth": 7, "network": 8, "boundary_violation": 9}
-                    cli_rc = exit_map.get(why, 1)
+                    cli_rc = _emit_exec_exit(
+                        _emit_exec, run_id, o.role, o.model,
+                        final_status=final_status, reason=(why or "normal"), proc_rc=proc_rc,
+                        error_subtype=error_subtype, will_retry=bool(will_retry),
+                        isolation_level=iso_level, isolation_verified=isolation_verified,
+                        out=out, log=log, extra=retry_meta,
+                    )
                     last_cli_rc = cli_rc
+                    exit_emitted = True
                     orca_sess.finish(
                         proc_rc=proc_rc, cli_rc=cli_rc, final_status=final_status,
                         reason=why or "normal", review_verdict=None,
@@ -8839,23 +10499,28 @@ def cmd_exec(a):
                     if spawn_emitted and not exit_emitted:
                         exc_info = sys.exc_info()[1]
                         try:
-                            _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=proc_rc,
-                                       final_status="error", reason="internal_error",
-                                       error_subtype=(type(exc_info).__name__ if exc_info is not None else "post_exit_failure"),
-                                       isolation_level=iso_level, isolation_verified=False,
-                                       out=out, log=log, **retry_meta)
+                            _emit_exec_exit(
+                                _emit_exec, run_id, o.role, o.model,
+                                final_status="error", reason="internal_error", proc_rc=proc_rc,
+                                error_subtype=(type(exc_info).__name__ if exc_info is not None else "post_exit_failure"),
+                                will_retry=False, isolation_level=iso_level, isolation_verified=False,
+                                out=out, log=log, extra=retry_meta,
+                            )
                             exit_emitted = True
                         except Exception:
                             pass
         except _ProviderSlotTimeoutError as slot_exc:
             if codex_tmp_info is not None:
                 _cleanup_codex_private_temp(codex_tmp_info)
-            _emit_exec("exit", run_id=run_id, role=o.role, model=o.model, proc_rc=None,
-                       final_status="error", reason="network", error_subtype="concurrency_limit",
-                       isolation_level=iso_level, isolation_verified=False, out=out, log=log, **retry_meta)
+            rc_sl = _emit_exec_exit(
+                _emit_exec, run_id, o.role, o.model,
+                final_status="error", reason="network", proc_rc=None,
+                error_subtype="concurrency_limit", will_retry=False,
+                isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
+            )
             print("exec 并发槽位等待超时（%s）：%.1fs 内未能获得 %s 并发锁。" % (
                 slot_exc, slot_exc.waited_sec, fam), file=sys.stderr)
-            sys.exit(8)
+            sys.exit(rc_sl)
 
         if will_retry:
             print("[exec 只读自动退避 %d/%d] %s (%s) 命中瞬态错误（%s/%s），%.2fs 后重建守卫重试..." % (
@@ -8871,7 +10536,7 @@ def _parser_quota():
     p = argparse.ArgumentParser(prog="mmm-block quota", description="只读查看四家模型额度与号池明细（无需锁与 coordDir）")
     p.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 格式输出结构化结果")
     p.add_argument("--no-agy", action="store_true", help="跳过 agy /usage 查询，仅查 Codex 与 Grok 号池")
-    p.add_argument("--timeout", type=float, default=25.0, help="单通道查询超时秒数（默认 25）")
+    p.add_argument("--timeout", type=float, default=45.0, help="总查询超时秒数（默认 45，三通道并发共享单调截止时间）")
     return p
 
 
@@ -8916,7 +10581,7 @@ def main():
         chkname(pos_set[0])
         if pos_set[1] not in STATES:
             die("状态只能是 " + " / ".join(STATES))
-        with _coord_op_guard(exclusive=False):
+        with _coord_op_guard(exclusive=(pos_set[1] == "done")):
             need_lock()
             set_state(pos_set[0], pos_set[1], note_set); print("%s -> %s" % (pos_set[0], pos_set[1]))
     elif c == "get":

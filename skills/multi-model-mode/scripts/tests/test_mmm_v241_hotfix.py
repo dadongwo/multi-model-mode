@@ -602,13 +602,19 @@ class _Shared:
         for path in (self.repo, self.coord, root / "home", root / "hooks", root / "tmp",
                      root / "locks", root / "stubs"):
             path.mkdir()
+        pi_agent_dir = root / "home" / ".pi" / "agent"
+        pi_agent_dir.mkdir(parents=True, exist_ok=True)
+        (pi_agent_dir / "models.json").write_text(
+            json.dumps({"providers": {"test-offline": {"baseUrl": "http://localhost:60031/v1"}}}),
+            encoding="utf-8",
+        )
         system_keys = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE"}
         self.env = {k: v for k, v in os.environ.items() if k.upper() in system_keys}
         self.env.update(
             HOME=str(root / "home"), USERPROFILE=str(root / "home"),
             TMPDIR=str(root / "tmp"), TMP=str(root / "tmp"), TEMP=str(root / "tmp"),
             GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="file",
-            MMM_COORD_OWNER="test-coord", MMM_ORCA_UI="off", CI="1",
+            MMM_COORD_OWNER="test-coord", MMM_ORCA_UI="off", CI="1", MMM_TEST_MODE="1",
             MMM_PI_BIN=str(_launcher(root / "stubs", "pi", _PI_STUB)),
             MMM_CODEX_BIN=str(_launcher(root / "stubs", "codex", _CODEX_STUB)),
             MMM_CODEX_API_KEY="agt_codex_test123456", MMM_GPT_WRITER_RUNNER="codex",

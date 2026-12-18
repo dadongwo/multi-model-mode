@@ -207,16 +207,16 @@ def build_viewer_command(python_exe, viewer_script, watch_key):
     return '"%s" -I -X utf8 -u "%s" --watch-key %s' % (py, vs, wk)
 
 
-def _is_link_or_reparse(path):
+def _is_link_or_reparse(path, fail_closed=False):
     try:
-        if os.path.islink(path):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
             return True
         if _IS_WIN:
-            st = os.lstat(path)
-            if getattr(st, "st_reparse_tag", 0):
+            if getattr(st, "st_reparse_tag", 0) or (getattr(st, "st_file_attributes", 0) & 0x0400):
                 return True
     except OSError:
-        return False
+        return bool(fail_closed)
     return False
 
 
@@ -316,12 +316,84 @@ def _orca_runtime_likely_alive(env=None):
     return False
 
 
-def find_orca_bin(env=None):
-    """Locate trusted Orca CLI binary. Rejects relative/symlink MMM_ORCA_BIN.
+_ORCA_FORBIDDEN_SCRIPT_EXTS = frozenset({
+    ".cmd", ".bat", ".ps1", ".sh", ".bash", ".zsh", ".ksh", ".csh", ".fish",
+    ".vbs", ".js", ".mjs", ".cjs", ".py", ".pl", ".rb", ".php",
+})
+_ORCA_POSIX_NATIVE_MAGICS = (
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf",
+    b"\xbf\xba\xfe\xca",
+)
 
-    On Windows, automatic discovery only accepts files whose final extension is .exe;
-    explicit MMM_ORCA_BIN overrides pointing to .cmd/.bat are validated for shell
-    metacharacters on both binary path and arguments before execution.
+
+def _has_unsafe_link_or_reparse_ancestor(path):
+    """Fail-closed raw-path ancestor check using platform-native separators (POSIX: '/' only; Windows: '/' or '\\')."""
+    if not isinstance(path, str) or not path or not os.path.isabs(path):
+        return True
+    raw_segs = re.split(r"[\\/]+", path) if _IS_WIN else path.split("/")
+    if any(seg in (".", "..") for seg in raw_segs):
+        return True
+    if _IS_WIN:
+        drive, tail = os.path.splitdrive(path)
+        parts = [seg for seg in re.split(r"[\\/]+", tail) if seg]
+        cur = (drive + os.sep) if drive else os.sep
+    else:
+        parts = [seg for seg in path.split("/") if seg]
+        cur = "/"
+    prefixes = [cur]
+    for seg in parts:
+        cur = os.path.join(cur, seg)
+        prefixes.append(cur)
+    for pref in prefixes:
+        if _is_link_or_reparse(pref, fail_closed=True):
+            return True
+    return False
+
+
+def _is_valid_orca_cli_command_path(raw_cmd):
+    """Validate ORCA_CLI_COMMAND strictly as one absolute regular non-symlink native executable path."""
+    if not isinstance(raw_cmd, str) or not raw_cmd or raw_cmd != raw_cmd.strip():
+        return None
+    cand = raw_cmd
+    if not os.path.isabs(cand):
+        return None
+    if any(ch in _UNSAFE_CMD_CHARS or ch in _CMD_META_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cand):
+        return None
+    # Reject flag/argument-bearing strings (e.g. "C:\\...\\orca.exe --flag") and raw traversal/symlink ancestors
+    if _has_unsafe_link_or_reparse_ancestor(cand) or not os.path.isfile(cand):
+        return None
+    ext = os.path.splitext(cand)[1].lower()
+    if ext in _ORCA_FORBIDDEN_SCRIPT_EXTS:
+        return None
+    if _IS_WIN:
+        if ext != ".exe":
+            return None
+    else:
+        if not os.access(cand, os.X_OK):
+            return None
+        try:
+            with open(cand, "rb") as fh:
+                hdr = fh.read(4)
+            if len(hdr) != 4 or hdr not in _ORCA_POSIX_NATIVE_MAGICS:
+                return None
+        except OSError:
+            return None
+    return cand
+
+
+def find_orca_bin(env=None):
+    """Locate trusted Orca CLI binary. Rejects relative/symlink MMM_ORCA_BIN and unsafe ORCA_CLI_COMMAND.
+
+    Precedence: MMM_ORCA_BIN -> validated ORCA_CLI_COMMAND -> PATH -> known Windows install path.
+    On Windows, automatic discovery (and ORCA_CLI_COMMAND) only accepts files whose final extension is .exe;
+    explicit MMM_ORCA_BIN overrides pointing to .cmd/.bat are validated for shell metacharacters before execution.
     """
     e = os.environ if env is None else env
     override = e.get("MMM_ORCA_BIN")
@@ -332,6 +404,13 @@ def find_orca_bin(env=None):
         if _is_link_or_reparse(cand) or not os.path.isfile(cand):
             return None
         return cand
+    cli_cmd = e.get("ORCA_CLI_COMMAND")
+    if cli_cmd is not None and str(cli_cmd).strip():
+        valid_cli = _is_valid_orca_cli_command_path(str(cli_cmd))
+        if valid_cli:
+            return valid_cli
+        # Explicit unsafe/malformed ORCA_CLI_COMMAND fails closed rather than silently falling through to unrelated PATH binaries.
+        return None
     path_val = e.get("PATH")
     names = ("orca.exe",) if _IS_WIN else ("orca",)
     for name in names:
@@ -348,6 +427,16 @@ def find_orca_bin(env=None):
     return None
 
 
+def _is_explicit_ui_activation(cli_flag=None, env=None):
+    if cli_flag is True:
+        return True
+    if cli_flag is False:
+        return False
+    e = os.environ if env is None else env
+    raw = str(e.get("MMM_ORCA_UI") or "").strip().lower()
+    return raw in ("on", "1", "true", "yes")
+
+
 def resolve_ui_mode(cli_flag=None, env=None):
     """Resolve effective UI mode as strictly 'on' or 'off'."""
     e = os.environ if env is None else env
@@ -361,6 +450,9 @@ def resolve_ui_mode(cli_flag=None, env=None):
     if raw in ("off", "0", "false", "no"):
         return "off"
     if e.get("PYTEST_CURRENT_TEST"):
+        return "off"
+    test_mode = str(e.get("MMM_TEST_MODE") or "").strip().lower()
+    if test_mode and test_mode not in ("0", "false", "no", "off"):
         return "off"
     ci_val = str(e.get("CI") or "").strip().lower()
     if ci_val and ci_val not in ("0", "false", "no"):
@@ -675,14 +767,17 @@ def _kill_proc_tree(proc):
     try:
         pid = proc.pid
         if _IS_WIN and pid and pid > 1:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
-            )
+            sys32 = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32")
+            tk_exe = os.path.join(sys32, "taskkill.exe")
+            if os.path.isfile(tk_exe) and not _is_link_or_reparse(tk_exe, fail_closed=True):
+                subprocess.run(
+                    [tk_exe, "/F", "/T", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
         elif not _IS_WIN and pid and pid > 1:
             try:
                 os.killpg(os.getpgid(pid), signal.SIGKILL)
@@ -952,6 +1047,7 @@ class OrcaLiveSession:
         self._dry_run = bool(dry_run)
         self._orca_timeout = float(orca_timeout)
         self.watch_key = compute_watch_key(self.worktree_path)
+        self._explicit_mode = _is_explicit_ui_activation(cli_flag=cli_flag, env=self._env)
         self.mode = "off" if self._dry_run else resolve_ui_mode(cli_flag=cli_flag, env=self._env)
         self.enabled = (self.mode == "on")
 
@@ -1020,6 +1116,15 @@ class OrcaLiveSession:
             finally:
                 self._event_q.task_done()
 
+    def diagnostic_summary(self):
+        """Return concise single-line Orca connection / worktree-match / attention status."""
+        if self._orca_ok and self._matched_kind == "exact":
+            att_muted = str(self._env.get("MMM_ORCA_ATTENTION") or "").strip().lower() in _ATTENTION_OFF_VALUES
+            return "Orca: connected | worktree: exact | attention: %s" % ("muted" if att_muted else "enabled")
+        if self._matched_kind == "parent":
+            return "Orca: parent match | observation only | attention: disabled"
+        return "Orca: unmatched | observation skipped"
+
     def _rebind_watch_key(self, new_key, matched_path=None):
         if not new_key or not WATCH_KEY_RE.match(new_key):
             return False
@@ -1031,8 +1136,11 @@ class OrcaLiveSession:
                 self._closed = True
                 self._events_path = None
             return False
-        if new_key == self.watch_key:
-            return True
+        with self._events_mu:
+            if self._closed:
+                return False
+            if new_key == self.watch_key and self._events_path is not None:
+                return True
         new_wdir = _watch_dir(new_key, env=self._env, business_path=check_paths)
         if not new_wdir:
             return False
@@ -1067,12 +1175,9 @@ class OrcaLiveSession:
             self._started_at = time.time()
             ppid = int(parent_pid) if parent_pid is not None else os.getpid()
 
-            self._watch_dir = _watch_dir(self.watch_key, env=self._env, business_path=self._guard_paths)
-            if not self._watch_dir:
+            if private_ui_root(self._env, business_path=self._guard_paths) is None:
                 self._ready_event.set()
                 return False
-            self._events_path = os.path.join(self._watch_dir, "events.jsonl")
-            self._state_path = os.path.join(self._watch_dir, "state.json")
 
             rec = {
                 "event": "start",
@@ -1093,10 +1198,18 @@ class OrcaLiveSession:
             if title:
                 rec["title"] = _redact_sensitive(title, max_len=80)
             self._start_rec = rec
-            with self._events_mu:
-                if self._closed:
+
+            if self._explicit_mode:
+                self._watch_dir = _watch_dir(self.watch_key, env=self._env, business_path=self._guard_paths)
+                if not self._watch_dir:
+                    self._ready_event.set()
                     return False
-                _append_jsonl_safe(self._events_path, rec)
+                self._events_path = os.path.join(self._watch_dir, "events.jsonl")
+                self._state_path = os.path.join(self._watch_dir, "state.json")
+                with self._events_mu:
+                    if self._closed:
+                        return False
+                    _append_jsonl_safe(self._events_path, rec)
 
             self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
             self._writer_thread.start()
@@ -1319,20 +1432,22 @@ class OrcaLiveSession:
         """Atomically claim the single terminal event slot under _events_mu."""
         with self._events_mu:
             if self._finished or self._closed:
-                return None
+                return False, None
             self._finished = True
             self._closed = True
-            return self._events_path
+            return True, self._events_path
 
     def finish(self, proc_rc, cli_rc, final_status, reason="normal",
                review_verdict=None, isolation_verified=None, elapsed_sec=None):
         """Publish engine-verified final summary ONLY after formal exit audit is written."""
         if not self.enabled or self._dry_run or not self._run_id:
             return
-        ep = self._claim_terminal_state()
-        if ep is None:
+        claimed, ep = self._claim_terminal_state()
+        if not claimed:
             return
         self._stop_background_tasks()
+        if ep is None:
+            return
         try:
             now_t = time.time()
             elapsed = elapsed_sec if elapsed_sec is not None else (
@@ -1393,10 +1508,12 @@ class OrcaLiveSession:
         """Mark run interrupted and stop any in-flight UI background activity."""
         if not self.enabled or self._dry_run or not self._run_id:
             return
-        ep = self._claim_terminal_state()
-        if ep is None:
+        claimed, ep = self._claim_terminal_state()
+        if not claimed:
             return
         self._stop_background_tasks()
+        if ep is None:
+            return
         try:
             rec = {
                 "event": "aborted",
@@ -1462,6 +1579,12 @@ def sync_worktree_lifecycle(business_path, workspace_status=None, comment=None, 
 def emit_orphan_abort(business_path, run_id, role=None, model=None, block=None, reason="orphaned", env=None):
     """Best-effort fail-open reconciliation: append 'aborted' to an existing Orca Live-UI watch if run_id is open."""
     try:
+        e = os.environ if env is None else env
+        test_mode = str(e.get("MMM_TEST_MODE") or "").strip().lower()
+        if (test_mode and test_mode not in ("0", "false", "no", "off")) or e.get("PYTEST_CURRENT_TEST"):
+            return False
+        if resolve_ui_mode(cli_flag=None, env=e) != "on":
+            return False
         rid = str(run_id or "")
         if not SAFE_RUN_ID_RE.match(rid):
             return False

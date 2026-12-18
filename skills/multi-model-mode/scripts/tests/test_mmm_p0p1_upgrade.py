@@ -165,9 +165,9 @@ FAIL_OK = (
 )
 FAIL_BAD = "VERDICT: FAIL\nlooks wrong\n"
 ARBITRATION = (
-    "ARBITRATION: UPHOLD\n"
-    "The earlier FAIL finding at src/app.py:1 was independently re-checked and is confirmed, "
-    "the author must address it.\n"
+    "ARBITRATION: OVERTURN\n"
+    "The earlier FAIL finding at src/app.py:1 was independently re-checked and found to be a false positive; "
+    "overturning the disputed finding so this SHA may proceed.\n"
 )
 
 if mode == "pass":
