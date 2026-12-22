@@ -56,7 +56,7 @@ description: 用户的默认 Orca-First 多模型工程工作模式（v2.8.0，�
    - `test-writer` 自动注入边界前言、零写入退码 `10`；`commit`/`gate` 校验自 `base_sha` 起全部 `test_globs` 未冻结改动；块内补测必须走 `amend-tests` + `red-check --verify-red-on <旧SHA>` + `freeze-tests`，严禁私删冻结文件。
 5. **同 SHA 防洗白、结构化仲裁与进度感知熔断**：
    - 同 SHA 一旦出现 `VERDICT: FAIL`，禁止原地重跑洗白，须提交新 SHA 或经强隔离独立 `arbitrator` 明确裁定 `ARBITRATION: OVERTURN` 解锁；`REJECT`/`STOP`/`BLOCK`/`ESCALATE` 永久硬停且不可 `--override-round-cap`。
-   - 熔断阈值：**5 轮软提醒 / 同点停滞 2 轮或连挂 2 次 `gate` 交仲裁 / 不收敛 4 轮硬停 / 12 轮有效与 18 次裸提交安全硬顶**；瞬态错误（`2`/`4`/`7`/`8`/`10`）均零扣轮。
+   - 审修节奏与熔断：常规审修建议 **1～3 轮不收敛即请人拍板**（避免多模型互怼空烧额度）；脚本硬阈值：**5 轮软提醒 / 同点停滞 2 轮或连挂 2 次 `gate` 交仲裁 / 不收敛 4 轮硬停 / 12 轮有效与 18 次裸提交安全硬顶**；瞬态错误（`2`/`4`/`7`/`8`/`10`）均零扣轮。
 
 ---
 
@@ -68,7 +68,11 @@ description: 用户的默认 Orca-First 多模型工程工作模式（v2.8.0，�
 4. **Orca 实时透屏与非对称未读提醒（v2.8.0）**：
    - `MMM_ORCA_UI=auto` 在匹配工作树（`exact` 或 `parent`）时惰性创建脱敏 `MMM Live` 观察窗格；仅 `exact` 匹配发送 `--unread`，`parent` 保持纯只读观察（测试模式 `MMM_TEST_MODE=1` 零污染）；
    - 仅当正式块出现 **已核验盲审 `FAIL`**、**越界/写违规（码 `9`）**、**额度耗尽/限流（`reason=="quota"`）** 或 **独立隔离仲裁硬停（`REJECT`/`STOP`/`BLOCK`/`ESCALATE`）** 时，在既有 `worktree set` 上附带 `--unread`（`MMM_ORCA_ATTENTION=off` 可静音，绝不发 `--read`）。
-   - **Orca 原生协同边界**：在 Fast Lane（只读探索、多方案赛马、未接入 `mmm-block` 的原型/普通文件夹）可直接发挥 `orca orchestration`（`worker-start --keep-open` + `send --interrupt` 续跑/纠偏）、Checkpoints、内嵌浏览器 Design Mode / 批注、`ports` 巡检、`search` 检索与文件导航；进入 **Armored Normal / High 正式块**后，严禁绕过 `mmm-block` 改正式块代码或冒充 `review-pass`，上述工具仅限协调者按任务授权调用，严禁注入只读审查员白名单。
+   - **Orca 原生协同边界与高频提效套路（仅限 Fast Lane / 协调者按需调用，严禁绕过 `mmm-block` 改正式块或注入只读审查员白名单）**：
+     1. **孤岛 Worktree 同题赛马**：方案拿不准或做原型时，用 `orca orchestration worker-start --worktree new-child` 并行派 2～3 家各出一版，横评 diff 留优删劣（支持 `--keep-open` 续跑与 `send --interrupt` 中途纠偏）；
+     2. **浏览器 Design Mode + 圈选批注**：前端调样式/交互优先让用户在 Orca 内嵌浏览器圈选写批注，主会话直接读 `orca tab annotations` 带 DOM 上下文定向改码，减少文字盲猜与误改；
+     3. **长对话 Handoff + Checkpoints + 自动切号**：长会话快满或切思路前主动用 Orca **Handoff（移交活动任务）** 开新会话接力（正式块新会话首步跑 `mmm-block.cmd status` 秒接盘），探索改歪直接点 **Checkpoints** 回退，依赖 Orca 多账号自动切换（5 Codex + 3 Antigravity）零手动切号；
+     4. **定期清理旧 Worktree**：原型赛马挑出胜者或正式块合入收尾后，提醒并协助清理废弃孤岛 worktree，防止 Windows 磁盘膨胀（删前遵循安全禁令先确认无未合入改动）。
 
 ---
 

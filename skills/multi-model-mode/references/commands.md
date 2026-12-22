@@ -265,7 +265,7 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 & $MMM exec --role reviewer --model gpt-6.3-astra --cwd <目录> --prompt-file ... --out ... --no-orca-ui
 # 仅关闭异常未读红点提醒但保留实时透屏：
 # $env:MMM_ORCA_ATTENTION = "off"
-# Orca CLI 发现优先级：MMM_ORCA_BIN > 经绝对路径单文件原生可执行校验的 ORCA_CLI_COMMAND > PATH > 默认安装路径（工具链适配 Orca 1.4.317/318、agy 1.6.1、pi 1.11.0、codex 0.179.0、grok 1.0.116；全量离线回归测试共 462 条 = 432 + 30）
+# Orca CLI 发现优先级：MMM_ORCA_BIN > 经绝对路径单文件原生可执行校验的 ORCA_CLI_COMMAND > PATH > 默认安装路径（工具链适配 Orca 1.4.317/318、agy 1.6.1、pi 1.11.0、codex 0.179.0、grok 1.0.116；全量离线回归测试共 470 条）
 
 # 2) 首次接入仓库（先核对真实路径，经用户确认后再注册或开启外部工作树可见性）：
 & $ORCA repo list --json
@@ -276,17 +276,21 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 & $ORCA file open-changed --mode diff --worktree "<工作树选择器>" --json
 & $ORCA file open "src/app.py" --line 42 --worktree "<工作树选择器>" --json
 
-# 4) 查当前工作树开发服务器端口、读取用户在内嵌浏览器上画的批注、跨会话检索历史决策：
+# 4) 查当前工作树开发服务器端口、读取用户在内嵌浏览器 Design Mode 圈选的批注、跨会话检索历史决策：
 & $ORCA ports --worktree "<工作树选择器>" --json
+& $ORCA tab list --worktree "<工作树选择器>" --json
 & $ORCA tab annotations --page "<页面ID>" --worktree "<工作树选择器>" --json
 & $ORCA search "<关键词>" --path "<项目路径>" --sort newest --json
 
-# 5) Fast Lane 探索/原型/多方案赛马（严禁绕过 mmm-block 改正式块或冒充 review-pass；支持 --keep-open 续跑与中途 --interrupt 纠偏）：
+# 5) Fast Lane 探索/原型/孤岛 Worktree 同题多模型赛马（严禁绕过 mmm-block 改正式块或冒充 review-pass；--worktree new-child 隔离防覆盖，支持 --keep-open 续跑与 --interrupt 纠偏）：
 & $ORCA orchestration worker-start `
-  --spec "调研并对比两种方案的边界" --task-title "方案调研" `
-  --worktree current --agent codex --model gpt-6.3-astra --effort high --keep-open --json
+  --spec "给出方案 A 实现并自测" --task-title "方案赛马-Codex" `
+  --worktree new-child --agent codex --model gpt-6.3-astra --effort high --keep-open --json
 & $ORCA orchestration send `
   --to "dispatch:<dispatch_id>" --subject "补充约束" --body "优先验证兼容边界" --interrupt --json
+# 赛马挑出胜者或正式块合完后，先查看并经确认再清理已无用的孤岛 worktree（防 Windows 占盘）：
+& $ORCA worktree list --json
+# & $ORCA worktree rm --worktree "<已确认废弃的工作树选择器>" --json
 
 # 6) 按需安装 Orca 官方安卓/模拟器 Skill（先 --dry-run 预览，经用户确认后再安装）：
 # & $ORCA skills install --skill orca-emulator-android --dry-run
