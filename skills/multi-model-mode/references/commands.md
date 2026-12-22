@@ -280,10 +280,12 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 & $ORCA tab annotations --page "<页面ID>" --worktree "<工作树选择器>" --json
 & $ORCA search "<关键词>" --path "<项目路径>" --sort newest --json
 
-# 5) 开放调研 / 多模型赛马（通道 2，严禁冒充正式盲审凭据；不与 /swarm 重复派同一任务）：
+# 5) Fast Lane 探索/原型/多方案赛马（严禁绕过 mmm-block 改正式块或冒充 review-pass；支持 --keep-open 续跑与中途 --interrupt 纠偏）：
 & $ORCA orchestration worker-start `
   --spec "调研并对比两种方案的边界" --task-title "方案调研" `
-  --worktree current --agent codex --model gpt-6.3-astra --effort high --json
+  --worktree current --agent codex --model gpt-6.3-astra --effort high --keep-open --json
+& $ORCA orchestration send `
+  --to "dispatch:<dispatch_id>" --subject "补充约束" --body "优先验证兼容边界" --interrupt --json
 
 # 6) 按需安装 Orca 官方安卓/模拟器 Skill（先 --dry-run 预览，经用户确认后再安装）：
 # & $ORCA skills install --skill orca-emulator-android --dry-run

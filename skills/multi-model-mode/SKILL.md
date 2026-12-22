@@ -17,7 +17,7 @@ description: 用户的默认 Orca-First 多模型工程工作模式（v2.8.0，�
 
 | 风险档位 | 适用场景 | 执行链路与硬把关要求 |
 |---|---|---|
-| **Fast Lane（快车道）** | 问答、查文档、单文件文案/配置小改、纯只读调研 | 主模型直接完成并验证；需实时联网/X 调研时用 `mmm-block.cmd exec --role researcher --model grok-4.7`（`search=1` 只读沙箱）。 |
+| **Fast Lane（快车道）** | 问答、查文档、单文件小改、纯只读调研、未接入 `mmm-block` 的探索/原型/普通文件夹 | 主模型直干，或用 **Orca 原生 `orchestration` 派活/并行（`--keep-open` + `send --interrupt` 续跑纠偏）、Checkpoints 回退、内嵌浏览器 Design Mode** 提效；可选补跑 `mmm-block.cmd exec --role reviewer --model gpt-6.3-astra` 快速把关；实时联网/X 调研统一走 `mmm-block.cmd exec --role researcher --model grok-4.7`（`search=1` 只读沙箱）。 |
 | **Armored Normal（标准护甲）** | 常规新功能、跨文件重构、前后端联动、普通 Bug 排查 | `mmm-block` 建块（`--risk normal`）→ 异家先红写测冻结（或纯文档 `no-tdd`）→ 写手/直提交实现 → `gate` → 强隔离异家盲审 → `review-pass` → `finish`。 |
 | **Armored High（高风险护甲）** | 权限/隐私边界、删除数据/字段/测试、锁/事务/并发/网关语义 | `mmm-block` 建块（`--risk high`）→ 禁 `no-tdd` / 禁 `--self-review` / 禁同家写测 → 本块独占 `gate --full` → **GPT-first 双强隔离盲审** → `finish`。 |
 
@@ -68,7 +68,7 @@ description: 用户的默认 Orca-First 多模型工程工作模式（v2.8.0，�
 4. **Orca 实时透屏与非对称未读提醒（v2.8.0）**：
    - `MMM_ORCA_UI=auto` 在匹配工作树（`exact` 或 `parent`）时惰性创建脱敏 `MMM Live` 观察窗格；仅 `exact` 匹配发送 `--unread`，`parent` 保持纯只读观察（测试模式 `MMM_TEST_MODE=1` 零污染）；
    - 仅当正式块出现 **已核验盲审 `FAIL`**、**越界/写违规（码 `9`）**、**额度耗尽/限流（`reason=="quota"`）** 或 **独立隔离仲裁硬停（`REJECT`/`STOP`/`BLOCK`/`ESCALATE`）** 时，在既有 `worktree set` 上附带 `--unread`（`MMM_ORCA_ATTENTION=off` 可静音，绝不发 `--read`）。
-   - `orca orchestration` 仅用于只读探索/多方案赛马，严禁绕过 `mmm-block` 改正式块或冒充 `review-pass`；Orca 浏览器批注、端口巡检、后台桌面操控、历史检索与文件导航仅供协调者按任务授权调用，严禁注入只读审查员白名单。
+   - **Orca 原生协同边界**：在 Fast Lane（只读探索、多方案赛马、未接入 `mmm-block` 的原型/普通文件夹）可直接发挥 `orca orchestration`（`worker-start --keep-open` + `send --interrupt` 续跑/纠偏）、Checkpoints、内嵌浏览器 Design Mode / 批注、`ports` 巡检、`search` 检索与文件导航；进入 **Armored Normal / High 正式块**后，严禁绕过 `mmm-block` 改正式块代码或冒充 `review-pass`，上述工具仅限协调者按任务授权调用，严禁注入只读审查员白名单。
 
 ---
 

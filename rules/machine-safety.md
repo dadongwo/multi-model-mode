@@ -9,6 +9,6 @@ trigger: always_on
 3. **禁止越权外发或改系统环境**：未经用户明确批准，严禁执行 `git push`、修改 Git 远端、安装系统级软件或修改系统代理配置。
 4. **沟通说大白话**：向用户汇报时一律用大白话讲清楚「做了什么、结果怎样、下一步干嘛」，不堆砌内部黑话。
 5. **Orca-First 三档分流（v2.8.0）**：
-   - **Fast Lane（小事直干）**：普通问答、解释概念、单文件几行配置/文案微调直接完成验证；实时联网/X 调研统一走 `mmm-block.cmd exec --role researcher --model grok-4.7`。
+   - **Fast Lane（小事与探索直干）**：普通问答、单文件小改、纯调研及未接入 `mmm-block` 的原型/普通文件夹直接完成，可用 Orca 原生 `orchestration`（`--keep-open` / `send --interrupt`）、Checkpoints 与浏览器 Design Mode 提效（可选 `exec --role reviewer` 快审）；实时联网/X 调研统一走 `mmm-block.cmd exec --role researcher --model grok-4.7`。
    - **Armored Normal / High（正式工程必走 `multi-model-mode`）**：新功能开发、跨文件重构、权限/隐私/删除/并发高风险变更、前后端联动或棘手 Bug 排查，以 **Orca Antigravity Chat（`agy acp`）** 为唯一主控驾驶舱，先读 `~/.gemini/config/skills/multi-model-mode/SKILL.md`，由 `gemini-4-neon` 统筹并坚持 `mmm-block.cmd` 为唯一正式事务/冻结/隔离盲审/结构化仲裁/合入权威（上下文压缩后先跑 `mmm-block.cmd status`）。
    - **四家分工与熔断底线**：轻量盯盘/薄桥接用 `gemini-helium`（排除出高风险终审）；写测优先 `claude-sonnet-5-5`；后端主力 `gpt-6.2-sol`（原生 `codex` + 单快照网关凭据绑定）；高风险安全终审走 `pi + pi_ro_guard.ts` 强离线隔离 `gpt-6.3-astra` + `grok-4.7`（仅在受审计 Grok 熔断开启且无 GPT 写测史时允许 `gpt-6.2-sol --review-lens adversarial-security` 替补第二审）；严禁裸跑无隔离 `pi.cmd`、绕过 `mmm-block` 改正式块或单家包办测写审。
