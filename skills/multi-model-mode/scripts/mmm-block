@@ -371,6 +371,10 @@ def _detect_codex_bin(model=None, wire_model=None, env=None):
             primary = win_cand
     if primary is None and v2_mod.is_safe_codex_binary_path(_DEFAULT_CODEX_APP_BIN, env={}):
         primary = _DEFAULT_CODEX_APP_BIN
+    if primary is None:
+        npm_cands = _trusted_npm_codex_vendor_candidates(path_val)
+        if npm_cands:
+            primary = npm_cands[0]
 
     # Never probe versions at module import time (when model is None)
     if model is None:
@@ -5925,7 +5929,7 @@ def _validate_gpt_pi_binding(pi_prov, env):
     pi_url = _pi_provider_base_url(pi_prov, env=env)
     if not pi_url:
         return False, None, None, (
-            "缺少或无法读取 Pi GPT 供应商 %r 的 baseUrl（%s/models.json），拒绝在未验证目标网关前启动 Pi"
+            "缺少或无法读取 Pi GPT 供应商 %r 的 baseUrl（%s/models.json；若本机 pi 仅启用 Grok，GPT 请使用原生 codex / Orca，强隔离盲审请派 grok-4.7），拒绝在未验证目标网关前启动 Pi"
             % (pi_prov or "gpt", _pi_agent_config_dir(env=env))
         )
     d_ok, d_key, _d_src, _d_gw, d_err = v2_mod.resolve_codex_dispatch_credentials(
@@ -6218,7 +6222,7 @@ def cmd_run(a):
                         sys.exit(rc_gw)
                     if pre_codex_disp is None:
                         pre_codex_disp = v2_mod.resolve_codex_dispatch_credentials(MODELS_POLICY, env=os.environ)
-                    d_ok, codex_key, _codex_key_src, gw_eff, bind_err = pre_codex_disp
+                    d_ok, codex_key, codex_key_src, gw_eff, bind_err = pre_codex_disp
                     if not d_ok:
                         if snap_dir:
                             v2_mod.make_dir_writable_and_rmtree(snap_dir)
@@ -6232,7 +6236,12 @@ def cmd_run(a):
                         )
                         print("Codex 网关凭据绑定拦截：%s" % v2_mod.redact_secrets(bind_err), file=sys.stderr)
                         sys.exit(rc_bd)
-                    if not codex_key:
+                    is_native_oauth = (
+                        codex_key_src == "codex_native_oauth"
+                        and isinstance(gw_eff, dict)
+                        and gw_eff.get("auth_mode") == "native_oauth"
+                    )
+                    if not codex_key and not is_native_oauth:
                         if snap_dir:
                             v2_mod.make_dir_writable_and_rmtree(snap_dir)
                         rc_mk = _emit_run_exit(
@@ -6243,7 +6252,7 @@ def cmd_run(a):
                             frozen_digest=f_digest, worktree_changed=False,
                             log=log, stderr_log=err_log, out=out, head_sha=attempt_pre_head, extra=retry_meta,
                         )
-                        print("未检测到 Cockpit Tools Codex API 密钥！请确认 ~/.codex/auth.json、~/.codex/config.toml（experimental_bearer_token）包含有效的 Cockpit Tools 密钥或设置环境变量 MMM_CODEX_API_KEY（不消耗修复轮次）。", file=sys.stderr)
+                        print("未检测到可用的 Codex 凭据！请登录原生 Codex OAuth（~/.codex/auth.json），或在 ~/.codex/config.toml / 环境变量 MMM_CODEX_API_KEY 配置有效网关密钥（不消耗修复轮次）。", file=sys.stderr)
                         sys.exit(rc_mk)
                     # Resolve & version-probe Codex binary ONLY AFTER gateway + credential authorization succeeds!
                     codex_bin_eff = _detect_codex_bin(model=o.model, wire_model=codex_wire_model, env=os.environ)
@@ -6279,7 +6288,8 @@ def cmd_run(a):
                         print(ver_err, file=sys.stderr)
                         sys.exit(rc_vr)
                     runner_env["CODEX_HOME"] = codex_home
-                    runner_env[gw_eff["env_key"]] = codex_key
+                    if not is_native_oauth:
+                        runner_env[gw_eff["env_key"]] = codex_key
                     if not read_only:
                         codex_tmp_info = _prepare_codex_private_temp(wt, run_tag, runner_env)
                 elif runner_kind == "pi" and fam == "gpt":
@@ -10994,7 +11004,7 @@ def cmd_exec(a):
                 sys.exit(rc_gw)
             if pre_exec_codex_disp is None:
                 pre_exec_codex_disp = v2_mod.resolve_codex_dispatch_credentials(MODELS_POLICY, env=os.environ)
-            d_ok, codex_key, _codex_key_src, gw_eff, bind_err = pre_exec_codex_disp
+            d_ok, codex_key, codex_key_src, gw_eff, bind_err = pre_exec_codex_disp
             if not d_ok:
                 rc_bd = _emit_exec_exit(
                     _emit_exec, run_id, o.role, o.model,
@@ -11004,14 +11014,19 @@ def cmd_exec(a):
                 )
                 print("Codex 网关凭据绑定拦截：%s" % v2_mod.redact_secrets(bind_err), file=sys.stderr)
                 sys.exit(rc_bd)
-            if not codex_key:
+            is_native_oauth = (
+                codex_key_src == "codex_native_oauth"
+                and isinstance(gw_eff, dict)
+                and gw_eff.get("auth_mode") == "native_oauth"
+            )
+            if not codex_key and not is_native_oauth:
                 rc_mk = _emit_exec_exit(
                     _emit_exec, run_id, o.role, o.model,
                     final_status="error", reason="auth", proc_rc=None,
                     error_subtype="missing_api_key", will_retry=False,
                     isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
                 )
-                print("未检测到 Cockpit Tools Codex API 密钥！请确认 ~/.codex/auth.json、~/.codex/config.toml（experimental_bearer_token）包含有效的 Cockpit Tools 密钥或设置环境变量 MMM_CODEX_API_KEY。", file=sys.stderr)
+                print("未检测到可用的 Codex 凭据！请登录原生 Codex OAuth（~/.codex/auth.json），或在 ~/.codex/config.toml / 环境变量 MMM_CODEX_API_KEY 配置有效网关密钥。", file=sys.stderr)
                 sys.exit(rc_mk)
             # Resolve & version-probe Codex binary ONLY AFTER gateway + credential authorization succeeds!
             codex_bin_eff = _detect_codex_bin(model=o.model, wire_model=codex_wire_model, env=os.environ)
@@ -11037,7 +11052,8 @@ def cmd_exec(a):
                 print(ver_err, file=sys.stderr)
                 sys.exit(rc_vr)
             runner_env["CODEX_HOME"] = codex_home
-            runner_env[gw_eff["env_key"]] = codex_key
+            if not is_native_oauth:
+                runner_env[gw_eff["env_key"]] = codex_key
         elif runner_kind == "pi" and fam == "gpt":
             p_ok, p_key, p_home, p_err = _validate_gpt_pi_binding(pi_prov_eff, os.environ)
             if not p_ok:

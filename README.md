@@ -36,7 +36,7 @@ multi-model-mode/
 │       │   ├── mmm_retire.py       # 测试退役 / XPASS 核验模块
 │       │   ├── pi_ro_guard.ts      # Pi 前置只读路径 / 联接点 / 工具守卫扩展
 │       │   ├── hooks/              # Git 守卫钩子（mmm-hook / reference-transaction）
-│       │   └── tests/              # 462 条标准库离线回归测试（12 个测试套件）
+│       │   └── tests/              # 470 条标准库离线回归测试（13 个测试套件）
 │       │       ├── test_mmm_block.py
 │       │       ├── test_mmm_orca_and_exec.py
 │       │       ├── test_mmm_p0p1_upgrade.py
@@ -48,7 +48,8 @@ multi-model-mode/
 │       │       ├── test_mmm_v25_models_and_researcher.py
 │       │       ├── test_mmm_v26_orca_attention.py
 │       │       ├── test_mmm_v27_hardening.py
-│       │       └── test_mmm_v28_upgrade.py
+│       │       ├── test_mmm_v28_upgrade.py
+│       │       └── test_mmm_native_codex_oauth.py
 │       └── templates/              # BRIEF / HANDOFF / project.json 模板
 ├── rules/
 │   └── machine-safety.md           # 全局常驻安全禁令与任务分流规则（安装到 ~/.gemini/config/rules/machine-safety.md）
@@ -66,7 +67,7 @@ multi-model-mode/
 # 1. 安装到本机 Antigravity 目录（自动先备份旧版到 ~/Backups/，并同步安装 Git 守卫钩子）
 .\sync.ps1 install
 
-# 2. 运行全量 462 条标准库离线回归测试（自动隔离临时 MMM_ORCA_UI_DIR 与 MMM_TEST_MODE=1，零污染本机 Orca watches）
+# 2. 运行全量 470 条标准库离线回归测试（自动隔离临时 MMM_ORCA_UI_DIR 与 MMM_TEST_MODE=1，零污染本机 Orca watches）
 .\sync.ps1 test
 
 # 3. 本机调优 Skill 或规则后，反向拉回本仓库准备提交（自动做隐私/密钥扫描）
@@ -112,7 +113,7 @@ $env:MMM_COORD_OWNER = "main-coord"
 - **Node.js 22+**（运行 `pi_ro_guard.ts` 与相关测试）
 - 可选运行器：
   - `agy`（Gemini / Claude）
-  - `codex` + Cockpit Tools 本地网关（GPT 写手，默认自动复用 `~/.codex/auth.json` 中的 `agt_codex_*` 密钥）
+  - `codex`（自动支持 **Orca 原生 Codex OAuth** 与 Cockpit Tools 本地网关双模式）
   - `pi`（GPT 只读审查 / Grok 写测与盲审，支持 `MMM_PI_GPT_PROVIDER` / `MMM_PI_GROK_PROVIDER` 自定义 provider）
   - Orca Desktop（可选，运行中自动开启实时透屏看板）
 

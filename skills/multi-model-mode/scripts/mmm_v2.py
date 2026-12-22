@@ -154,9 +154,10 @@ AUTH_ERR_RE = re.compile(
 SECRET_REDACT_RE = re.compile(
     r"(?:agt_codex_[A-Za-z0-9._-]{4,}|adm_sc_[A-Za-z0-9._-]{4,}|sk-[A-Za-z0-9._-]{6,}|"
     r"\bBearer\s+[A-Za-z0-9._\-]{8,}|"
-    r"(?:\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\s*[:=]\s*)\S+)",
+    r"(?:\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|password|passwd)\s*[:=]\s*)\S+)",
     re.I,
 )
+_JWT_REDACT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
 CODEX_BENIGN_META_RE = re.compile(r"Model metadata for\s+`?[^`\n]+`?\s+not found", re.I)
 CODEX_ALLOWED_SANDBOXES = frozenset({"workspace-write", "read-only"})
 CODEX_DEFAULT_GATEWAY = {
@@ -391,13 +392,14 @@ def default_think_minutes(policy, role):
 
 
 def redact_secrets(text):
-    """Strip Cockpit (agt_codex_*), OpenAI (sk-*), Bearer, and key=value secrets from text."""
+    """Strip Cockpit (agt_codex_*), OpenAI (sk-*), JWT, Bearer, and key=value secrets from text."""
     if text is None:
         return ""
     s = str(text)
     if not s:
         return ""
-    return SECRET_REDACT_RE.sub("[REDACTED]", s)
+    s = SECRET_REDACT_RE.sub("[REDACTED]", s)
+    return _JWT_REDACT_RE.sub("[REDACTED]", s)
 
 
 def resolve_runner_kind(policy, family, role, env=None):
@@ -650,6 +652,45 @@ def _is_valid_codex_bearer_token(val):
     return bool(suffix) and not any(ch.isspace() for ch in suffix)
 
 
+def _is_valid_codex_native_oauth_auth(data):
+    """Return True iff ~/.codex/auth.json dict contains valid official Codex ChatGPT OAuth credentials."""
+    if not isinstance(data, dict):
+        return False
+    if _is_valid_codex_bearer_token(data.get("OPENAI_API_KEY")):
+        return False
+    mode = str(data.get("auth_mode") or "").strip().lower()
+    if mode != "chatgpt":
+        return False
+    toks = data.get("tokens")
+    if not isinstance(toks, dict):
+        return False
+    for key in ("access_token", "refresh_token"):
+        val = toks.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    return False
+
+
+def has_codex_native_oauth_auth(env=None, auth_json_path=None):
+    """Return (is_valid, auth_path_or_none) for official native Codex OAuth auth.json (rejects symlinks)."""
+    cand = auth_json_path
+    if cand is None:
+        home_dir = resolve_user_home_dir(env=env)
+        if not home_dir:
+            return False, None
+        cand = os.path.join(home_dir, ".codex", "auth.json")
+    if not cand or not _is_regular_non_link_file(cand):
+        return False, None
+    try:
+        with open(cand, encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+        if _is_valid_codex_native_oauth_auth(data):
+            return True, cand
+    except Exception:
+        pass
+    return False, None
+
+
 def _is_regular_non_link_file(path):
     """Fail-closed regular file check rejecting symlinks, reparse points, and link ancestors."""
     if not isinstance(path, str) or not path or not os.path.isabs(path) or _has_ambiguous_dot_segments(path):
@@ -771,14 +812,16 @@ def _parse_toml_section_header(sec_raw):
     return tuple(segs) if segs else None
 
 
-def _parse_toml_minimal_codex_provider_detail(text):
-    """Strict minimal TOML parser for Python 3.10 extracting selected model_provider, base_url, and experimental_bearer_token.
+def _parse_toml_minimal_codex_state(text):
+    """Strict minimal TOML parser for Python 3.10 returning (state, provider_info_or_none).
 
-    Rejects duplicate model_provider, duplicate canonical provider sections, duplicate keys in a provider section,
-    malformed headers, multiline strings, and unsupported escape sequences.
+    state is one of:
+      - 'error': malformed/duplicate TOML or custom provider missing base_url
+      - 'native_oauth': valid TOML with model_provider unset or 'openai' (no custom base_url override)
+      - 'provider': valid TOML selecting a custom provider with base_url
     """
     if not isinstance(text, str):
-        return None
+        return "error", None
     selected = None
     seen_model_provider = False
     in_section_tuple = None
@@ -792,17 +835,17 @@ def _parse_toml_minimal_codex_provider_detail(text):
             continue
         if line.startswith("["):
             if line.startswith("[[") or not line.endswith("]"):
-                return None
+                return "error", None
             sec_raw = line[1:-1].strip()
             if not sec_raw or "[" in sec_raw or "]" in sec_raw:
-                return None
+                return "error", None
             sec_tuple = _parse_toml_section_header(sec_raw)
             if sec_tuple is None:
-                return None
+                return "error", None
             if sec_tuple in seen_sections:
-                return None
+                return "error", None
             if sec_tuple[0] == "model_providers" and len(sec_tuple) != 2:
-                return None
+                return "error", None
             seen_sections.add(sec_tuple)
             in_section_tuple = sec_tuple
             section_keys[sec_tuple] = set()
@@ -810,60 +853,69 @@ def _parse_toml_minimal_codex_provider_detail(text):
         m = kv_re.match(line)
         if not m:
             if in_section_tuple is None or (in_section_tuple and in_section_tuple[0] == "model_providers"):
-                return None
+                return "error", None
             continue
         k = m.group(1)
         val_raw = m.group(2).strip()
         if val_raw.startswith('"""') or val_raw.startswith("'''"):
-            return None
+            return "error", None
         if in_section_tuple is None:
             if k == "model_provider":
                 if seen_model_provider:
-                    return None
+                    return "error", None
                 seen_model_provider = True
                 if len(val_raw) >= 2 and val_raw[0] == '"' and val_raw[-1] == '"':
                     v = _unescape_toml_basic_string(val_raw[1:-1])
                     if v is None:
-                        return None
+                        return "error", None
                 elif len(val_raw) >= 2 and val_raw[0] == "'" and val_raw[-1] == "'":
                     if "'" in val_raw[1:-1]:
-                        return None
+                        return "error", None
                     v = val_raw[1:-1]
                 else:
-                    return None
+                    return "error", None
                 selected = v.strip()
         elif len(in_section_tuple) == 2 and in_section_tuple[0] == "model_providers":
             if k in section_keys[in_section_tuple]:
-                return None
+                return "error", None
             section_keys[in_section_tuple].add(k)
             if k in ("base_url", "experimental_bearer_token"):
                 if len(val_raw) >= 2 and val_raw[0] == '"' and val_raw[-1] == '"':
                     v = _unescape_toml_basic_string(val_raw[1:-1])
                     if v is None:
-                        return None
+                        return "error", None
                 elif len(val_raw) >= 2 and val_raw[0] == "'" and val_raw[-1] == "'":
                     if "'" in val_raw[1:-1]:
-                        return None
+                        return "error", None
                     v = val_raw[1:-1]
                 else:
-                    return None
+                    return "error", None
                 pid = in_section_tuple[1]
                 if not pid or "." in pid:
-                    return None
+                    return "error", None
                 providers.setdefault(pid, {})[k] = v
-    if not selected or selected not in providers:
-        return None
-    pobj = providers[selected]
-    base_url = pobj.get("base_url")
-    if not isinstance(base_url, str) or not base_url:
-        return None
-    raw_tok = pobj.get("experimental_bearer_token")
-    tok = raw_tok if _is_valid_codex_bearer_token(raw_tok) else None
-    return {
-        "provider": selected,
-        "base_url": base_url,
-        "experimental_bearer_token": tok,
-    }
+    if not selected:
+        return "native_oauth", None
+    pobj = providers.get(selected)
+    if isinstance(pobj, dict):
+        base_url = pobj.get("base_url")
+        if isinstance(base_url, str) and base_url:
+            raw_tok = pobj.get("experimental_bearer_token")
+            tok = raw_tok if _is_valid_codex_bearer_token(raw_tok) else None
+            return "provider", {
+                "provider": selected,
+                "base_url": base_url,
+                "experimental_bearer_token": tok,
+            }
+    if selected == "openai":
+        return "native_oauth", None
+    return "error", None
+
+
+def _parse_toml_minimal_codex_provider_detail(text):
+    """Strict minimal TOML parser for Python 3.10 extracting selected model_provider, base_url, and experimental_bearer_token."""
+    st, info = _parse_toml_minimal_codex_state(text)
+    return info if st == "provider" else None
 
 
 def _parse_toml_minimal_codex_provider(text):
@@ -874,47 +926,59 @@ def _parse_toml_minimal_codex_provider(text):
     return None, None
 
 
-def _read_codex_config_toml_provider_snapshot(env=None, codex_config_path=None):
-    """Read a single immutable provider snapshot (provider, base_url, experimental_bearer_token, canonical_destination)
-    from ~/.codex/config.toml (never combining across tables and never falling back after tomllib parse errors)."""
+def _inspect_codex_config_toml_once(env=None, codex_config_path=None):
+    """Read ~/.codex/config.toml AT MOST ONCE and return (provider_snap_or_none, native_oauth_eligible_bool).
+
+    Fail-closed: corrupt/unreadable/symlinked config.toml or custom providers without base_url return (None, False).
+    Missing config.toml or valid TOML with model_provider unset/'openai' (no custom base_url) return (None, True).
+    """
     candidate = codex_config_path
     if candidate is None:
         home_dir = resolve_user_home_dir(env=env)
         if not home_dir:
-            return None
+            return None, False
         candidate = os.path.join(home_dir, ".codex", "config.toml")
+    if not candidate or not os.path.isabs(candidate) or _has_ambiguous_dot_segments(candidate):
+        return None, False
+    if not os.path.lexists(candidate):
+        return None, True
     if not _is_regular_non_link_file(candidate):
-        return None
+        return None, False
     try:
         with open(candidate, encoding="utf-8", errors="strict") as fh:
             raw = fh.read()
     except Exception:
-        return None
+        return None, False
+    info = None
     if _tomllib is not None:
         try:
             data = _tomllib.loads(raw)
         except Exception:
-            return None
+            return None, False
         if not isinstance(data, dict):
-            return None
+            return None, False
         sel = data.get("model_provider")
         provs = data.get("model_providers")
-        if not (isinstance(sel, str) and sel.strip() and isinstance(provs, dict)):
-            return None
+        if sel is None or (isinstance(sel, str) and not sel.strip()):
+            return None, True
+        if not isinstance(sel, str):
+            return None, False
         sel_id = sel.strip()
-        pobj = provs.get(sel_id)
-        if not isinstance(pobj, dict):
-            return None
-        base_url = pobj.get("base_url")
-        if not isinstance(base_url, str) or not base_url:
-            return None
-        raw_tok = pobj.get("experimental_bearer_token")
-        tok = raw_tok if _is_valid_codex_bearer_token(raw_tok) else None
-        info = {"provider": sel_id, "base_url": base_url, "experimental_bearer_token": tok}
+        pobj = provs.get(sel_id) if isinstance(provs, dict) else None
+        if isinstance(pobj, dict):
+            base_url = pobj.get("base_url")
+            if isinstance(base_url, str) and base_url:
+                raw_tok = pobj.get("experimental_bearer_token")
+                tok = raw_tok if _is_valid_codex_bearer_token(raw_tok) else None
+                info = {"provider": sel_id, "base_url": base_url, "experimental_bearer_token": tok}
+        if info is None:
+            return (None, True) if sel_id == "openai" else (None, False)
     else:
-        info = _parse_toml_minimal_codex_provider_detail(raw)
-        if not info:
-            return None
+        st, info = _parse_toml_minimal_codex_state(raw)
+        if st == "native_oauth":
+            return None, True
+        if st != "provider" or not info:
+            return None, False
     env_src = os.environ if env is None else env
     try:
         url_info = validate_codex_gateway_url(info["base_url"], env=env_src)
@@ -923,7 +987,14 @@ def _read_codex_config_toml_provider_snapshot(env=None, codex_config_path=None):
     except ValueError:
         info["canonical_destination"] = None
         info["host_trust"] = "invalid"
-    return info
+    return info, False
+
+
+def _read_codex_config_toml_provider_snapshot(env=None, codex_config_path=None):
+    """Read a single immutable provider snapshot (provider, base_url, experimental_bearer_token, canonical_destination)
+    from ~/.codex/config.toml (never combining across tables and never falling back after tomllib parse errors)."""
+    snap, _oauth_ok = _inspect_codex_config_toml_once(env=env, codex_config_path=codex_config_path)
+    return snap
 
 
 def _read_codex_config_toml_base_url(env=None, codex_config_path=None):
@@ -1245,13 +1316,63 @@ def _toml_str(val):
 
 
 def write_isolated_codex_home(codex_home_dir, gateway_cfg):
-    """Write minimal isolated CODEX_HOME/config.toml using env_key indirection (never literal secrets)."""
+    """Write minimal isolated CODEX_HOME/config.toml (either gateway env_key indirection or native official OAuth)."""
     os.makedirs(codex_home_dir, exist_ok=True)
     if os.name != "nt":
         try:
             os.chmod(codex_home_dir, 0o700)
         except OSError:
             pass
+    if isinstance(gateway_cfg, dict) and gateway_cfg.get("auth_mode") == "native_oauth":
+        oauth_src = gateway_cfg.get("oauth_auth_path")
+        if not oauth_src or not _is_regular_non_link_file(oauth_src):
+            raise ValueError("Refused missing or unsafe native Codex OAuth auth.json path")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        src_fd = os.open(oauth_src, flags)
+        try:
+            st_fd = os.fstat(src_fd)
+            if not stat.S_ISREG(st_fd.st_mode):
+                raise ValueError("Native Codex OAuth auth.json is not a regular file")
+            with os.fdopen(src_fd, "rb") as sfh:
+                src_fd = -1
+                auth_raw = sfh.read()
+        finally:
+            if src_fd >= 0:
+                try:
+                    os.close(src_fd)
+                except OSError:
+                    pass
+        lines = [
+            'model_provider = "openai"',
+            'approval_policy = "never"',
+            "",
+            "[windows]",
+            'sandbox = "unelevated"',
+            "",
+        ]
+        cfg_path = os.path.join(codex_home_dir, "config.toml")
+        with open(cfg_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(lines))
+        dst_auth = os.path.join(codex_home_dir, "auth.json")
+        wflags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        dst_fd = os.open(dst_auth, wflags, 0o600)
+        try:
+            with os.fdopen(dst_fd, "wb") as dfh:
+                dst_fd = -1
+                dfh.write(auth_raw)
+        finally:
+            if dst_fd >= 0:
+                try:
+                    os.close(dst_fd)
+                except OSError:
+                    pass
+        if os.name != "nt":
+            try:
+                os.chmod(dst_auth, 0o600)
+            except OSError:
+                pass
+        return cfg_path
+
     pid = str(gateway_cfg.get("provider_id") or "cockpit").strip()
     if not re.match(r"^[A-Za-z0-9_-]+$", pid):
         raise ValueError("Invalid Codex provider_id: %r" % (pid,))
@@ -1322,10 +1443,11 @@ def resolve_codex_dispatch_credentials(policy, env=None, auth_json_path=None, co
     """Single-snapshot TOCTOU-safe gateway + credential resolution and binding check per dispatch attempt.
 
     Reads ~/.codex/config.toml AT MOST ONCE and returns (ok, key, key_source, gateway_cfg, error_msg).
+    Supports both Cockpit/gateway API keys and official native Codex OAuth (when no gateway override is active).
     Never places raw tokens inside gateway_cfg or error_msg.
     """
     env_src = os.environ if env is None else env
-    toml_snap = _read_codex_config_toml_provider_snapshot(env=env, codex_config_path=codex_config_path)
+    toml_snap, native_oauth_eligible = _inspect_codex_config_toml_once(env=env, codex_config_path=codex_config_path)
     if override_base_url is not None:
         try:
             url_info = validate_codex_gateway_url(override_base_url, env=env_src)
@@ -1345,9 +1467,10 @@ def resolve_codex_dispatch_credentials(policy, env=None, auth_json_path=None, co
         except ValueError as exc:
             return False, None, None, None, str(exc)
 
-    # Resolve key using the ALREADY-CAPTURED toml_snap (zero second TOML read!)
+    # Resolve key (and check native OAuth auth.json in the same single pass) using ALREADY-CAPTURED toml_snap!
     key = None
     key_src = None
+    native_oauth_auth_path = None
     primary = str(env_src.get("MMM_CODEX_API_KEY") or "").strip()
     if primary:
         key, key_src = primary, "env:MMM_CODEX_API_KEY"
@@ -1365,8 +1488,11 @@ def resolve_codex_dispatch_credentials(policy, env=None, auth_json_path=None, co
                 try:
                     with open(cand_auth, encoding="utf-8", errors="replace") as fh:
                         data = json.load(fh)
-                    if isinstance(data, dict) and _is_valid_codex_bearer_token(data.get("OPENAI_API_KEY")):
-                        key, key_src = data["OPENAI_API_KEY"], "auth_json"
+                    if isinstance(data, dict):
+                        if _is_valid_codex_bearer_token(data.get("OPENAI_API_KEY")):
+                            key, key_src = data["OPENAI_API_KEY"], "auth_json"
+                        elif _is_valid_codex_native_oauth_auth(data):
+                            native_oauth_auth_path = cand_auth
                 except Exception:
                     pass
             if key is None and isinstance(toml_snap, dict) and _is_valid_codex_bearer_token(toml_snap.get("experimental_bearer_token")):
@@ -1378,6 +1504,20 @@ def resolve_codex_dispatch_credentials(policy, env=None, auth_json_path=None, co
                 "Refused untrusted Codex gateway destination %s (only loopback, RFC1918 LAN, or HTTPS with "
                 "MMM_ALLOW_REMOTE_CODEX_GATEWAY=1 permitted)" % gw_cfg["canonical_destination"][1]
             )
+        has_explicit_url = bool(str(env_src.get("MMM_CODEX_BASE_URL") or "").strip())
+        if (
+            override_base_url is None
+            and not has_explicit_url
+            and native_oauth_eligible
+            and native_oauth_auth_path
+            and gw_cfg.get("base_url_source") in ("default", "policy")
+            and gw_cfg.get("host_trust") == "loopback"
+        ):
+            oauth_gw = dict(gw_cfg)
+            oauth_gw["auth_mode"] = "native_oauth"
+            oauth_gw["provider_id"] = "openai"
+            oauth_gw["oauth_auth_path"] = native_oauth_auth_path
+            return True, None, "codex_native_oauth", oauth_gw, None
         return True, None, None, gw_cfg, None
 
     bind_ok, bind_err = check_codex_gateway_credential_binding(

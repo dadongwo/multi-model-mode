@@ -10,9 +10,9 @@ $env:MMM_HOME = if ($env:MMM_HOME) { $env:MMM_HOME } else { "$HOME\.gemini\confi
 $MMM = "$env:MMM_HOME\scripts\mmm-block.cmd"
 
 # 1. 一键查看四家额度与号池明细（v2.8.0 三通道并发，默认总超时 45s，无需锁与 coordDir）：
-#    同时输出 Gemini/Claude (agy usage --json，正确识别 disabled) + Codex 号池（本地非默认代理端口自动诚实识别为 external_proxy，不伪报 0/0）+ Grok sub2api 号池（抑制过期账期、显示暂停/过载截止时间）
+#    同时输出 Gemini/Claude (agy usage --json，正确识别 disabled) + Codex 账号（原生 OAuth 自动读取 Orca 托管列表 orca_native_oauth / codex_native_oauth；代理模式诚实识别 external_proxy）+ Grok sub2api 号池（抑制过期账期、显示暂停/过载截止时间）
 & $MMM quota
-& $MMM quota --json           # 结构化 JSON 输出（含 gateway_mode: local_cockpit / external_proxy / remote_lan / remote）
+& $MMM quota --json           # 结构化 JSON 输出（含 gateway_mode: orca_native_oauth / codex_native_oauth / local_cockpit / external_proxy / remote_lan / remote）
 & $MMM quota --no-agy         # 仅查 Codex + Grok 号池（秒出）
 & $MMM quota --timeout 45     # 显式指定三通道共享单调截止时间（秒）
 
@@ -22,9 +22,10 @@ $MMM = "$env:MMM_HOME\scripts\mmm-block.cmd"
 # sub2api Grok 号池管理员密钥（仅存用户级环境变量，绝不写进配置文件；所有派工子进程会自动剔除该变量）：
 # [Environment]::SetEnvironmentVariable("MMM_SUB2API_ADMIN_KEY", "<你的sub2api管理员密钥>", "User")
 
-# 2. Codex / GPT 网关解析与单快照凭据绑定（v2.8.0）：
-#    base_url 解析顺序：MMM_CODEX_BASE_URL -> ~/.codex/config.toml 当前选中 model_provider 的 base_url -> http://localhost:60031/v1
-#    密钥解析顺序：MMM_CODEX_API_KEY -> OPENAI_API_KEY -> ~/.codex/auth.json -> ~/.codex/config.toml 当前选中 provider 的 experimental_bearer_token（单快照读取防 TOCTOU）
+# 2. Codex / GPT 认证解析：支持原生官方 Codex OAuth 与 Cockpit/代理网关双模式（v2.8.0）：
+#    原生 OAuth 模式（默认，无需 Cockpit）：当未设 MMM_CODEX_BASE_URL/MMM_CODEX_API_KEY、config.toml 为默认/openai 且 ~/.codex/auth.json 含有效 ChatGPT OAuth 凭据时自动启用（临时隔离 CODEX_HOME 用完即毁）。
+#    网关/代理模式：base_url 解析顺序为 MMM_CODEX_BASE_URL -> ~/.codex/config.toml 当前选中 model_provider 的 base_url -> http://localhost:60031/v1；
+#    密钥解析顺序：MMM_CODEX_API_KEY -> OPENAI_API_KEY -> ~/.codex/auth.json -> ~/.codex/config.toml 当前选中 provider 的 experimental_bearer_token（单快照读取防 TOCTOU）；
 #    凭据绑定：默认仅放行 loopback / RFC1918 私有局域网；公网 HTTPS 须显式设 MMM_ALLOW_REMOTE_CODEX_GATEWAY=1（公网 HTTP 永远拒绝）；
 #    来自 config.toml 的 experimental_bearer_token 无论是否 loopback 均严格校检 canonical_destination 一致（防跨端口/跨目标串用），不匹配即退码 7。
 # 仅在需要显式覆盖时才设置环境变量：
@@ -38,9 +39,9 @@ $MMM = "$env:MMM_HOME\scripts\mmm-block.cmd"
 # $env:MMM_COORD_MODEL = "gemini-4-neon"                 # 覆写协调者直提交归属模型（优先级：--writer-model > MMM_COORD_MODEL > project.json > gemini-4-neon）
 # $env:MMM_GROK_CIRCUIT_FILE = "<自定义路径>"             # 可选：自定义 Grok 熔断状态缓存文件路径（测试模式默认不写宿主目录；高风险准入仍以 events.jsonl 为准）
 
-# 3. 查看 GPT (Cockpit Tools `codex-pool`) 与 Grok (`grok-pool`) 渠道状态
-pi auth check --provider codex-pool
+# 3. 查看 Grok (`grok-pool`) 渠道状态（本机 pi 仅保留 Grok，GPT 统一在 Orca / 原生 codex 中使用）
 pi auth check --provider grok-pool
+# 若其他机器为 pi 配置了 GPT 网关渠道，可额外检查：pi auth check --provider codex-pool
 
 # 若某家族本周额度已归零（例如 Claude 为 0%），可声明跳过该家族作为仲裁候选：
 # $env:MMM_UNAVAILABLE_FAMILIES = "claude"

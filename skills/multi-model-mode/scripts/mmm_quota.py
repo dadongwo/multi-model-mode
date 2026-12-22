@@ -34,6 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import mmm_orca as orca_mod
 import mmm_v2 as v2_mod
 
 _PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
@@ -466,10 +467,121 @@ def _detect_codex_gateway_mode(env_src):
     return mode
 
 
+def _collect_orca_native_codex_accounts(env_src, timeout=5.0):
+    """Query Orca CLI for managed native Codex OAuth accounts (read-only, fail-open, test-isolated)."""
+    test_mode = str(env_src.get("MMM_TEST_MODE") or "").strip().lower() in ("1", "true", "yes", "on")
+    if test_mode and not str(env_src.get("MMM_ORCA_BIN") or "").strip():
+        return None
+    try:
+        orca_bin = orca_mod.find_orca_bin(env=env_src)
+        if not orca_bin:
+            return None
+        payload = orca_mod._run_orca_json(
+            orca_bin,
+            ["account", "list", "--agent", "codex", "--json"],
+            env_src,
+            timeout=timeout,
+        )
+        if not isinstance(payload, dict) or payload.get("ok") is not True:
+            return None
+        res = payload.get("result")
+        if not isinstance(res, dict):
+            return None
+        raw_accs = res.get("accounts")
+        if not isinstance(raw_accs, list) or not raw_accs:
+            return None
+        active_id = res.get("activeAccountId")
+        plus = {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0}
+        team = {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0}
+        api_key = {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0}
+        other = {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0}
+        accounts = []
+        for item in raw_accs:
+            if not isinstance(item, dict):
+                continue
+            aid = str(item.get("id") or "")
+            label = str(item.get("workspaceLabel") or "OAuth").strip() or "OAuth"
+            pl_low = label.lower()
+            if "team" in pl_low:
+                bucket = team
+            elif "plus" in pl_low:
+                bucket = plus
+            else:
+                bucket = other
+            bucket["count"] += 1
+            accounts.append({
+                "account": mask_email(item.get("email") or aid),
+                "plan": label,
+                "active": bool(active_id and aid and aid == active_id),
+                "5h_remaining_pct": None,
+                "weekly_remaining_pct": None,
+                "observed_at": None,
+                "requests": None,
+                "total_tokens": None,
+            })
+        if not accounts:
+            return None
+        accounts.sort(key=lambda a: (
+            0 if a.get("active") else 1,
+            0 if "team" in a["plan"].lower() else (1 if "plus" in a["plan"].lower() else 2),
+            a["account"],
+        ))
+        return {
+            "ok": True,
+            "pool_count": len(accounts),
+            "pool_inventory_available": True,
+            "quota_data_available": False,
+            "usage_data_available": False,
+            "authentication_status": "oauth_configured",
+            "gateway_mode": "orca_native_oauth",
+            "plus": plus,
+            "team": team,
+            "api_key": api_key,
+            "other": other,
+            "latest_observed_at": None,
+            "accounts": accounts,
+            "note": "当前走 Orca 原生 Codex OAuth（托管 %d 个官方账号，百分比额度请在 Orca 界面查看）" % len(accounts),
+        }
+    except Exception:
+        return None
+
+
 def collect_codex_pool(cockpit_dir=None, env=None):
-    """Collect Codex/GPT pool account inventory, usage, and quotas from Cockpit Tools local read-only caches."""
+    """Collect Codex/GPT account inventory & quotas from Orca native OAuth or Cockpit Tools local caches."""
     env_src = os.environ if env is None else env
     gateway_mode, gw_cfg = _detect_codex_gateway_info(env_src)
+    # When no explicit Cockpit dir or gateway override is configured and config.toml is on native OpenAI OAuth,
+    # report Orca managed Codex accounts (or local ~/.codex/auth.json OAuth) cleanly instead of Cockpit errors.
+    if (
+        cockpit_dir is None
+        and not str(env_src.get("MMM_COCKPIT_DIR") or "").strip()
+        and not str(env_src.get("MMM_CODEX_BASE_URL") or "").strip()
+        and not str(env_src.get("MMM_CODEX_API_KEY") or "").strip()
+        and not v2_mod._is_valid_codex_bearer_token(env_src.get("OPENAI_API_KEY"))
+    ):
+        _snap, native_oauth_eligible = v2_mod._inspect_codex_config_toml_once(env=env_src)
+        if native_oauth_eligible:
+            orca_res = _collect_orca_native_codex_accounts(env_src)
+            if orca_res is not None:
+                return orca_res
+            has_oauth, _oauth_p = v2_mod.has_codex_native_oauth_auth(env=env_src)
+            if has_oauth:
+                return {
+                    "ok": True,
+                    "pool_count": 1,
+                    "pool_inventory_available": False,
+                    "quota_data_available": False,
+                    "usage_data_available": False,
+                    "authentication_status": "oauth_configured",
+                    "gateway_mode": "codex_native_oauth",
+                    "plus": {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0},
+                    "team": {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0},
+                    "api_key": {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0},
+                    "other": {"count": 1, "5h_sum": None, "weekly_sum": None, "sampled": 0},
+                    "latest_observed_at": None,
+                    "accounts": [],
+                    "note": "当前走原生 Codex OAuth（~/.codex/auth.json），无本地 Cockpit 百分比采样",
+                }
     try:
         base = cockpit_dir or env_src.get("MMM_COCKPIT_DIR") or os.path.expanduser("~/.antigravity_cockpit")
         base = os.path.expanduser(str(base))
@@ -1207,12 +1319,36 @@ def format_quota_report(report):
     lines.append("")
 
     cp = report.get("codex_pool") or {}
-    lines.append("2. Codex / GPT 号池（Cockpit Tools 本地采样库）")
+    cp_mode = cp.get("gateway_mode")
+    if cp_mode == "orca_native_oauth":
+        lines.append("2. Codex / GPT 账号（Orca 原生 OAuth 托管）")
+    elif cp_mode == "codex_native_oauth":
+        lines.append("2. Codex / GPT 账号（原生 Codex OAuth）")
+    else:
+        lines.append("2. Codex / GPT 号池（Cockpit Tools 本地采样库）")
     if cp.get("ok"):
-        if cp.get("gateway_mode") == "external_proxy":
+        if cp_mode == "external_proxy":
             lines.append("   - 模式：外部/本地代理网关（external_proxy）")
             if cp.get("note"):
                 lines.append("   - 说明：%s" % cp["note"])
+        elif cp_mode in ("orca_native_oauth", "codex_native_oauth"):
+            pl = cp.get("plus") or {}
+            tm = cp.get("team") or {}
+            ot = cp.get("other") or {}
+            if cp_mode == "orca_native_oauth":
+                summary = ["Orca 托管 %d 个官方 OAuth 账号" % cp.get("pool_count", 0)]
+                if tm.get("count", 0):
+                    summary.append("TEAM(%d)" % tm["count"])
+                if pl.get("count", 0):
+                    summary.append("PLUS(%d)" % pl["count"])
+                if ot.get("count", 0):
+                    summary.append("其他(%d)" % ot["count"])
+                lines.append("   - " + " | ".join(summary))
+            if cp.get("note"):
+                lines.append("   - 说明：%s" % cp["note"])
+            for a in (cp.get("accounts") or []):
+                act_mark = "  [当前激活]" if a.get("active") else ""
+                lines.append("     • %-22s [%-15s]%s" % (a["account"], a["plan"], act_mark))
         else:
             pl = cp.get("plus") or {}
             tm = cp.get("team") or {}
@@ -1343,7 +1479,7 @@ def format_pool_cooldown_hint(family, pool_res):
             suffix = ("（%s）" % "，".join(details)) if details else ""
             return "Grok 号池当前可用 %d/%d%s" % (avail, total, suffix)
 
-        if pool_res.get("gateway_mode") == "external_proxy":
+        if pool_res.get("gateway_mode") in ("external_proxy", "orca_native_oauth", "codex_native_oauth"):
             return str(pool_res.get("note") or "")
         pool_count = pool_res.get("pool_count")
         if not _is_real_int(pool_count) or pool_count < 0:
