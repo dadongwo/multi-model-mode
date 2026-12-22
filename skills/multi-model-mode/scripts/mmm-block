@@ -433,7 +433,7 @@ def _pi_provider_base_url(provider_name, env=None):
     if not provider_name or not pi_dir:
         return None
     models_p = os.path.join(pi_dir, "models.json")
-    if not os.path.isfile(models_p):
+    if not v2_mod._is_regular_non_link_file(models_p):
         return None
     try:
         with open(models_p, encoding="utf-8") as mf:
@@ -1251,6 +1251,25 @@ def state_dir():
         return _PINNED_STATE_DIR
     return _raw_configured_state_dir()
 
+_CODEX_GW_UNSET = object()
+
+
+def _is_int_zero(val):
+    """Strict integer-zero predicate: rejects bool, float 0.0, None, and strings."""
+    return type(val) is int and val == 0
+
+
+def _compute_repo_id(root_dir=None):
+    """Deterministic stable repository identity bound to the Git common_dir realpath."""
+    base = os.path.realpath(root_dir if root_dir is not None else common_dir())
+    norm = os.path.normcase(base).replace("\\", "/")
+    return "repo-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
+
+
+def _current_repo_id():
+    return _compute_repo_id(common_dir())
+
+
 def project_cfg():
     """从 <coordDir>/project.json 读取项目专属配置；不存在时返回通用默认配置。"""
     p = os.path.join(coord(), "project.json")
@@ -1993,6 +2012,10 @@ def _reap_orphan_spawns(block=None):
         rid = sp["run_id"]
         role = sp.get("role")
         read_only_role = role in ("reviewer", "grok-reviewer", "arbitrator")
+        extra_orphan = {"ts_epoch": time.time()}
+        for ck in ("review_policy_mode", "review_lens", "circuit_evidence", "repo_id", "retry_of", "retry_attempt"):
+            if ck in sp and sp[ck] is not None:
+                extra_orphan[ck] = sp[ck]
         _emit_run_exit(
             b, rid, role, sp.get("model"),
             final_status="error", reason="orphaned", proc_rc=None,
@@ -2002,6 +2025,7 @@ def _reap_orphan_spawns(block=None):
             frozen_digest=sp.get("frozen_digest"),
             log=sp.get("log"), stderr_log=sp.get("stderr_log"),
             out=sp.get("out"), head_sha=sp.get("input_sha"),
+            extra=(extra_orphan or None),
         )
         if b:
             try:
@@ -2164,6 +2188,48 @@ def cmd_status(a):
             print("动态仲裁候选：%s（已排除家族：%s）" % (arb_model, sorted(arb_excl)))
         else:
             print("动态仲裁候选：独立仲裁家族不足（已排除/不可用家族：%s），需停机向用户汇报" % sorted(arb_excl))
+        grok_cb = v2_mod.read_grok_circuit_state(env=os.environ, policy=MODELS_POLICY)
+        grok_cb_cfg = v2_mod.grok_circuit_config(MODELS_POLICY)
+        fb_model_s = grok_cb_cfg["fallback_model"]
+        cur_rid_s = _current_repo_id()
+        local_ce = _reconstruct_grok_circuit_evidence(
+            rows, policy=MODELS_POLICY, expected_repo_id=cur_rid_s
+        )
+        if grok_cb.get("is_open"):
+            print("Grok 共享熔断缓存：OPEN（剩余 %.0fs，原因=%s；仅作参考，不单独授权高风险替补）" % (
+                float(grok_cb.get("remaining_sec") or 0.0),
+                grok_cb.get("open_reason") or "consecutive_upstream_failures",
+            ))
+        else:
+            print("Grok 共享熔断缓存：CLOSED（连续失败 %d/%d）" % (
+                int(grok_cb.get("consecutive_failures") or 0),
+                int(grok_cb_cfg["failure_threshold"]),
+            ))
+        if local_ce is not None:
+            loc_rem = max(0.0, float(local_ce["open_until"]) - time.time())
+            print("本仓受审计 Grok 熔断：OPEN（剩余 %.0fs，repo_id=%s）" % (loc_rem, cur_rid_s))
+        else:
+            print("本仓受审计 Grok 熔断：CLOSED（尚无本仓连续受审计失败证据，repo_id=%s）" % cur_rid_s)
+        if risk == "high":
+            _rk_s, w_s, tw_s, _rv_s = _read_validated_block_security(b)
+            has_gpt_hist = any(model_family(m) == "gpt" for m in (w_s + tw_s))
+            if local_ce is not None and w_s and not has_gpt_hist:
+                print("本块替补二审资格：已满足（可启用 %s --review-lens adversarial-security）" % fb_model_s)
+            else:
+                reasons_fb = []
+                if local_ce is None:
+                    reasons_fb.append("本仓受审计熔断未开启")
+                if not w_s:
+                    reasons_fb.append("尚无 writer 记录")
+                if has_gpt_hist:
+                    reasons_fb.append("写手/测试手已含 GPT 家族")
+                print("本块替补二审资格：未满足（%s；满足后可用 %s --review-lens adversarial-security）" % (
+                    "、".join(reasons_fb), fb_model_s
+                ))
+        if risk == "high" and head_sha and rprob is not None:
+            print("高风险建议（GPT-first）：先跑 gpt-6.3-astra（~64s），PASS 后再跑第二审（Grok 4.7；仅当本仓受审计熔断 OPEN 且无 GPT 写测史时允许 %s --review-lens adversarial-security）" % (
+                fb_model_s,
+            ))
         # Recommend exact next command (hard stops before arbitration; round-limit allows closing current HEAD)
         if bud.get("arbitration_hard_stopped"):
             nxt = "已触发独立仲裁硬停（%s），禁止继续写入/提交/合入，请重新设计或向用户汇报（不可用 --override-round-cap 绕过）" % (
@@ -3314,12 +3380,22 @@ def cmd_init(a):
                 die("目标协调目录 %s 存在正在运行的 finish 事务或协调命令，拒绝并发执行 init" % cd)
             if _has_recovery_barrier_in_dir(cd):
                 die("目标协调目录 %s 存在未完成的 finish 恢复屏障，请先恢复后再执行 init" % cd)
-            lock_res = _acquire_coord_lock_in_dir(cd, owner, force=o.force)
             proj_p = os.path.join(cd, "project.json")
             proj_data = {}
-            if os.path.isfile(proj_p):
-                with open(proj_p, encoding="utf-8") as f:
-                    proj_data = json.load(f)
+            cur_repo_id = _compute_repo_id(common_dir())
+            if os.path.lexists(proj_p):
+                if os.path.islink(proj_p) or orca_mod._is_link_or_reparse(proj_p) or not os.path.isfile(proj_p):
+                    die("拒绝复用含非法 project.json（符号链接或非普通文件）的协调目录：%s" % proj_p)
+                try:
+                    with open(proj_p, encoding="utf-8") as f:
+                        proj_data = json.load(f)
+                except (OSError, ValueError, UnicodeError) as exc:
+                    die("无法读取目标协调目录已有 project.json，拒绝初始化：%s（%s）" % (proj_p, exc))
+                if not isinstance(proj_data, dict):
+                    die("目标协调目录已有 project.json 格式非法（非 JSON 对象）：%s" % proj_p)
+                prev_rid = str(proj_data.get("repo_id") or "").strip()
+                if prev_rid and prev_rid != cur_repo_id:
+                    die("拒绝复用归属其他仓库的协调目录 %s（已有 repo_id=%s，当前仓库=%s）" % (cd, prev_rid, cur_repo_id))
             else:
                 tpl = os.path.join(os.path.dirname(HERE), "templates", "project.example.json")
                 if os.path.isfile(tpl):
@@ -3327,6 +3403,30 @@ def cmd_init(a):
                         proj_data = json.load(f)
                 proj_data["project_name"] = repo_name
                 proj_data["wt_root"] = wt_arg_abs or os.path.abspath(os.path.join(os.path.dirname(cd), "workspaces", repo_name))
+            ev_existing_p = os.path.join(cd, "events.jsonl")
+            if os.path.lexists(ev_existing_p):
+                if os.path.islink(ev_existing_p) or orca_mod._is_link_or_reparse(ev_existing_p) or not os.path.isfile(ev_existing_p):
+                    die("拒绝复用含非法 events.jsonl（符号链接或非普通文件）的协调目录：%s" % ev_existing_p)
+                try:
+                    with open(ev_existing_p, encoding="utf-8", errors="strict") as efh_init:
+                        for lineno, raw_el in enumerate(efh_init, 1):
+                            raw_el = raw_el.strip()
+                            if not raw_el:
+                                continue
+                            try:
+                                erow = json.loads(raw_el)
+                            except ValueError as exc:
+                                die("目标协调目录已有 events.jsonl 第 %d 行 JSON 损坏，无法核验仓库归属，拒绝初始化：%s（%s）" % (lineno, ev_existing_p, exc))
+                            if not isinstance(erow, dict):
+                                die("目标协调目录已有 events.jsonl 第 %d 行非 JSON 对象，无法核验仓库归属，拒绝初始化：%s" % (lineno, ev_existing_p))
+                            ev_rid = str(erow.get("repo_id") or "").strip()
+                            if ev_rid and ev_rid != cur_repo_id:
+                                die("拒绝复用已有其他仓库审计历史的协调目录 %s（events.jsonl repo_id=%s，当前仓库=%s）" % (cd, ev_rid, cur_repo_id))
+                except (OSError, UnicodeError) as exc:
+                    die("无法读取目标协调目录已有 events.jsonl 以核验仓库归属，拒绝初始化：%s（%s）" % (ev_existing_p, exc))
+            # Acquire persistent coord.lock ONLY AFTER repo ownership of existing project.json & events.jsonl is verified!
+            lock_res = _acquire_coord_lock_in_dir(cd, owner, force=o.force)
+            proj_data["repo_id"] = cur_repo_id
             if wt_arg_abs:
                 proj_data["wt_root"] = wt_arg_abs
             elif isinstance(proj_data.get("wt_root"), str):
@@ -4093,16 +4193,41 @@ def _append_r1_baseline_context(b, wt, head_sha, isolated_prompt, cfg):
     except Exception:
         return False
 
-def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=None, snap_dir=None, cfg=None, head_sha=None):
+def _build_adversarial_security_lens_preamble():
+    """Mandatory independent adversarial security & threat-model review preamble injected BEFORE prompt_sha256."""
+    return (
+        "> **Adversarial Security & Threat-Model Review Lens（独立对抗安全审计视角 — 由 `mmm-block` 自动注入）**\n"
+        "> - You are performing an independent **adversarial security review** distinct from general functional code review.\n"
+        "> - Challenge every trust boundary, assumption, and prior functional check. Focus aggressively on:\n"
+        ">   1. Authentication / authorization bypasses, privilege escalation, credential/secret/PII leakage.\n"
+        ">   2. Path traversal, symlink/NTFS junction escapes, TOCTOU configuration/filesystem races.\n"
+        ">   3. Injection (command/shell/SQL/template/regex), unsafe deserialization, malformed input fail-open paths.\n"
+        ">   4. State-machine / concurrency / rollback / audit-provenance corruption and silent fallback bypasses.\n"
+        "> - Report any production-reachable vulnerability with exact `file:line` evidence as `BLOCKING` + `VERDICT: FAIL`;\n"
+        ">   if no blocking security defect remains, emit a standalone `VERDICT: PASS` line.\n\n---\n\n"
+    )
+
+
+def _norm_review_lens_value(raw_lens):
+    v = str(raw_lens or "standard").strip().lower().replace("_", "-")
+    if v == "adversarial-security":
+        return "adversarial_security"
+    return "standard"
+
+
+def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=None, snap_dir=None, cfg=None, head_sha=None, review_lens=None, pre_codex_gw=_CODEX_GW_UNSET, pre_codex_gw_err=None):
     fam = model_family(model)
     cfg = cfg if cfg is not None else project_cfg()
     pdir = os.path.join(bd, "prompts", "%s-%s" % (role, ts))
     os.makedirs(pdir, exist_ok=True)
     isolated_prompt = os.path.join(pdir, "PROMPT.md")
     read_only = role in ("reviewer", "grok-reviewer", "arbitrator")
+    lens_norm = _norm_review_lens_value(review_lens)
     if read_only:
         orig_prompt = open(os.path.realpath(prompt_file), encoding="utf-8", errors="replace").read()
         preamble = _build_ro_sandbox_preamble(snap_dir=snap_dir)
+        if lens_norm == "adversarial_security" and role in ("reviewer", "grok-reviewer"):
+            preamble += _build_adversarial_security_lens_preamble()
         with open(isolated_prompt, "w", encoding="utf-8", newline="\n") as pf:
             pf.write(preamble + orig_prompt)
     elif role == "test-writer" and b:
@@ -4146,10 +4271,14 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
     if runner_kind == "codex":
         gw_cfg = None
         gw_err = None
-        try:
-            gw_cfg = v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=os.environ)
-        except ValueError as exc:
-            gw_err = str(exc)
+        if pre_codex_gw is not _CODEX_GW_UNSET:
+            gw_cfg = pre_codex_gw
+            gw_err = pre_codex_gw_err
+        else:
+            try:
+                gw_cfg = v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=os.environ)
+            except ValueError as exc:
+                gw_err = str(exc)
         wire_model = v2_mod.resolve_codex_model_id(MODELS_POLICY, model, env=os.environ)
         # Defer version probing until AFTER gateway & credential authorization succeeds (zero child procs on rejected gateway!)
         eff_codex_bin = _detect_codex_bin(model=None, env=os.environ) if gw_err is None else None
@@ -4614,6 +4743,149 @@ def extract_pi_final_text(jsonl_path, out_path):
         return True
     return False
 
+_PROTECTED_OUT_FILENAMES = frozenset({
+    "events.jsonl", "review-pass.json", "review-passes.json", "frozen-tests.json",
+    "frozen-meta.json", "red-check.json", "no-tdd.json", "tests-amend.json",
+    "project.json", "baseline.json", "baseline-ids.txt", "privacy-invariants.txt",
+    "coord.lock", ".coord-token", "grok-circuit.json", "grok-circuit.json.lock",
+    "pgid.json", "allowed.txt", "brief.md", "retire-manifest.json",
+    ".finish-txn.flock", ".coord-lock.flock", ".pgid.flock", ".budget.flock",
+    "mmm-init.flock", ".mmm-exec-publish.lock",
+})
+
+
+def _same_path_or_file(path_a, path_b, st_a=None):
+    if not path_a or not path_b:
+        return False
+    na = os.path.normcase(os.path.abspath(path_a))
+    nb = os.path.normcase(os.path.abspath(path_b))
+    if na == nb:
+        return True
+    try:
+        ra = os.path.normcase(os.path.realpath(path_a))
+        rb = os.path.normcase(os.path.realpath(path_b))
+        if ra == rb:
+            return True
+    except OSError:
+        pass
+    if st_a is not None and os.path.lexists(path_b):
+        try:
+            if os.path.samestat(st_a, os.lstat(path_b)):
+                return True
+        except OSError:
+            pass
+    if os.path.lexists(path_a) and os.path.lexists(path_b):
+        try:
+            if os.path.samefile(path_a, path_b):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _discover_candidate_coord_dirs(resolved_path=None, bd=None, env=None, cdir=None):
+    """Collect candidate coordination directories from explicit args, env vars, and nearby ancestors."""
+    cands = []
+    seen = set()
+
+    def _add(p):
+        if not p or not isinstance(p, str):
+            return
+        try:
+            ap = os.path.abspath(os.path.expanduser(p))
+            key = os.path.normcase(ap)
+            if key not in seen and os.path.isdir(ap):
+                seen.add(key)
+                cands.append(ap)
+        except OSError:
+            pass
+
+    _add(cdir)
+    if bd:
+        p_blocks = os.path.dirname(os.path.abspath(bd))
+        if os.path.basename(p_blocks).lower() == "blocks":
+            _add(os.path.dirname(p_blocks))
+    env_src = os.environ if env is None else env
+    for ek in ("MMM_COORD", "ORCA_COORD"):
+        ev = env_src.get(ek)
+        if ev and str(ev).strip():
+            _add(str(ev).strip())
+    if resolved_path:
+        d = os.path.dirname(os.path.abspath(resolved_path))
+        for _ in range(3):
+            if not d:
+                break
+            if os.path.isfile(os.path.join(d, "events.jsonl")) or os.path.isfile(os.path.join(d, "project.json")):
+                _add(d)
+            nxt = os.path.dirname(d)
+            if nxt == d:
+                break
+            d = nxt
+    return cands
+
+
+def _is_protected_artifact_path(resolved_path, bd=None, env=None, cdir=None, fd=None):
+    """Return reason string if resolved_path (or opened fd) overlaps a protected audit/circuit/lock/ticket/snapshot file
+    or is an existing hardlink alias (st_nlink > 1)."""
+    if not resolved_path:
+        return None
+    st_target = None
+    if fd is not None:
+        try:
+            st_target = os.fstat(fd)
+        except OSError:
+            return "无法校验文件描述符状态"
+        if not stat.S_ISREG(st_target.st_mode):
+            return "非普通文件"
+        if st_target.st_nlink > 1:
+            return "多硬链接别名文件（st_nlink=%d，禁止通过硬链接改写受保护文件）" % st_target.st_nlink
+    elif os.path.lexists(resolved_path):
+        try:
+            st_target = os.lstat(resolved_path)
+            if stat.S_ISREG(st_target.st_mode) and st_target.st_nlink > 1:
+                return "多硬链接别名文件（st_nlink=%d，禁止通过硬链接改写受保护文件）" % st_target.st_nlink
+        except OSError:
+            st_target = None
+    cb_path = v2_mod.resolve_grok_circuit_path(env=env)
+    if cb_path:
+        for cp in (cb_path, cb_path + ".lock"):
+            if _same_path_or_file(resolved_path, cp, st_a=st_target):
+                return "Grok 熔断状态文件（%s）" % cp
+    bname = os.path.basename(resolved_path).lower()
+    if (bname in _PROTECTED_OUT_FILENAMES
+            or bname.endswith(".state")
+            or bname.endswith(".flock")
+            or bname.endswith(".lock")
+            or (bname.startswith("review-pass-") and bname.endswith(".md"))
+            or (bname.startswith("pgid-") and bname.endswith(".json"))
+            or (bname.startswith("finish-txn") and bname.endswith(".json"))):
+        return "受保护审计/凭据/锁/快照文件（%s）" % os.path.basename(resolved_path)
+    # Check file identity against all discovered coordDir / block_dir artifacts (catches aliases even in standalone exec!)
+    for cand_cdir in _discover_candidate_coord_dirs(resolved_path=resolved_path, bd=bd, env=env, cdir=cdir):
+        for fn in ("events.jsonl", "project.json", "coord.lock", ".coord-token", "baseline.json",
+                   "baseline-ids.txt", "privacy-invariants.txt", ".coord-lock.flock", ".finish-txn.flock"):
+            if _same_path_or_file(resolved_path, os.path.join(cand_cdir, fn), st_a=st_target):
+                return "协调目录受保护文件（%s）" % fn
+    if bd:
+        if _same_path_or_file(resolved_path, bd, st_a=st_target):
+            return "块元数据目录"
+        if os.path.isdir(bd):
+            for fn in ("review-pass.json", "review-passes.json", "frozen-tests.json", "frozen-meta.json",
+                       "red-check.json", "no-tdd.json", "tests-amend.json", "pgid.json", "allowed.txt",
+                       "BRIEF.md", ".pgid.flock", ".budget.flock"):
+                if _same_path_or_file(resolved_path, os.path.join(bd, fn), st_a=st_target):
+                    return "块目录受保护文件（%s）" % fn
+            try:
+                for ent in os.listdir(bd):
+                    el = ent.lower()
+                    if (el.startswith("review-pass-") and el.endswith(".md")) or el.endswith(".flock") or el.endswith(".state"):
+                        if _same_path_or_file(resolved_path, os.path.join(bd, ent), st_a=st_target):
+                            return "块目录动态受保护文件（%s）" % ent
+            except OSError:
+                pass
+    return None
+
+
 def _validate_and_resolve_out(raw_out_arg, wt, bd, role, ts):
     if not raw_out_arg:
         return os.path.join(bd, "out-%s-%s.md" % (role, ts))
@@ -4624,6 +4896,9 @@ def _validate_and_resolve_out(raw_out_arg, wt, bd, role, ts):
     resolved = os.path.join(parent_real, os.path.basename(exp))
     if os.path.islink(resolved):
         die("拒绝使用符号链接作为 --out 输出路径：%s" % resolved)
+    prot_hit = _is_protected_artifact_path(resolved, bd=bd, env=os.environ)
+    if prot_hit:
+        die("禁止将 --out 指向%s：%s" % (prot_hit, resolved))
     for forbid_root, label in (
         (os.path.realpath(wt), "块工作树"),
         (os.path.realpath(repo_root()), "主仓库工作区"),
@@ -4699,6 +4974,7 @@ def _parser_run():
     p.add_argument("--idle", type=float, default=float(wd.get("idle_minutes", 10)))
     p.add_argument("--max-think-min", type=float, default=None)
     p.add_argument("--effort", default=None); p.add_argument("--cwd"); p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--review-lens", default="standard", choices=["standard", "adversarial-security"])
     p.add_argument("--allow-same-family-test", action="store_true")
     p.add_argument("--allow-no-write", action="store_true")
     p.add_argument("--override-round-cap", action="store_true")
@@ -4731,6 +5007,8 @@ def _precheck_run(a):
         die("使用 --allow-same-family-test 必须同时传 --reason \"<不少于6字的具体原因>\" 以留存审计记录！")
     if o.override_round_cap and (not o.reason or len(_sanitize_single_line(o.reason)) < 6):
         die("使用 --override-round-cap 必须同时传 --reason \"<不少于6字的用户批准说明>\"！")
+    if _norm_review_lens_value(o.review_lens) != "standard" and o.role not in ("reviewer", "grok-reviewer"):
+        die("--review-lens %s 仅可用于 reviewer/grok-reviewer 角色（当前角色：%s）" % (o.review_lens, o.role))
     return o
 
 def _reject_if_link_or_reparse(path, label):
@@ -5287,6 +5565,328 @@ def _build_run_exit_record(
     return cli_rc, kw
 
 
+_APPROVED_MODEL_INVENTORY = None
+
+
+def _approved_policy_models(policy=None):
+    pol = policy or MODELS_POLICY
+    out = set()
+    fams = pol.get("families") or {}
+    for _fname, fcfg in fams.items():
+        if not isinstance(fcfg, dict):
+            continue
+        for k in ("primary", "fast", "flagship", "security_reviewer", "frontend", "arbitrator"):
+            v = fcfg.get(k)
+            if isinstance(v, str) and v.strip():
+                out.add(canonical_model_id(v))
+        for k in ("fallbacks", "high_risk_reviewers"):
+            for v in (fcfg.get(k) or []):
+                if isinstance(v, str) and v.strip():
+                    out.add(canonical_model_id(v))
+        cb = fcfg.get("circuit_breaker")
+        if isinstance(cb, dict) and isinstance(cb.get("fallback_model"), str) and cb["fallback_model"].strip():
+            out.add(canonical_model_id(cb["fallback_model"]))
+    rt = pol.get("routing") or {}
+    for _rk, rv in rt.items():
+        if isinstance(rv, list):
+            for v in rv:
+                if isinstance(v, str) and v.strip():
+                    out.add(canonical_model_id(v))
+    for alias_k, alias_v in ((pol.get("aliases") or {}).items()):
+        if isinstance(alias_k, str) and alias_k.strip():
+            out.add(canonical_model_id(alias_k))
+        if isinstance(alias_v, str) and alias_v.strip():
+            out.add(canonical_model_id(alias_v))
+    return out
+
+
+def _validate_direct_writer_model(raw_val, source_label):
+    if not isinstance(raw_val, str):
+        die("%s 模型标识非法（非字符串）：%r" % (source_label, raw_val))
+    m_val = raw_val.strip()
+    if not m_val or m_val.startswith("-") or _has_ctl_char(m_val) or model_family(m_val) == "unknown":
+        die("%s 模型标识非法或无法识别家族：%r" % (source_label, raw_val))
+    canon = canonical_model_id(m_val)
+    approved = _approved_policy_models(MODELS_POLICY)
+    if canon not in approved:
+        die("%s 模型标识不在受信策略白名单（models-policy.json）中：%r" % (source_label, raw_val))
+    return m_val
+
+
+def _resolve_coordinator_writer_model(explicit_writer_model=None, env=None):
+    """Resolve coordinator/direct-writer model: --writer-model > MMM_COORD_MODEL > project.json > gemini-4-neon.
+    Fail closed on explicitly supplied empty/invalid/unapproved values (including MMM_COORD_MODEL='')!"""
+    if explicit_writer_model is not None:
+        return _validate_direct_writer_model(explicit_writer_model, "--writer-model")
+    env_src = os.environ if env is None else env
+    if "MMM_COORD_MODEL" in env_src and env_src.get("MMM_COORD_MODEL") is not None:
+        return _validate_direct_writer_model(env_src.get("MMM_COORD_MODEL"), "MMM_COORD_MODEL")
+    cfg_m = project_cfg().get("coordinator_model")
+    if cfg_m is not None:
+        return _validate_direct_writer_model(cfg_m, "project.json coordinator_model")
+    return "gemini-4-neon"
+
+
+_CIRCUIT_EVIDENCE_KEYS = frozenset({
+    "version", "circuit_epoch", "provider", "open_reason", "repo_id",
+    "failure_run_ids", "logical_failure_ids", "opened_at", "admitted_at", "open_until",
+})
+
+
+def _strict_circuit_evidence_valid_and_equal(a, b):
+    """Validate strict JSON types and exact field-by-field equality of two circuit_evidence dicts."""
+    if type(a) is not dict or type(b) is not dict:
+        return False
+    if set(a.keys()) != _CIRCUIT_EVIDENCE_KEYS or set(b.keys()) != _CIRCUIT_EVIDENCE_KEYS:
+        return False
+    for ik in ("version", "circuit_epoch"):
+        if type(a[ik]) is not int or type(b[ik]) is not int or a[ik] != b[ik]:
+            return False
+    if a["version"] != 1 or a["circuit_epoch"] < 0:
+        return False
+    for sk in ("provider", "open_reason", "repo_id"):
+        if type(a[sk]) is not str or type(b[sk]) is not str or not a[sk].strip() or a[sk] != b[sk]:
+            return False
+    if a["provider"] != "grok" or a["open_reason"] != "consecutive_upstream_failures":
+        return False
+    for lk in ("failure_run_ids", "logical_failure_ids"):
+        la, lb = a[lk], b[lk]
+        if type(la) is not list or type(lb) is not list or len(la) != len(lb) or not la:
+            return False
+        seen_ids = set()
+        for xa, xb in zip(la, lb):
+            if type(xa) is not str or type(xb) is not str or not xa.strip() or xa != xb or xa in seen_ids:
+                return False
+            seen_ids.add(xa)
+    for fk in ("opened_at", "admitted_at", "open_until"):
+        va, vb = a[fk], b[fk]
+        if (type(va) not in (int, float) or type(vb) not in (int, float)
+                or not math.isfinite(float(va)) or not math.isfinite(float(vb))
+                or float(va) != float(vb)):
+            return False
+    return True
+
+
+def _parse_audit_event_epoch(row):
+    """Extract finite epoch timestamp from event row (preferring ts_epoch, falling back to 't' local timestamp)."""
+    for k in ("ts_epoch", "admitted_at"):
+        v = row.get(k)
+        if type(v) in (int, float) and math.isfinite(float(v)):
+            return float(v)
+    t_str = row.get("t")
+    if isinstance(t_str, str) and t_str.strip():
+        m = re.search(r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})", t_str)
+        if m:
+            try:
+                tm = time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+                return float(time.mktime(tm))
+            except Exception:
+                return None
+    return None
+
+
+def _reconstruct_grok_circuit_evidence(all_audit_rows, *, policy=None, upto_idx=None, at_ts=None, expected_repo_id=None):
+    """Reconstruct complete typed Grok circuit-open evidence strictly from trusted coord events.jsonl spawn/exit pairs.
+
+    - Requires valid non-empty repo_id matching both current repo and project.json (if bound).
+    - Counts ONLY non-standalone, paired Grok spawn/exit records with unique run_id, matched block, and matched repo_id.
+    - Excludes will_retry=True, timeout, generic provider_error, boundary_violation, etc.
+    - Deduplicates logical runs by (retry_of or run_id).
+    - Resets cleanly on any Grok ok/normal exit (with integer rc=0, cli_rc=0).
+    - Enforces STRICT opened_at <= admitted_at < opened_at + cooldown_seconds (zero clock-grace tolerance).
+    """
+    cb_cfg = v2_mod.grok_circuit_config(policy or MODELS_POLICY)
+    thresh = int(cb_cfg["failure_threshold"])
+    cooldown = float(cb_cfg["cooldown_seconds"])
+    exp_repo = expected_repo_id if expected_repo_id is not None else _current_repo_id()
+    if type(exp_repo) is not str or not exp_repo.strip():
+        return None
+    try:
+        cfg_repo = project_cfg().get("repo_id")
+        if cfg_repo is not None and str(cfg_repo).strip() != exp_repo:
+            return None
+    except BaseException:
+        pass
+    now_v = float(time.time() if at_ts is None else at_ts)
+    if not math.isfinite(now_v):
+        return None
+    limit = len(all_audit_rows) if upto_idx is None else min(len(all_audit_rows), int(upto_idx))
+
+    spawn_counts = {}
+    exit_counts = {}
+    spawn_map = {}
+    ordered_exits = []
+    for idx in range(limit):
+        _ev, _ln, row = all_audit_rows[idx]
+        if row.get("source") == "standalone_exec":
+            continue
+        ev_k = row.get("event")
+        rid = row.get("run_id")
+        if not rid or type(rid) is not str:
+            continue
+        if ev_k == "spawn":
+            spawn_counts[rid] = spawn_counts.get(rid, 0) + 1
+            spawn_map[rid] = (idx, row)
+        elif ev_k == "exit":
+            exit_counts[rid] = exit_counts.get(rid, 0) + 1
+            ordered_exits.append((idx, row))
+
+    circuit_epoch = 0
+    logical_ids = []
+    failure_run_ids = []
+    opened_at = None
+
+    for ex_idx, ex in ordered_exits:
+        rid = ex["run_id"]
+        if spawn_counts.get(rid) != 1 or exit_counts.get(rid) != 1:
+            continue
+        sp_idx, sp = spawn_map[rid]
+        if sp_idx >= ex_idx:
+            continue
+        sp_blk = sp.get("block")
+        ex_blk = ex.get("block")
+        if type(sp_blk) is not str or not sp_blk.strip() or sp_blk != ex_blk:
+            continue
+        if sp.get("repo_id") != exp_repo or ex.get("repo_id") != exp_repo:
+            continue
+        if sp.get("role") != ex.get("role"):
+            continue
+        sp_m = sp.get("model")
+        ex_m = ex.get("model")
+        if not sp_m or not ex_m or canonical_model_id(sp_m) != canonical_model_id(ex_m):
+            continue
+        if model_family(ex_m) != "grok":
+            continue
+        if ex.get("will_retry") is True:
+            continue
+        fs = str(ex.get("final_status") or "").strip().lower()
+        rsn = str(ex.get("reason") or "normal").strip().lower() or "normal"
+        if fs == "ok" and rsn == "normal" and _is_int_zero(ex.get("rc")) and _is_int_zero(ex.get("cli_rc")):
+            circuit_epoch += 1
+            logical_ids = []
+            failure_run_ids = []
+            opened_at = None
+            continue
+        if fs == "error" and rsn in ("network", "quota"):
+            rc_v = ex.get("rc")
+            cli_rc_v = ex.get("cli_rc")
+            if type(rc_v) is not int or type(cli_rc_v) is not int or rc_v != cli_rc_v or rc_v not in (4, 8):
+                continue
+            lid = str(ex.get("retry_of") or rid).strip()
+            if lid and lid not in logical_ids:
+                logical_ids.append(lid)
+                failure_run_ids.append(rid)
+                if len(logical_ids) >= thresh:
+                    ev_ts = _parse_audit_event_epoch(ex)
+                    if ev_ts is not None:
+                        opened_at = ev_ts
+
+    if len(logical_ids) < thresh or opened_at is None:
+        return None
+    open_until = float(opened_at + cooldown)
+    # STRICT window check: opened_at <= admitted_at < opened_at + cooldown (zero clock-grace tolerance!)
+    if not (opened_at <= now_v < open_until):
+        return None
+    return {
+        "version": 1,
+        "circuit_epoch": int(circuit_epoch),
+        "provider": "grok",
+        "open_reason": "consecutive_upstream_failures",
+        "repo_id": exp_repo,
+        "failure_run_ids": list(failure_run_ids[-thresh:]),
+        "logical_failure_ids": list(logical_ids[-thresh:]),
+        "opened_at": float(opened_at),
+        "admitted_at": float(now_v),
+        "open_until": float(open_until),
+    }
+
+
+def _verify_fallback_circuit_evidence_at_spawn(all_audit_rows, sp_idx, sp, ex, *, policy=None, expected_repo_id=None):
+    """Reconstruct and strictly verify full typed fallback circuit_evidence recorded on a paired spawn/exit at spawn time."""
+    cb_cfg = v2_mod.grok_circuit_config(policy or MODELS_POLICY)
+    want_fb_model = canonical_model_id(cb_cfg["fallback_model"])
+    want_fb_lens = cb_cfg["fallback_lens"]
+    exp_repo = expected_repo_id if expected_repo_id is not None else _current_repo_id()
+    if type(exp_repo) is not str or not exp_repo.strip():
+        return False, "缺少当前仓库唯一标识 repo_id"
+    if canonical_model_id(sp.get("model")) != want_fb_model or canonical_model_id(ex.get("model")) != want_fb_model:
+        return False, "替补审查模型与策略要求（%s）不符" % want_fb_model
+    if sp.get("role") != "reviewer" or ex.get("role") != "reviewer":
+        return False, "高风险熔断替补仅允许 role=reviewer"
+    sp_blk = sp.get("block")
+    if type(sp_blk) is not str or not sp_blk.strip() or sp_blk != ex.get("block"):
+        return False, "spawn/exit 的 block 归属缺失或不一致"
+    if sp.get("repo_id") != exp_repo or ex.get("repo_id") != exp_repo:
+        return False, "spawn/exit 缺少与当前仓库匹配的 repo_id（禁止跨仓库复用熔断记录）"
+    if (sp.get("review_policy_mode") != "grok_circuit_open_distinct_model"
+            or ex.get("review_policy_mode") != "grok_circuit_open_distinct_model"):
+        return False, "spawn/exit 缺少一致的 review_policy_mode=grok_circuit_open_distinct_model"
+    if sp.get("review_lens") != want_fb_lens or ex.get("review_lens") != want_fb_lens:
+        return False, "spawn/exit 缺少一致的 review_lens=%s" % want_fb_lens
+    ce_sp = sp.get("circuit_evidence")
+    ce_ex = ex.get("circuit_evidence")
+    if not _strict_circuit_evidence_valid_and_equal(ce_sp, ce_ex):
+        return False, "spawn/exit 的 circuit_evidence 缺失、字段类型非法或不一致"
+    raw_sp_ts = sp.get("ts_epoch")
+    if type(raw_sp_ts) not in (int, float) or not math.isfinite(float(raw_sp_ts)):
+        return False, "spawn 记录缺少有限数值 ts_epoch，拒绝验证熔断准入窗口"
+    sp_ts = float(raw_sp_ts)
+    opened_at = float(ce_sp["opened_at"])
+    admitted_at = float(ce_sp["admitted_at"])
+    open_until = float(ce_sp["open_until"])
+    cooldown = float(cb_cfg["cooldown_seconds"])
+    if sp_ts != admitted_at:
+        return False, "spawn.ts_epoch 与 circuit_evidence.admitted_at 不一致"
+    if not (opened_at <= sp_ts < opened_at + cooldown):
+        return False, "spawn.ts_epoch 不在严格熔断窗口 [opened_at, opened_at + cooldown) 内"
+    if open_until != float(opened_at + cooldown):
+        return False, "circuit_evidence.open_until 与策略冷却时长不符"
+    if ce_sp.get("repo_id") != exp_repo:
+        return False, "circuit_evidence.repo_id 与当前仓库不匹配"
+    reconstructed = _reconstruct_grok_circuit_evidence(
+        all_audit_rows, policy=policy, upto_idx=sp_idx, at_ts=sp_ts, expected_repo_id=exp_repo
+    )
+    if not reconstructed:
+        return False, "无法从 spawn 前的受审计 events.jsonl 重建有效的 Grok 熔断开启证据（拒收篡改、跨仓或过期的熔断记录）"
+    if not _strict_circuit_evidence_valid_and_equal(ce_sp, reconstructed):
+        return False, "circuit_evidence 与 spawn 前受审计 events.jsonl 重建的完整证据对象不一致"
+    return True, None
+
+
+def _admit_high_risk_grok_fallback(b, role, model, review_lens, all_audit_rows, *, policy=None, at_ts=None, expected_repo_id=None):
+    """Evaluate admission for risk=high Grok-circuit-open distinct-model fallback strictly before spawn.
+
+    Returns dict of fallback metadata (review_policy_mode, review_lens, circuit_evidence) if admitted,
+    or {} when not eligible (NEVER stamps fallback metadata unless all invariants hold!).
+    """
+    cb_cfg = v2_mod.grok_circuit_config(policy or MODELS_POLICY)
+    if block_risk(b) != "high":
+        return {}
+    if role != "reviewer":
+        return {}
+    if canonical_model_id(model) != canonical_model_id(cb_cfg["fallback_model"]):
+        return {}
+    if _norm_review_lens_value(review_lens) != cb_cfg["fallback_lens"]:
+        return {}
+    # Positively established writer/test-writer history must contain ZERO gpt family
+    _rk, writers, tws, _revs = _read_validated_block_security(b)
+    if not writers:
+        return {}
+    for m in writers + tws:
+        if model_family(m) == "gpt":
+            return {}
+    ce = _reconstruct_grok_circuit_evidence(
+        all_audit_rows, policy=policy, at_ts=at_ts, expected_repo_id=expected_repo_id
+    )
+    if not ce:
+        return {}
+    return {
+        "review_policy_mode": "grok_circuit_open_distinct_model",
+        "review_lens": cb_cfg["fallback_lens"],
+        "circuit_evidence": ce,
+    }
+
+
 def _emit_run_exit(*args, **kwargs):
     """Single unified exit-audit emitter for cmd_run: always computes and records consistent rc/cli_rc/proc_rc/will_retry."""
     cli_rc, kw = _build_run_exit_record(*args, **kwargs)
@@ -5315,37 +5915,25 @@ def _emit_exec_exit(
 
 
 def _validate_gpt_pi_binding(pi_prov, env):
-    """Fail-closed GPT Pi gateway & credential binding validation.
+    """Fail-closed GPT Pi gateway & credential binding validation (single TOML snapshot, TOCTOU-safe).
     Returns (ok, codex_key_or_none, validated_home_or_none, err_msg_or_none)."""
     validated_home = _resolve_user_home_dir(env=env)
     if not v2_mod.is_fully_qualified_home_dir(validated_home):
         return False, None, None, (
             "缺少有效的完全限定绝对路径用户主目录（HOME/USERPROFILE，Windows 须含盘符或 UNC 共享），拒绝在未固定 Pi 配置目录前查找供应商或注入凭据"
         )
-    codex_key, codex_key_src = v2_mod.resolve_codex_api_key(env)
     pi_url = _pi_provider_base_url(pi_prov, env=env)
     if not pi_url:
         return False, None, None, (
             "缺少或无法读取 Pi GPT 供应商 %r 的 baseUrl（%s/models.json），拒绝在未验证目标网关前启动 Pi"
             % (pi_prov or "gpt", _pi_agent_config_dir(env=env))
         )
-    if codex_key:
-        p_ok, p_err = v2_mod.check_codex_gateway_credential_binding(
-            {"base_url": pi_url}, codex_key_src, env=env
-        )
-        if not p_ok:
-            return False, None, None, p_err
-        return True, codex_key, validated_home, None
-    try:
-        info = v2_mod.validate_codex_gateway_url(pi_url, env=env)
-    except ValueError as exc:
-        return False, None, None, str(exc)
-    if info["host_trust"] == "untrusted":
-        return False, None, None, (
-            "Refused untrusted Pi GPT gateway destination %s (only loopback, RFC1918 LAN, or HTTPS with "
-            "MMM_ALLOW_REMOTE_CODEX_GATEWAY=1 permitted)" % info["host"]
-        )
-    return True, None, validated_home, None
+    d_ok, d_key, _d_src, _d_gw, d_err = v2_mod.resolve_codex_dispatch_credentials(
+        MODELS_POLICY, env=env, override_base_url=pi_url
+    )
+    if not d_ok:
+        return False, None, None, d_err
+    return True, d_key, validated_home, None
 
 
 def _pin_pi_config_env(runner_env, validated_home):
@@ -5417,7 +6005,8 @@ def cmd_run(a):
         rtag_dry = "%s-%s" % (ts_dry, rid_dry.split("-")[-1])
         run_meta_dry = {}
         cmd_dry = build_runner_cmd(o.role, o.model, o.prompt_file, wt, effort, bd, rtag_dry, o.block,
-                                   out_meta=run_meta_dry, snap_dir=None, cfg=cfg, head_sha=None)
+                                   out_meta=run_meta_dry, snap_dir=None, cfg=cfg, head_sha=None,
+                                   review_lens=o.review_lens)
         if run_meta_dry.get("codex_gw_err"):
             die(run_meta_dry["codex_gw_err"], code=7)
         if run_meta_dry.get("runner_kind") == "codex":
@@ -5573,9 +6162,20 @@ def cmd_run(a):
                         v2_mod.make_dir_writable_and_rmtree(snap_dir)
                         die("导出只读审查快照失败：%s" % exc)
                 run_meta = {}
+                pre_runner_kind = v2_mod.resolve_runner_kind(MODELS_POLICY, fam, o.role, env=os.environ)
+                pre_codex_disp = None
+                pre_codex_gw = _CODEX_GW_UNSET
+                pre_codex_gw_err = None
+                if pre_runner_kind == "codex":
+                    pre_codex_disp = v2_mod.resolve_codex_dispatch_credentials(MODELS_POLICY, env=os.environ)
+                    pre_codex_gw = pre_codex_disp[3]
+                    if not pre_codex_disp[0] and pre_codex_disp[3] is None:
+                        pre_codex_gw_err = pre_codex_disp[4]
                 try:
                     cmd = build_runner_cmd(o.role, o.model, o.prompt_file, wt, effort, bd, run_tag, o.block,
-                                           out_meta=run_meta, snap_dir=snap_dir, cfg=cfg, head_sha=attempt_pre_head)
+                                           out_meta=run_meta, snap_dir=snap_dir, cfg=cfg, head_sha=attempt_pre_head,
+                                           review_lens=o.review_lens,
+                                           pre_codex_gw=pre_codex_gw, pre_codex_gw_err=pre_codex_gw_err)
                 except BaseException:
                     if snap_dir:
                         v2_mod.make_dir_writable_and_rmtree(snap_dir)
@@ -5616,26 +6216,10 @@ def cmd_run(a):
                         )
                         print("Codex 网关配置拦截：%s" % v2_mod.redact_secrets(codex_gw_err), file=sys.stderr)
                         sys.exit(rc_gw)
-                    codex_key, _codex_key_src = v2_mod.resolve_codex_api_key(os.environ)
-                    if not codex_key:
-                        if snap_dir:
-                            v2_mod.make_dir_writable_and_rmtree(snap_dir)
-                        rc_mk = _emit_run_exit(
-                            o.block, run_id, o.role, o.model,
-                            final_status="error", reason="auth", proc_rc=None,
-                            error_subtype="missing_api_key", will_retry=False,
-                            isolation_level=iso_level, isolation_verified=(False if read_only else None),
-                            frozen_digest=f_digest, worktree_changed=False,
-                            log=log, stderr_log=err_log, out=out, head_sha=attempt_pre_head, extra=retry_meta,
-                        )
-                        print("未检测到 Cockpit Tools Codex API 密钥！请确认 ~/.codex/auth.json 包含有效的 Cockpit Tools 密钥或设置环境变量 MMM_CODEX_API_KEY（不消耗修复轮次）。", file=sys.stderr)
-                        sys.exit(rc_mk)
-                    try:
-                        gw_eff = codex_gw or v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=os.environ)
-                        bind_ok, bind_err = v2_mod.check_codex_gateway_credential_binding(gw_eff, _codex_key_src, env=os.environ)
-                    except ValueError as exc:
-                        bind_ok, bind_err = False, str(exc)
-                    if not bind_ok:
+                    if pre_codex_disp is None:
+                        pre_codex_disp = v2_mod.resolve_codex_dispatch_credentials(MODELS_POLICY, env=os.environ)
+                    d_ok, codex_key, _codex_key_src, gw_eff, bind_err = pre_codex_disp
+                    if not d_ok:
                         if snap_dir:
                             v2_mod.make_dir_writable_and_rmtree(snap_dir)
                         rc_bd = _emit_run_exit(
@@ -5648,6 +6232,19 @@ def cmd_run(a):
                         )
                         print("Codex 网关凭据绑定拦截：%s" % v2_mod.redact_secrets(bind_err), file=sys.stderr)
                         sys.exit(rc_bd)
+                    if not codex_key:
+                        if snap_dir:
+                            v2_mod.make_dir_writable_and_rmtree(snap_dir)
+                        rc_mk = _emit_run_exit(
+                            o.block, run_id, o.role, o.model,
+                            final_status="error", reason="auth", proc_rc=None,
+                            error_subtype="missing_api_key", will_retry=False,
+                            isolation_level=iso_level, isolation_verified=(False if read_only else None),
+                            frozen_digest=f_digest, worktree_changed=False,
+                            log=log, stderr_log=err_log, out=out, head_sha=attempt_pre_head, extra=retry_meta,
+                        )
+                        print("未检测到 Cockpit Tools Codex API 密钥！请确认 ~/.codex/auth.json、~/.codex/config.toml（experimental_bearer_token）包含有效的 Cockpit Tools 密钥或设置环境变量 MMM_CODEX_API_KEY（不消耗修复轮次）。", file=sys.stderr)
+                        sys.exit(rc_mk)
                     # Resolve & version-probe Codex binary ONLY AFTER gateway + credential authorization succeeds!
                     codex_bin_eff = _detect_codex_bin(model=o.model, wire_model=codex_wire_model, env=os.environ)
                     idx_cb = int(run_meta.get("codex_bin_argv_idx") or 0)
@@ -5743,6 +6340,10 @@ def cmd_run(a):
                 orca_sess = orca_mod.OrcaLiveSession(wt, cli_flag=o.orca_ui, dry_run=False, guard_paths=[os.path.dirname(out)])
                 spawn_emitted = False
                 exit_emitted = False
+                cur_repo_id = _current_repo_id()
+                fallback_meta = {}
+                post_spawn_extra = dict(retry_meta)
+                post_spawn_extra["repo_id"] = cur_repo_id
                 parent_pid = os.getpid()
                 parent_ct = orca_mod._pid_create_time(parent_pid)
                 prompt_stdin_f = None
@@ -5784,6 +6385,18 @@ def cmd_run(a):
                             with open(state_file(o.block), "a", encoding="utf-8") as f:
                                 f.write("writer_model: %s  [%s]\n" % (o.model, now()))
                             win_locked_frozen.extend(_win_acquire_frozen_ro(o.block, wt, run_id, parent_pid, parent_ct))
+                        # WS1: Evaluate Grok-circuit-open distinct-model fallback strictly right before spawn (after queueing & Orca start)
+                        spawn_ts = time.time()
+                        fallback_meta = _admit_high_risk_grok_fallback(
+                            o.block, o.role, o.model, o.review_lens, _read_audit_events(),
+                            policy=MODELS_POLICY, at_ts=spawn_ts, expected_repo_id=cur_repo_id,
+                        )
+                        if not fallback_meta and _norm_review_lens_value(o.review_lens) != "standard":
+                            fallback_meta = {"review_lens": _norm_review_lens_value(o.review_lens)}
+                        post_spawn_extra = dict(retry_meta)
+                        post_spawn_extra["repo_id"] = cur_repo_id
+                        if fallback_meta:
+                            post_spawn_extra.update(fallback_meta)
                         exec_argv = (cmd if runner_kind == "codex" else _normalize_exec_argv(cmd, env=runner_env))
                         proc = subprocess.Popen(exec_argv, cwd=sub_cwd, env=runner_env,
                                                 stdin=(prompt_stdin_f if prompt_stdin_f is not None else subprocess.DEVNULL),
@@ -5814,12 +6427,13 @@ def cmd_run(a):
                             input_sha=attempt_pre_head, pgid=proc.pid, pgid_create_time=child_ct,
                             parent_pid=parent_pid, parent_create_time=parent_ct,
                             log=log, stderr_log=err_log, out=out, cwd=sub_cwd,
+                            ts_epoch=spawn_ts,
                         )
                         if o.role == "arbitrator":
                             spawn_kw["dispute_run_ids"] = list(outstanding_dispute_run_ids or [])
                         if slot_wait_s >= 0.05:
                             spawn_kw["queue_wait_s"] = round(slot_wait_s, 3)
-                        spawn_kw.update(retry_meta)
+                        spawn_kw.update(post_spawn_extra)
                         event("spawn", **spawn_kw)
                         spawn_emitted = True
                     poll_step = min(0.5, max(0.05, float(max_think_min) * 60.0 / 15.0))
@@ -5887,6 +6501,8 @@ def cmd_run(a):
                             orca_sess.abort(abort_rsn)
                             if spawn_emitted and not exit_emitted:
                                 try:
+                                    _ex_ab_meta = dict(post_spawn_extra)
+                                    _ex_ab_meta["ts_epoch"] = time.time()
                                     _emit_run_exit(
                                         o.block, run_id, o.role, o.model,
                                         final_status="error", reason=abort_rsn, proc_rc=None,
@@ -5894,7 +6510,7 @@ def cmd_run(a):
                                         will_retry=False, isolation_level=iso_level,
                                         isolation_verified=(False if read_only else None),
                                         frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
-                                        head_sha=attempt_pre_head, extra=retry_meta,
+                                        head_sha=attempt_pre_head, extra=_ex_ab_meta,
                                     )
                                     exit_emitted = True
                                 except Exception:
@@ -5998,13 +6614,15 @@ def cmd_run(a):
                                     event("boundary_violation", block=o.block, run_id=run_id, model=o.model,
                                           details=tool_viols or [wd_state.boundary_violation])
                                     if spawn_emitted and not exit_emitted:
+                                        _ex_bv_meta = dict(post_spawn_extra)
+                                        _ex_bv_meta["ts_epoch"] = time.time()
                                         _rc_bv, _kw_bv = _build_run_exit_record(
                                             o.block, run_id, o.role, o.model,
                                             final_status="error", reason="boundary_violation", proc_rc=proc_rc,
                                             error_subtype=bv_sub, will_retry=False,
                                             isolation_level=iso_level, isolation_verified=False,
                                             frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
-                                            head_sha=post_head, extra=retry_meta,
+                                            head_sha=post_head, extra=_ex_bv_meta,
                                         )
                                         event("exit", **_kw_bv)
                                         exit_emitted = True
@@ -6017,13 +6635,15 @@ def cmd_run(a):
                                 orca_sess.abort("concurrent_worktree_change")
                                 rc_cw = v2_mod.classify_cli_exit("concurrent_worktree_change", "error")
                                 if spawn_emitted and not exit_emitted:
+                                    _ex_cw_meta = dict(post_spawn_extra)
+                                    _ex_cw_meta["ts_epoch"] = time.time()
                                     rc_cw = _emit_run_exit(
                                         o.block, run_id, o.role, o.model,
                                         final_status="error", reason="concurrent_worktree_change", proc_rc=proc_rc,
                                         error_subtype="concurrent_worktree_change", will_retry=False,
                                         isolation_level=iso_level, isolation_verified=False,
                                         frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
-                                        head_sha=post_head, extra=retry_meta,
+                                        head_sha=post_head, extra=_ex_cw_meta,
                                     )
                                     exit_emitted = True
                                 die("隔离快照盲审期间检测到外部并发修改了工作树或分支头，本轮审查作废（未回滚外部改动）", code=rc_cw)
@@ -6035,12 +6655,14 @@ def cmd_run(a):
                             bad_list = sorted(touched | dirty_violation)
                             event("reviewer_write_violation", block=o.block, run_id=run_id, model=o.model, files=bad_list)
                             if spawn_emitted and not exit_emitted:
+                                _ex_rw_meta = dict(post_spawn_extra)
+                                _ex_rw_meta["ts_epoch"] = time.time()
                                 _rc_rw, _kw_rw = _build_run_exit_record(
                                     o.block, run_id, o.role, o.model,
                                     final_status="error", reason="reviewer_write_violation", proc_rc=proc_rc,
                                     will_retry=False, isolation_level=iso_level, isolation_verified=False,
                                     frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
-                                    head_sha=attempt_pre_head, extra=retry_meta,
+                                    head_sha=attempt_pre_head, extra=_ex_rw_meta,
                                 )
                                 event("exit", **_kw_rw)
                                 exit_emitted = True
@@ -6077,13 +6699,15 @@ def cmd_run(a):
                             orca_sess.abort("test_writer_violation")
                             rc_tw = v2_mod.classify_cli_exit("test_writer_violation", "error")
                             if spawn_emitted and not exit_emitted:
+                                _ex_tw_meta = dict(post_spawn_extra)
+                                _ex_tw_meta["ts_epoch"] = time.time()
                                 rc_tw = _emit_run_exit(
                                     o.block, run_id, o.role, o.model,
                                     final_status="error", reason="test_writer_violation", proc_rc=proc_rc,
                                     error_subtype=("index_restore_failed" if idx_restore_err else None),
                                     will_retry=False, isolation_level=iso_level, isolation_verified=None,
                                     frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
-                                    head_sha=attempt_pre_head, extra=retry_meta,
+                                    head_sha=attempt_pre_head, extra=_ex_tw_meta,
                                 )
                                 exit_emitted = True
                             if idx_restore_err:
@@ -6216,9 +6840,10 @@ def cmd_run(a):
                             will_retry = True
 
                     if (not will_retry) and why != "boundary_violation" and out_bytes:
-                        _publish_exec_out_safely(out_bytes, out, os.path.dirname(out), run_tag)
+                        _publish_exec_out_safely(out_bytes, out, os.path.dirname(out), run_tag, bd=bd, cdir=coord())
 
-                    extra_exit = dict(retry_meta)
+                    extra_exit = dict(post_spawn_extra)
+                    extra_exit["ts_epoch"] = time.time()
                     if o.role == "arbitrator":
                         extra_exit["arbitrated_dispute_run_ids"] = list(outstanding_dispute_run_ids or [])
                     if review_file_line_refs is not None:
@@ -6245,12 +6870,26 @@ def cmd_run(a):
                     )
                     last_cli_rc = cli_rc
                     exit_emitted = True
+                    if fam == "grok":
+                        v2_mod.record_grok_circuit_outcome(
+                            final_status,
+                            why or "normal",
+                            run_id=run_id,
+                            retry_of=retry_meta.get("retry_of"),
+                            will_retry=bool(will_retry),
+                            source="block_run",
+                            env=os.environ,
+                            policy=MODELS_POLICY,
+                        )
                     print("退出码 %s（proc_rc=%s），状态 %s，原因 %s，裁决 %s，日志 %s，输出 %s" % (
                         cli_rc, proc_rc, final_status, why or "normal", review_verdict or arb_decision or "-", log, out))
                     orca_sess.finish(
                         proc_rc=proc_rc, cli_rc=cli_rc, final_status=final_status,
                         reason=why or "normal", review_verdict=review_verdict,
                         isolation_verified=iso_verified, elapsed_sec=(time.time() - start),
+                        arbitration_decision=arb_decision,
+                        arbitration_valid=arb_valid,
+                        arbitrator_independent=arb_independent,
                     )
                 finally:
                     if snap_dir and os.path.exists(snap_dir):
@@ -6258,6 +6897,8 @@ def cmd_run(a):
                     if spawn_emitted and not exit_emitted:
                         exc_info = sys.exc_info()[1]
                         try:
+                            _ex_int_meta = dict(post_spawn_extra)
+                            _ex_int_meta["ts_epoch"] = time.time()
                             _emit_run_exit(
                                 o.block, run_id, o.role, o.model,
                                 final_status="error", reason="internal_error", proc_rc=proc_rc,
@@ -6265,7 +6906,7 @@ def cmd_run(a):
                                 will_retry=False, isolation_level=iso_level,
                                 isolation_verified=(False if read_only else None),
                                 frozen_digest=f_digest, log=log, stderr_log=err_log, out=out,
-                                head_sha=attempt_pre_head, extra=retry_meta,
+                                head_sha=attempt_pre_head, extra=_ex_int_meta,
                             )
                             exit_emitted = True
                         except Exception:
@@ -6619,6 +7260,8 @@ def _parser_commit_help():
     p.add_argument("block")
     p.add_argument("-m", required=True)
     p.add_argument("--author", required=True)
+    p.add_argument("--writer-model", default=None)
+    p.add_argument("--allow-same-family-test", action="store_true")
     p.add_argument("--approved-direction", action="store_true")
     p.add_argument("--override-round-cap", action="store_true")
     p.add_argument("--reason", default=None)
@@ -6632,6 +7275,8 @@ def _parser_commit_core():
     p.add_argument("block")
     p.add_argument("-m", required=True)
     p.add_argument("--author", required=True)
+    p.add_argument("--writer-model", default=None)
+    p.add_argument("--allow-same-family-test", action="store_true")
     p.add_argument("--approved-direction", action="store_true")
     p.add_argument("--override-round-cap", action="store_true")
     p.add_argument("--reason", default=None)
@@ -6652,16 +7297,23 @@ def _precheck_commit(a):
         die("commit 参数 -m 与 --author 不能为空或含控制字符")
     if not re.fullmatch(r"[^<>\r\n\x00]*[^<> \t\r\n\x00][ \t]+<[^<> \t\r\n\x00@]+@[^<> \t\r\n\x00]+>", o.author):
         die("commit 参数 --author 格式必须为 '名字 <邮箱>'：%s" % repr(o.author))
+    if o.writer_model is not None:
+        _validate_direct_writer_model(o.writer_model, "--writer-model")
+    if o.allow_same_family_test and (not o.reason or len(_sanitize_single_line(o.reason)) < 6):
+        die("使用 --allow-same-family-test 必须同时传 --reason \"<不少于6字的具体原因>\" 以留存审计记录！")
     if o.override_round_cap and (not o.reason or len(_sanitize_single_line(o.reason)) < 6):
         die("使用 --override-round-cap 必须同时传 --reason \"<不少于6字的用户批准说明>\"！")
 
-def _commit_writer_meta(b):
-    """Determine whether this commit came from a successful spawned writer that actually modified the worktree, or coordinator direct edit."""
+def _commit_writer_meta(b, explicit_writer_model=None):
+    """Determine whether this commit came from a successful spawned writer that actually modified the worktree, or coordinator direct edit.
+
+    Preserves qualifying spawned_writer provenance; rejects conflicting explicit --writer-model by canonical ID.
+    """
     rows = _read_audit_events()
     saw_writer_since_commit = False
     last_writer_model = None
     for _ev, _ln, row in reversed(rows):
-        if row.get("block") != b:
+        if row.get("block") != b or row.get("source") == "standalone_exec":
             continue
         k = row.get("event")
         if k == "commit":
@@ -6675,9 +7327,53 @@ def _commit_writer_meta(b):
                 last_writer_model = row.get("model")
                 break
     if saw_writer_since_commit:
+        if explicit_writer_model is not None:
+            checked_exp = _validate_direct_writer_model(explicit_writer_model, "--writer-model")
+            if canonical_model_id(checked_exp) != canonical_model_id(last_writer_model):
+                die("拒绝提交：未提交的工作树改动来自已派工写手 %s，与显式声明的 --writer-model %s 不一致（禁止覆盖实际写手归属）！" % (
+                    last_writer_model, checked_exp))
         return {"writer_mode": "spawned_writer", "writer_model": last_writer_model}
-    coord_m = str(project_cfg().get("coordinator_model") or "gemini-4-neon")
+    coord_m = _resolve_coordinator_writer_model(explicit_writer_model=explicit_writer_model, env=os.environ)
     return {"writer_mode": "coordinator_direct", "coordinator_model": coord_m}
+
+
+def _validate_direct_commit_family_separation(b, wmeta, allow_same_family_test=False, reason=None):
+    """Enforce test/writer cross-family separation on coordinator_direct commits BEFORE staging or budget override.
+
+    Returns sanitized exemption reason string iff a normal-risk exemption is exercised, else None.
+    """
+    if wmeta.get("writer_mode") != "coordinator_direct":
+        return None
+    coord_m = wmeta.get("coordinator_model")
+    wfam = model_family(coord_m)
+    risk = block_risk(b)
+    if allow_same_family_test and risk == "high":
+        die("高风险块（risk=high）严禁使用 --allow-same-family-test 豁免直提交测写异家！")
+    same_tw = [tw for tw in block_test_writers(b) if model_family(tw) == wfam]
+    if not same_tw:
+        return None
+    if risk == "high":
+        die("违反『测写异家』铁律（高风险块禁止豁免）：块 %s 的测试编写模型 %s（%s 家）与直提交实现模型 %s（%s 家）属于同一家族！" % (
+            b, same_tw[0], wfam, coord_m, wfam))
+    if not allow_same_family_test:
+        die("违反『测写异家』规则：块 %s 的测试编写模型 %s（%s 家）与直提交实现模型 %s（%s 家）属于同一家族（非高风险块若需豁免请传 --allow-same-family-test --reason \"...\"）" % (
+            b, same_tw[0], wfam, coord_m, wfam))
+    rsn = _sanitize_single_line(reason or "")
+    if len(rsn) < 6:
+        die("使用 --allow-same-family-test 必须同时传 --reason \"<不少于6字的具体原因>\" 以留存审计记录！")
+    return rsn
+
+
+def _record_direct_commit_exemption(b, coord_m, rsn, sha):
+    if not rsn:
+        return
+    with open(state_file(b), "a", encoding="utf-8") as f:
+        f.write("same_family_test_exempt: role=writer model=%s reason=%s  [%s]\n" % (coord_m, rsn, now()))
+    hp = os.path.join(block_dir(b), "HANDOFF.md")
+    if os.path.exists(hp):
+        with open(hp, "a", encoding="utf-8") as f:
+            f.write("\n- [审计记录 %s] 测写异家豁免（writer / %s，SHA=%s）：%s\n" % (now(), coord_m, sha[:12], rsn))
+    event("same_family_test_exempt", block=b, role="writer", model=coord_m, reason=rsn, sha=sha)
 
 def _warn_if_block_bloated(b, wt, files):
     if len(files) > 12:
@@ -6702,6 +7398,10 @@ def _cmd_commit_std(a):
     if get_state(o.block) != "in_progress": die("块不是 in_progress")
     tprob = tdd_problem(o.block)
     if tprob: die("拒绝提交：%s" % tprob)
+    wmeta = _commit_writer_meta(o.block, explicit_writer_model=o.writer_model)
+    exempt_rsn = _validate_direct_commit_family_separation(
+        o.block, wmeta, allow_same_family_test=o.allow_same_family_test, reason=o.reason
+    )
     with _block_budget_flock(o.block):
         enforce_block_budget(o.block, override=o.override_round_cap, reason=o.reason, action_label="commit", is_commit=True)
     br = branches_of(o.block); wt = worktree_of(br[0]) if br else None
@@ -6735,7 +7435,6 @@ def _cmd_commit_std(a):
     errs, dirn = check_paths(o.block, files, approved=o.approved_direction, release_ok=release_ok)
     errs += check_frozen_tests(o.block, wt=wt)
     if errs or dirn: die("拒绝提交：\n  " + "\n  ".join(errs + ["方向变化：" + d for d in dirn]))
-    wmeta = _commit_writer_meta(o.block)
     _warn_if_block_bloated(o.block, wt, files)
     git("add", "-A", cwd=wt)
     if release_ok:
@@ -6746,6 +7445,8 @@ def _cmd_commit_std(a):
             die("拒绝提交（--release-xpass）：清单被复制/改名到别处：\n  " + "\n  ".join(cp))
     git("commit", "-q", "--author", o.author, "-m", o.m, cwd=wt, env=coord_env())
     sha = git("rev-parse", "HEAD", cwd=wt)
+    if exempt_rsn:
+        _record_direct_commit_exemption(o.block, wmeta["coordinator_model"], exempt_rsn, sha)
     event("commit", block=o.block, sha=sha, files=files, author=o.author, approved_direction=o.approved_direction, **wmeta)
     if wmeta.get("writer_mode") == "coordinator_direct" and wmeta.get("coordinator_model"):
         with open(state_file(o.block), "a", encoding="utf-8") as f:
@@ -6761,6 +7462,10 @@ def cmd_commit(a):
     if get_state(o.block) != "in_progress": die("块不是 in_progress")
     tprob = tdd_problem(o.block)
     if tprob: die("拒绝提交：%s" % tprob)
+    wmeta = _commit_writer_meta(o.block, explicit_writer_model=o.writer_model)
+    exempt_rsn = _validate_direct_commit_family_separation(
+        o.block, wmeta, allow_same_family_test=o.allow_same_family_test, reason=o.reason
+    )
     with _block_budget_flock(o.block):
         enforce_block_budget(o.block, override=o.override_round_cap, reason=o.reason, action_label="commit", is_commit=True)
     br = branches_of(o.block); wt = worktree_of(br[0]) if br else None
@@ -6806,7 +7511,6 @@ def cmd_commit(a):
         git("reset", "-q", cwd=wt)
         record_retire(o.block, "retire_commit", detail, False)
         die("拒绝提交（--retire-list）：\n  " + "\n  ".join(detail["errors"]))
-    wmeta = _commit_writer_meta(o.block)
     _warn_if_block_bloated(o.block, wt, files)
     try:
         git("commit", "-q", "--author", o.author, "-m", o.m, cwd=wt, env=coord_env())
@@ -6816,6 +7520,8 @@ def cmd_commit(a):
         record_retire(o.block, "retire_commit", detail, False)
         die("拒绝提交（--retire-list）：\n  " + "\n  ".join(detail["errors"]))
     sha = git("rev-parse", "HEAD", cwd=wt)
+    if exempt_rsn:
+        _record_direct_commit_exemption(o.block, wmeta["coordinator_model"], exempt_rsn, sha)
     event("commit", block=o.block, sha=sha, files=files, author=o.author, approved_direction=o.approved_direction, **wmeta)
     if wmeta.get("writer_mode") == "coordinator_direct" and wmeta.get("coordinator_model"):
         with open(state_file(o.block), "a", encoding="utf-8") as f:
@@ -7736,18 +8442,35 @@ def verify_review_provenance(b, model, rep_path, sha, rep_sha, self_review=False
     if not os.path.lexists(ev):
         return "缺少 events.jsonl，无法核对审查报告的 run --role reviewer provenance 派工来源"
     canon_m = canonical_model_id(model)
-    rows = [row for _, _, row in _read_audit_events()]
+    all_audit_tuples = _read_audit_events()
+    all_rows = [row for _, _, row in all_audit_tuples]
+    global_spawn_counts = {}
+    global_exit_counts = {}
     spawn_by_run = {}
-    for row in rows:
-        if row.get("event") == "spawn" and row.get("block") == b and row.get("run_id"):
-            spawn_by_run[row["run_id"]] = row
+    for idx_r, row in enumerate(all_rows):
+        if row.get("source") == "standalone_exec":
+            continue
+        rid_r = row.get("run_id")
+        if not rid_r or not isinstance(rid_r, str):
+            continue
+        ev_r = row.get("event")
+        if ev_r == "spawn":
+            global_spawn_counts[rid_r] = global_spawn_counts.get(rid_r, 0) + 1
+            if row.get("block") == b:
+                spawn_by_run[rid_r] = (idx_r, row)
+        elif ev_r == "exit":
+            global_exit_counts[rid_r] = global_exit_counts.get(rid_r, 0) + 1
     cur_fdig = current_frozen_digest(b)
     has_v2_fmeta = bool(read_frozen_meta(b))
     cfg = project_cfg()
     allow_win_agy = bool(cfg.get("allow_win_agy_audited_review", False))
     mismatch_reason = None
     is_high = (block_risk(b) == "high")
-    for row in reversed(rows):
+    cb_cfg_vp = v2_mod.grok_circuit_config(MODELS_POLICY)
+    fb_model_vp = canonical_model_id(cb_cfg_vp["fallback_model"])
+    cur_repo_id = _current_repo_id()
+    for ex_idx in range(len(all_rows) - 1, -1, -1):
+        row = all_rows[ex_idx]
         if row.get("source") == "standalone_exec":
             continue
         if not (row.get("event") == "exit" and row.get("block") == b and
@@ -7755,32 +8478,41 @@ def verify_review_provenance(b, model, rep_path, sha, rep_sha, self_review=False
                 canonical_model_id(row.get("model")) == canon_m and
                 os.path.realpath(os.path.expanduser(row.get("out") or "")) == rep_path):
             continue
-        is_v2 = bool(row.get("run_id") or row.get("schema_version", 1) >= 2)
-        if is_v2 or is_high:
-            if row.get("final_status") != "ok" or row.get("reason") != "normal" or row.get("rc") != 0:
-                mismatch_reason = "该审查运行终态失败（final_status=%s, reason=%s, proc_rc=%s），拒绝签发 review-pass 凭据" % (
-                    row.get("final_status"), row.get("reason"), row.get("proc_rc"))
+        rc_ok = _is_int_zero(row.get("rc"))
+        cli_rc_ok = _is_int_zero(row.get("cli_rc"))
+        if row.get("final_status") != "ok" or row.get("reason") != "normal" or not rc_ok or not cli_rc_ok:
+            mismatch_reason = "该审查运行终态失败或退出码非整型 0（final_status=%s, reason=%s, rc=%r, cli_rc=%r），拒绝签发 review-pass 凭据" % (
+                row.get("final_status"), row.get("reason"), row.get("rc"), row.get("cli_rc"))
+            continue
+        rid = row.get("run_id")
+        sp_pair = spawn_by_run.get(rid) if (rid and isinstance(rid, str)) else None
+        sp_idx, sp = sp_pair if sp_pair else (None, None)
+        if (not rid or not isinstance(rid, str) or not sp
+                or global_spawn_counts.get(rid) != 1 or global_exit_counts.get(rid) != 1
+                or sp_idx >= ex_idx
+                or sp.get("source") == "standalone_exec"
+                or sp.get("role") != row.get("role")
+                or canonical_model_id(sp.get("model")) != canon_m
+                or not sp.get("input_sha") or sp.get("input_sha") != row.get("head_sha")
+                or sp.get("frozen_digest") != row.get("frozen_digest")):
+            mismatch_reason = "该审查退出记录与配对 spawn run_id 的唯一性/时序/role/model/input_sha/frozen_digest 不一致（provenance 不完整）"
+            continue
+        if row.get("review_verdict") != "PASS":
+            mismatch_reason = "该审查运行裁决为 %s（非 PASS），显式拒签 review-pass" % repr(row.get("review_verdict"))
+            continue
+        iso_ok = row.get("isolation_verified")
+        if iso_ok is not True:
+            if not (not is_high and allow_win_agy and row.get("isolation_level") == "audited_non_sandboxed"):
+                mismatch_reason = "该审查运行未通过只读隔离验证（isolation_verified=%s, level=%s），拒绝签票" % (
+                    iso_ok, row.get("isolation_level"))
                 continue
-            rid = row.get("run_id")
-            sp = spawn_by_run.get(rid) if rid else None
-            if (not rid or not sp or sp.get("source") == "standalone_exec"
-                    or sp.get("role") != row.get("role")
-                    or canonical_model_id(sp.get("model")) != canon_m
-                    or not sp.get("input_sha") or sp.get("input_sha") != row.get("head_sha")
-                    or sp.get("frozen_digest") != row.get("frozen_digest")):
-                mismatch_reason = "该审查退出记录与配对 spawn run_id 的 role/model/input_sha/frozen_digest 不一致（provenance 不完整）"
-                continue
-            if row.get("review_verdict") != "PASS":
-                mismatch_reason = "该审查运行裁决为 %s（非 PASS），显式拒签 review-pass" % repr(row.get("review_verdict"))
-                continue
-            iso_ok = row.get("isolation_verified")
-            if iso_ok is not True:
-                if not (not is_high and allow_win_agy and row.get("isolation_level") == "audited_non_sandboxed"):
-                    mismatch_reason = "该审查运行未通过只读隔离验证（isolation_verified=%s, level=%s），拒绝签票" % (
-                        iso_ok, row.get("isolation_level"))
-                    continue
-        else:
-            if row.get("rc") != 0:
+        # WS1 B02: Unconditionally reject ordinary high-risk fallback-model (gpt-6.2-sol) issuance without valid circuit evidence!
+        if is_high and canon_m == fb_model_vp:
+            fb_ok_vp, fb_err_vp = _verify_fallback_circuit_evidence_at_spawn(
+                all_audit_tuples, sp_idx, sp, row, policy=MODELS_POLICY, expected_repo_id=cur_repo_id
+            )
+            if not fb_ok_vp:
+                mismatch_reason = "高风险块禁止签发未通过受审计 Grok 熔断替补校验的 %s 审查凭据：%s" % (fb_model_vp, fb_err_vp)
                 continue
         rec_head = row.get("head_sha")
         rec_out_sha = row.get("out_sha256")
@@ -7793,7 +8525,7 @@ def verify_review_provenance(b, model, rep_path, sha, rep_sha, self_review=False
         if rec_out_sha != rep_sha:
             mismatch_reason = "审查报告在 reviewer 退出后被改动（当前 SHA256 与 events.jsonl 中记录的 out_sha256 不一致）"
             continue
-        if cur_fdig and (is_v2 or has_v2_fmeta) and row.get("frozen_digest") != cur_fdig:
+        if cur_fdig and row.get("frozen_digest") != cur_fdig:
             mismatch_reason = "该审查报告绑定的是旧冻结测试版本（frozen_digest=%s），与当前冻结版本（%s）不一致，请重跑盲审" % (
                 row.get("frozen_digest"), cur_fdig)
             continue
@@ -7803,6 +8535,13 @@ def verify_review_provenance(b, model, rep_path, sha, rep_sha, self_review=False
             out_meta["isolation_level"] = row.get("isolation_level")
             out_meta["isolation_verified"] = row.get("isolation_verified")
             out_meta["review_verdict"] = row.get("review_verdict") or "PASS"
+            if sp is not None:
+                if sp.get("review_lens") and sp.get("review_lens") == row.get("review_lens"):
+                    out_meta["review_lens"] = row.get("review_lens")
+                if sp.get("review_policy_mode") and sp.get("review_policy_mode") == row.get("review_policy_mode"):
+                    out_meta["review_policy_mode"] = row.get("review_policy_mode")
+                if _strict_circuit_evidence_valid_and_equal(sp.get("circuit_evidence"), row.get("circuit_evidence")):
+                    out_meta["circuit_evidence"] = row.get("circuit_evidence")
         return None
     if mismatch_reason:
         return mismatch_reason
@@ -8050,6 +8789,12 @@ def cmd_review_pass(a):
         "sha256": rep_sha,
         "t": now(),
     }
+    if prov_meta.get("review_lens"):
+        rec["review_lens"] = prov_meta["review_lens"]
+    if prov_meta.get("review_policy_mode"):
+        rec["review_policy_mode"] = prov_meta["review_policy_mode"]
+    if isinstance(prov_meta.get("circuit_evidence"), dict):
+        rec["circuit_evidence"] = prov_meta["circuit_evidence"]
     _atomic_write_no_symlink(os.path.join(bd, "review-pass.json"), json.dumps(rec, ensure_ascii=False, indent=2) + "\n")
     rps_path = os.path.join(bd, "review-passes.json")
     rps = {"sha": sha, "passes": {}}
@@ -8109,24 +8854,40 @@ def review_pass_problem(b, sha, allow_merge_second_parent=False):
         cfg = project_cfg()
         allow_win_agy = bool(cfg.get("allow_win_agy_audited_review", False))
         all_audit_rows = _read_audit_events()
-        audit_rows = [row for _, _, row in all_audit_rows if row.get("block") == b]
         lock_shas = set(candidate_shas)
         if rec_sha:
             lock_shas.add(rec_sha)
         same_sha_err = _same_sha_unreconciled_fail_problem(b, lock_shas, all_audit_rows)
         if same_sha_err:
             return same_sha_err
-        spawn_by_run = {
-            r["run_id"]: r for r in audit_rows
-            if r.get("event") == "spawn" and r.get("run_id") and r.get("source") != "standalone_exec"
-        }
-        exit_by_run = {
-            r["run_id"]: r for r in audit_rows
-            if r.get("event") == "exit" and r.get("run_id") and r.get("source") != "standalone_exec"
-        }
+        global_spawn_counts = {}
+        global_exit_counts = {}
+        spawn_by_run = {}
+        exit_by_run = {}
+        for idx_a, (_ev_a, _ln_a, r_a) in enumerate(all_audit_rows):
+            if r_a.get("source") == "standalone_exec":
+                continue
+            rid_a = r_a.get("run_id")
+            if not rid_a or not isinstance(rid_a, str):
+                continue
+            ev_a = r_a.get("event")
+            if ev_a == "spawn":
+                global_spawn_counts[rid_a] = global_spawn_counts.get(rid_a, 0) + 1
+                if r_a.get("block") == b:
+                    spawn_by_run[rid_a] = (idx_a, r_a)
+            elif ev_a == "exit":
+                global_exit_counts[rid_a] = global_exit_counts.get(rid_a, 0) + 1
+                if r_a.get("block") == b:
+                    exit_by_run[rid_a] = (idx_a, r_a)
         seen_run_ids = set()
         valid_models = []
         valid_families = set()
+        valid_pass_records = {}
+        cb_cfg_rp = v2_mod.grok_circuit_config(MODELS_POLICY)
+        fb_model_rp = canonical_model_id(cb_cfg_rp["fallback_model"])
+        fb_fam_rp = model_family(fb_model_rp)
+        fb_lens_rp = cb_cfg_rp["fallback_lens"]
+        cur_repo_id_rp = _current_repo_id()
         for model_key, rec in sorted(passes.items()):
             model = rec.get("model") or model_key
             canon_m = canonical_model_id(model)
@@ -8139,35 +8900,43 @@ def review_pass_problem(b, sha, allow_merge_second_parent=False):
             if cur_fdig and (has_v2_fmeta or bool(rec.get("run_id"))) and rec.get("frozen_digest") != cur_fdig:
                 return "盲审记录（%s）的 frozen_digest（%s）与当前冻结版本（%s）不符，请重跑盲审" % (
                     model, rec.get("frozen_digest"), cur_fdig)
+            sp_idx = None
+            sp = None
+            ex = None
             if not is_self:
                 rid = rec.get("run_id")
-                if not rid:
-                    if is_high:
-                        return "高风险块盲审记录（%s）缺少独立运行 run_id 凭据，拒绝放行" % model
-                else:
-                    if rid in seen_run_ids:
-                        return "盲审记录（%s）复用了相同的 run_id=%s，无法充当独立审查票据" % (model, rid)
-                    sp = spawn_by_run.get(rid)
-                    ex = exit_by_run.get(rid)
-                    if (not sp or not ex
-                            or sp.get("role") not in ("reviewer", "grok-reviewer")
-                            or ex.get("role") != sp.get("role")
-                            or canonical_model_id(sp.get("model")) != canon_m
-                            or canonical_model_id(ex.get("model")) != canon_m
-                            or not sp.get("input_sha") or sp.get("input_sha") != ex.get("head_sha")
-                            or sp.get("frozen_digest") != ex.get("frozen_digest")):
-                        return "盲审记录（%s, run_id=%s）缺少一致的 spawn/exit role/model/input_sha/frozen_digest 溯源记录，拒绝放行" % (model, rid)
-                    if (ex.get("final_status") != "ok" or ex.get("reason") != "normal"
-                            or ex.get("review_verdict") != "PASS"):
-                        return "盲审记录（%s, run_id=%s）对应的审计退出事件无效或非 PASS，拒绝放行" % (model, rid)
-                    if ex.get("head_sha") != rec_sha or (rec.get("sha256") and ex.get("out_sha256") != rec.get("sha256")):
-                        return "盲审记录（%s, run_id=%s）对应的审计提交 SHA 或报告哈希与票据不符，拒绝放行" % (model, rid)
-                    if cur_fdig and ex.get("frozen_digest") != cur_fdig:
-                        return "盲审记录（%s, run_id=%s）对应的审计退出记录 frozen_digest 过期，请重跑盲审" % (model, rid)
-                    if ex.get("isolation_verified") is not True:
-                        if is_high or not (allow_win_agy and ex.get("isolation_level") == "audited_non_sandboxed"):
-                            return "盲审记录（%s, run_id=%s）未通过只读隔离验证，拒绝放行" % (model, rid)
-                    seen_run_ids.add(rid)
+                if not rid or not isinstance(rid, str):
+                    return "盲审记录（%s）缺少独立运行 run_id 凭据（拒绝无溯源旧格式票据），拒绝放行" % model
+                if rid in seen_run_ids:
+                    return "盲审记录（%s）复用了相同的 run_id=%s，无法充当独立审查票据" % (model, rid)
+                sp_pair = spawn_by_run.get(rid)
+                ex_pair = exit_by_run.get(rid)
+                sp_idx, sp = sp_pair if sp_pair else (None, None)
+                ex_idx, ex = ex_pair if ex_pair else (None, None)
+                if (not sp or not ex
+                        or global_spawn_counts.get(rid) != 1 or global_exit_counts.get(rid) != 1
+                        or sp_idx >= ex_idx
+                        or sp.get("role") not in ("reviewer", "grok-reviewer")
+                        or ex.get("role") != sp.get("role")
+                        or canonical_model_id(sp.get("model")) != canon_m
+                        or canonical_model_id(ex.get("model")) != canon_m
+                        or not sp.get("input_sha") or sp.get("input_sha") != ex.get("head_sha")
+                        or sp.get("frozen_digest") != ex.get("frozen_digest")):
+                    return "盲审记录（%s, run_id=%s）缺少唯一且时序一致的 spawn/exit role/model/input_sha/frozen_digest 溯源记录，拒绝放行" % (model, rid)
+                rc_ok = _is_int_zero(ex.get("rc"))
+                cli_rc_ok = _is_int_zero(ex.get("cli_rc"))
+                if (ex.get("final_status") != "ok" or ex.get("reason") != "normal"
+                        or not rc_ok or not cli_rc_ok
+                        or ex.get("review_verdict") != "PASS"):
+                    return "盲审记录（%s, run_id=%s）对应的审计退出事件无效、退出码非整型 0 或非 PASS，拒绝放行" % (model, rid)
+                if ex.get("head_sha") != rec_sha or (rec.get("sha256") and ex.get("out_sha256") != rec.get("sha256")):
+                    return "盲审记录（%s, run_id=%s）对应的审计提交 SHA 或报告哈希与票据不符，拒绝放行" % (model, rid)
+                if cur_fdig and ex.get("frozen_digest") != cur_fdig:
+                    return "盲审记录（%s, run_id=%s）对应的审计退出记录 frozen_digest 过期，请重跑盲审" % (model, rid)
+                if ex.get("isolation_verified") is not True:
+                    if is_high or not (allow_win_agy and ex.get("isolation_level") == "audited_non_sandboxed"):
+                        return "盲审记录（%s, run_id=%s）未通过只读隔离验证，拒绝放行" % (model, rid)
+                seen_run_ids.add(rid)
             for w in block_writers(b) + block_test_writers(b):
                 if model_family(w) == rev_fam:
                     return "盲审记录违反写审异家：%s 与 %s 同属 %s 家" % (w, model, rev_fam)
@@ -8181,16 +8950,40 @@ def review_pass_problem(b, sha, allow_merge_second_parent=False):
             txt = raw.decode("utf-8", errors="replace")
             if v2_mod.parse_review_verdict(txt) != "PASS":
                 return "盲审报告缺少独立的 VERDICT: PASS 裁决行或含 FAIL/INVALID 标记：%s" % snap
+            # WS1 B02: Unconditionally validate EVERY high-risk fallback-model (gpt-6.2-sol) ticket
+            # before counting it, regardless of final family count!
+            if is_high and canon_m == fb_model_rp:
+                if sp is None or ex is None or sp_idx is None:
+                    return "高风险块替补模型 %s 缺少完整 spawn/exit 审计记录，拒绝放行" % fb_model_rp
+                ev_ok_u, ev_err_u = _verify_fallback_circuit_evidence_at_spawn(
+                    all_audit_rows, sp_idx, sp, ex, policy=MODELS_POLICY, expected_repo_id=cur_repo_id_rp
+                )
+                if not ev_ok_u:
+                    return "高风险块替补模型 %s 未通过受审计 Grok 熔断替补校验，拒绝放行：%s" % (fb_model_rp, ev_err_u)
+                if (rec.get("review_policy_mode") != "grok_circuit_open_distinct_model"
+                        or rec.get("review_lens") != fb_lens_rp
+                        or not _strict_circuit_evidence_valid_and_equal(rec.get("circuit_evidence"), sp.get("circuit_evidence"))):
+                    return "高风险块替补模型 %s 的 review-passes 票据字段与受审计 spawn 记录不一致，拒绝放行" % fb_model_rp
             if canon_m not in valid_models:
                 valid_models.append(canon_m)
             valid_families.add(rev_fam)
+            valid_pass_records[canon_m] = (rec, sp_idx, sp, ex)
         if is_high:
             if len(valid_models) < 2:
                 return "高风险块（risk=high）强制要求至少 2 位不同模型完成异家双审（当前仅登记 %d 位：%s）" % (len(valid_models), valid_models)
-            if len(valid_families) < 2:
-                return "高风险块（risk=high）强制要求 2 位盲审模型来自不同家族（当前均属于 %s 家：%s）" % (sorted(valid_families), valid_models)
             if not any(m in HIGH_RISK_REVIEWERS for m in valid_models):
                 return "高风险块（risk=high）的双审中必须包含至少 1 位安全终审模型（%s），当前：%s" % (sorted(HIGH_RISK_REVIEWERS), valid_models)
+            if len(valid_families) < 2:
+                # WS1: Only allow distinct-model fallback when Grok circuit was verifiably OPEN at fallback spawn time!
+                has_primary_hr = any((m in HIGH_RISK_REVIEWERS and m != fb_model_rp) for m in valid_models)
+                if not (valid_families == {fb_fam_rp} and fb_model_rp in valid_pass_records and has_primary_hr):
+                    fb_reason = (
+                        "除替补模型 %s 外必须包含至少 1 位高风险安全终审模型" % fb_model_rp
+                        if (valid_families == {fb_fam_rp} and fb_model_rp in valid_pass_records)
+                        else "仅允许在 Grok 熔断开启时使用 %s（%s 家）+ 高风险安全终审模型双审" % (fb_model_rp, fb_fam_rp)
+                    )
+                    return "高风险块（risk=high）强制要求 2 位盲审模型来自不同家族（当前均属于 %s 家：%s；Grok 熔断替补未通过：%s）" % (
+                        sorted(valid_families), valid_models, fb_reason)
         return None
     return "缺少异家盲审通过记录（请先运行 mmm-block review-pass %s %s --model <模型> --file <报告>）" % (b, sha[:12])
 
@@ -9812,11 +10605,14 @@ def _win_pin_plain_dir(dir_path):
 _EXEC_PUBLISH_LOCK_NAME = ".mmm-exec-publish.lock"
 
 
-def _publish_exec_out_safely(out_bytes, out, exec_out_dir, run_tag):
+def _publish_exec_out_safely(out_bytes, out, exec_out_dir, run_tag, bd=None, cdir=None):
     """Host-exclusive atomic publication: stage via O_CREAT|O_EXCL|_O_NOFOLLOW, copy prior --out to bak/ while keeping --out live for readers, then single atomic os.replace."""
     out_name = os.path.basename(out)
     if out_name == _EXEC_PUBLISH_LOCK_NAME:
         die("exec 输出路径 --out 不能使用保留锁文件名：" + _EXEC_PUBLISH_LOCK_NAME)
+    prot_hit = _is_protected_artifact_path(out, bd=bd, env=os.environ, cdir=cdir)
+    if prot_hit:
+        die("发布前拦截：禁止将 --out 指向%s：%s" % (prot_hit, out))
     o_bin = getattr(os, "O_BINARY", 0)
     tmp_name = ".%s.tmp-%s-%d-%s" % (out_name, run_tag, os.getpid(), os.urandom(4).hex())
     bak_name = "%s.pre-%s" % (out_name, run_tag)
@@ -9854,8 +10650,9 @@ def _publish_exec_out_safely(out_bytes, out, exec_out_dir, run_tag):
                     die("拒绝以报告文件覆写非普通文件/目录 --out：" + out)
                 old_fd = os.open(out_name, os.O_RDONLY | _O_NOFOLLOW | o_bin, dir_fd=out_dir_fd)
                 with os.fdopen(old_fd, "rb") as old_f:
-                    if not stat.S_ISREG(os.fstat(old_f.fileno()).st_mode):
-                        die("拒绝以报告文件覆写非普通文件/目录 --out：" + out)
+                    prot_fd_p = _is_protected_artifact_path(out, bd=bd, env=os.environ, cdir=cdir, fd=old_f.fileno())
+                    if prot_fd_p:
+                        die("拒绝覆写受保护文件或硬链接别名 --out（%s）：%s" % (prot_fd_p, out))
                     old_bytes = old_f.read()
                 try:
                     os.mkdir("bak", 0o700, dir_fd=out_dir_fd)
@@ -9874,7 +10671,10 @@ def _publish_exec_out_safely(out_bytes, out, exec_out_dir, run_tag):
                     bf.write(old_bytes)
                     bf.flush()
                     os.fsync(bf.fileno())
-            # Single atomic replacement: readers never observe a missing --out!
+            # Single atomic replacement: revalidate protected artifact identity before replacing!
+            prot_hit_pre = _is_protected_artifact_path(out, bd=bd, env=os.environ, cdir=cdir)
+            if prot_hit_pre:
+                die("原子替换前拦截：禁止覆写%s：%s" % (prot_hit_pre, out))
             os.replace(staged_posix_name, out_name, src_dir_fd=out_dir_fd, dst_dir_fd=out_dir_fd)
             staged_posix_name = None
         else:
@@ -9897,8 +10697,9 @@ def _publish_exec_out_safely(out_bytes, out, exec_out_dir, run_tag):
                     die("拒绝以报告文件覆写非普通文件/目录 --out：" + out)
                 old_fd = os.open(out, os.O_RDONLY | _O_NOFOLLOW | o_bin)
                 with os.fdopen(old_fd, "rb") as old_f:
-                    if not stat.S_ISREG(os.fstat(old_f.fileno()).st_mode):
-                        die("拒绝以报告文件覆写非普通文件/目录 --out：" + out)
+                    prot_fd_w = _is_protected_artifact_path(out, bd=bd, env=os.environ, cdir=cdir, fd=old_f.fileno())
+                    if prot_fd_w:
+                        die("拒绝覆写受保护文件或硬链接别名 --out（%s）：%s" % (prot_fd_w, out))
                     old_bytes = old_f.read()
                 out_bak_dir = os.path.join(exec_out_dir, "bak")
                 try:
@@ -9918,6 +10719,9 @@ def _publish_exec_out_safely(out_bytes, out, exec_out_dir, run_tag):
                     bf.write(old_bytes)
                     bf.flush()
                     os.fsync(bf.fileno())
+            prot_hit_win = _is_protected_artifact_path(out, bd=bd, env=os.environ, cdir=cdir)
+            if prot_hit_win:
+                die("原子替换前拦截：禁止覆写%s：%s" % (prot_hit_win, out))
             os.replace(staged_win_path, out)
             staged_win_path = None
     finally:
@@ -9973,15 +10777,29 @@ def cmd_exec(a):
         die("exec 输出路径 --out 不能是已存在的目录：" + out)
     if os.path.basename(out) == _EXEC_PUBLISH_LOCK_NAME:
         die("exec 输出路径 --out 不能使用保留锁文件名：" + _EXEC_PUBLISH_LOCK_NAME)
+    if _is_protected_artifact_path(out, env=os.environ):
+        die("exec 输出路径 --out 禁止指向受保护的控制面或熔断状态文件：" + out)
     exec_out_dir = os.path.dirname(out)
     os.makedirs(exec_out_dir, exist_ok=True)
-    audit_log = os.path.realpath(os.path.expanduser(o.audit_log)) if o.audit_log else os.path.join(exec_out_dir, "exec-events.jsonl")
+    if o.audit_log:
+        raw_al_exp = os.path.expanduser(o.audit_log)
+        if os.path.islink(raw_al_exp) or orca_mod._is_link_or_reparse(raw_al_exp):
+            die("exec --audit-log 不能是符号链接/重解析点：" + raw_al_exp)
+        if os.path.isdir(raw_al_exp):
+            die("exec --audit-log 不能是已存在的目录：" + raw_al_exp)
+        audit_log = os.path.realpath(raw_al_exp)
+    else:
+        audit_log = os.path.join(exec_out_dir, "exec-events.jsonl")
+    if os.path.islink(audit_log) or orca_mod._is_link_or_reparse(audit_log) or os.path.isdir(audit_log):
+        die("exec --audit-log 不能是符号链接/目录：" + audit_log)
+    if _is_protected_artifact_path(audit_log, env=os.environ):
+        die("exec --audit-log 禁止指向受保护的控制面或熔断状态文件：" + audit_log)
     os.makedirs(os.path.dirname(audit_log), exist_ok=True)
     effort = o.effort or v2_mod.default_effort_for(MODELS_POLICY, fam, o.role)
     max_think_min = o.max_think_min if o.max_think_min is not None else v2_mod.default_think_minutes(MODELS_POLICY, o.role)
     runner_kind = v2_mod.resolve_runner_kind(MODELS_POLICY, fam, o.role, env=os.environ)
 
-    def _build_exec_attempt(att_run_id, att_run_tag):
+    def _build_exec_attempt(att_run_id, att_run_tag, pre_codex_disp=None):
         att_log = os.path.join(exec_out_dir, "exec-%s-%s.log" % (o.role, att_run_tag))
         att_err = os.path.join(exec_out_dir, "exec-%s-%s.stderr.log" % (o.role, att_run_tag))
         att_pdir = os.path.join(exec_out_dir, ".mmm-exec-prompt-%s" % att_run_tag)
@@ -9998,11 +10816,16 @@ def cmd_exec(a):
         att_codex_gw_err = None
         att_pi_provider = None
         if runner_kind == "codex":
-            try:
-                att_codex_gw = v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=os.environ)
-            except ValueError as exc:
-                att_codex_gw = None
-                att_codex_gw_err = str(exc)
+            if pre_codex_disp is not None:
+                att_codex_gw = pre_codex_disp[3]
+                if not pre_codex_disp[0] and pre_codex_disp[3] is None:
+                    att_codex_gw_err = pre_codex_disp[4]
+            else:
+                try:
+                    att_codex_gw = v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=os.environ)
+                except ValueError as exc:
+                    att_codex_gw = None
+                    att_codex_gw_err = str(exc)
             att_wire_model = v2_mod.resolve_codex_model_id(MODELS_POLICY, o.model, env=os.environ)
             # Defer version probing until AFTER gateway + credential authorization succeeds!
             att_codex_bin = _detect_codex_bin(model=None, env=os.environ) if att_codex_gw_err is None else None
@@ -10093,7 +10916,24 @@ def cmd_exec(a):
         rec["event"] = ev_name
         rec["source"] = "standalone_exec"
         rec["schema_version"] = v2_mod.SCHEMA_VERSION
-        with open(audit_log, "a", encoding="utf-8", newline="\n") as af:
+        if os.path.islink(audit_log) or orca_mod._is_link_or_reparse(audit_log) or os.path.isdir(audit_log) or _is_protected_artifact_path(audit_log, env=os.environ):
+            die("拒绝写入受保护或非法 exec --audit-log：" + audit_log)
+        afd = os.open(audit_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW, 0o600)
+        try:
+            prot_afd = _is_protected_artifact_path(audit_log, env=os.environ, fd=afd)
+            if prot_afd:
+                die("拒绝写入受保护文件或硬链接别名 exec --audit-log（%s）：%s" % (prot_afd, audit_log))
+            if os.path.islink(audit_log) or orca_mod._is_link_or_reparse(audit_log):
+                die("拒绝写入符号链接/重解析点 exec --audit-log：" + audit_log)
+            if not os.path.samestat(os.fstat(afd), os.lstat(audit_log)):
+                die("检测到 exec --audit-log 路径在打开瞬间被替换，拒绝追加写入：" + audit_log)
+        except BaseException:
+            try:
+                os.close(afd)
+            except OSError:
+                pass
+            raise
+        with os.fdopen(afd, "a", encoding="utf-8", newline="\n") as af:
             af.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     max_retries, retry_base_sec = _resolve_ro_retry_config(read_only)
@@ -10105,7 +10945,11 @@ def cmd_exec(a):
         ts = ts_init if attempt == 0 else time.strftime("%Y%m%d-%H%M%S")
         run_tag = first_run_tag if attempt == 0 else ("%s-%s" % (ts, run_id.split("-")[-1]))
         retry_meta = ({"retry_of": first_run_id, "retry_attempt": attempt} if attempt > 0 else {})
-        spec = _build_exec_attempt(run_id, run_tag)
+        pre_exec_codex_disp = (
+            v2_mod.resolve_codex_dispatch_credentials(MODELS_POLICY, env=os.environ)
+            if runner_kind == "codex" else None
+        )
+        spec = _build_exec_attempt(run_id, run_tag, pre_codex_disp=pre_exec_codex_disp)
         cmd = spec["cmd"]
         log = spec["log"]
         err_log = spec["err_log"]
@@ -10148,22 +10992,10 @@ def cmd_exec(a):
                 )
                 print("Codex 网关配置拦截：%s" % v2_mod.redact_secrets(codex_gw_err), file=sys.stderr)
                 sys.exit(rc_gw)
-            codex_key, _codex_key_src = v2_mod.resolve_codex_api_key(os.environ)
-            if not codex_key:
-                rc_mk = _emit_exec_exit(
-                    _emit_exec, run_id, o.role, o.model,
-                    final_status="error", reason="auth", proc_rc=None,
-                    error_subtype="missing_api_key", will_retry=False,
-                    isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
-                )
-                print("未检测到 Cockpit Tools Codex API 密钥！请确认 ~/.codex/auth.json 包含有效的 Cockpit Tools 密钥或设置环境变量 MMM_CODEX_API_KEY。", file=sys.stderr)
-                sys.exit(rc_mk)
-            try:
-                gw_eff = codex_gw or v2_mod.resolve_codex_gateway_config(MODELS_POLICY, env=os.environ)
-                bind_ok, bind_err = v2_mod.check_codex_gateway_credential_binding(gw_eff, _codex_key_src, env=os.environ)
-            except ValueError as exc:
-                bind_ok, bind_err = False, str(exc)
-            if not bind_ok:
+            if pre_exec_codex_disp is None:
+                pre_exec_codex_disp = v2_mod.resolve_codex_dispatch_credentials(MODELS_POLICY, env=os.environ)
+            d_ok, codex_key, _codex_key_src, gw_eff, bind_err = pre_exec_codex_disp
+            if not d_ok:
                 rc_bd = _emit_exec_exit(
                     _emit_exec, run_id, o.role, o.model,
                     final_status="error", reason="auth", proc_rc=None,
@@ -10172,6 +11004,15 @@ def cmd_exec(a):
                 )
                 print("Codex 网关凭据绑定拦截：%s" % v2_mod.redact_secrets(bind_err), file=sys.stderr)
                 sys.exit(rc_bd)
+            if not codex_key:
+                rc_mk = _emit_exec_exit(
+                    _emit_exec, run_id, o.role, o.model,
+                    final_status="error", reason="auth", proc_rc=None,
+                    error_subtype="missing_api_key", will_retry=False,
+                    isolation_level=iso_level, isolation_verified=False, out=out, log=log, extra=retry_meta,
+                )
+                print("未检测到 Cockpit Tools Codex API 密钥！请确认 ~/.codex/auth.json、~/.codex/config.toml（experimental_bearer_token）包含有效的 Cockpit Tools 密钥或设置环境变量 MMM_CODEX_API_KEY。", file=sys.stderr)
+                sys.exit(rc_mk)
             # Resolve & version-probe Codex binary ONLY AFTER gateway + credential authorization succeeds!
             codex_bin_eff = _detect_codex_bin(model=o.model, wire_model=codex_wire_model, env=os.environ)
             cmd[0] = codex_bin_eff
@@ -10631,6 +11472,7 @@ def main():
             die("用法：log <事件> [k=v ...]")
         reserved_events = set(BLOCK_SCOPED_EVENTS) | {
             "init", "lock", "lock_takeover", "unlock", "unbind", "baseline", "ff_main", "standalone_exec",
+            "grok_circuit_open", "grok_circuit_state", "circuit_admission", "fallback_admitted",
         }
         if rest[0] in reserved_events:
             die("log 禁止使用系统保留审计事件名：%s" % repr(rest[0]))
@@ -10639,7 +11481,8 @@ def main():
             lk, lv = x.split("=", 1)
             if (not lk or lk.strip() != lk or _has_ctl_char(lk) or _has_ctl_char(lv)
                     or any(ord(ch) <= 0x20 or ch.isspace() for ch in lk)
-                    or lk in ("t", "event", "kind", "risk", "writer_model", "test_writer_model", "reviewer_model")):
+                    or lk in ("t", "event", "kind", "risk", "writer_model", "test_writer_model", "reviewer_model",
+                              "review_policy_mode", "review_lens", "circuit_evidence", "coordinator_model", "writer_mode", "repo_id")):
                 die("log 参数键名或取值非法（禁止保留/安全字段与控制字符）：%s" % repr(x))
             if lk == "block":
                 chkname(lv)

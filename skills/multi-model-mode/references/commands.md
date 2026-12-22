@@ -1,4 +1,4 @@
-# 调用命令、把关脚本与在用模型清单（v2.7.0 · Windows PowerShell & Bash 对照）
+# 调用命令、把关脚本与在用模型清单（v2.8.0 · Orca-First · Windows PowerShell & Bash 对照）
 
 ## 一、环境变量与各家额度查询（Quota & Readiness Check）
 
@@ -9,31 +9,34 @@
 $env:MMM_HOME = if ($env:MMM_HOME) { $env:MMM_HOME } else { "$HOME\.gemini\config\skills\multi-model-mode" }
 $MMM = "$env:MMM_HOME\scripts\mmm-block.cmd"
 
-# 1. 一键查看四家额度与号池明细（v2.7.0 三通道并发，默认总超时 45s，无需锁与 coordDir）：
-#    同时输出 Gemini/Claude (agy usage --json，正确识别 disabled) + Codex Cockpit 号池（含 API_KEY 模式与局域网提示）+ Grok sub2api 号池（抑制过期账期、显示暂停/过载截止时间）
+# 1. 一键查看四家额度与号池明细（v2.8.0 三通道并发，默认总超时 45s，无需锁与 coordDir）：
+#    同时输出 Gemini/Claude (agy usage --json，正确识别 disabled) + Codex 号池（本地非默认代理端口自动诚实识别为 external_proxy，不伪报 0/0）+ Grok sub2api 号池（抑制过期账期、显示暂停/过载截止时间）
 & $MMM quota
-& $MMM quota --json           # 结构化 JSON 输出
+& $MMM quota --json           # 结构化 JSON 输出（含 gateway_mode: local_cockpit / external_proxy / remote_lan / remote）
 & $MMM quota --no-agy         # 仅查 Codex + Grok 号池（秒出）
 & $MMM quota --timeout 45     # 显式指定三通道共享单调截止时间（秒）
 
-# 单查 Gemini 4 与 Claude 5.5 精确剩余额度（agy 1.6.0 原生子命令）：
+# 单查 Gemini 4 与 Claude 5.5 精确剩余额度（agy 1.6.1 原生子命令）：
 & "$env:LOCALAPPDATA\agy\bin\agy.exe" usage --json
 
 # sub2api Grok 号池管理员密钥（仅存用户级环境变量，绝不写进配置文件；所有派工子进程会自动剔除该变量）：
 # [Environment]::SetEnvironmentVariable("MMM_SUB2API_ADMIN_KEY", "<你的sub2api管理员密钥>", "User")
 
-# 2. Codex / GPT 网关解析与凭据绑定（v2.7.0）：
+# 2. Codex / GPT 网关解析与单快照凭据绑定（v2.8.0）：
 #    base_url 解析顺序：MMM_CODEX_BASE_URL -> ~/.codex/config.toml 当前选中 model_provider 的 base_url -> http://localhost:60031/v1
+#    密钥解析顺序：MMM_CODEX_API_KEY -> OPENAI_API_KEY -> ~/.codex/auth.json -> ~/.codex/config.toml 当前选中 provider 的 experimental_bearer_token（单快照读取防 TOCTOU）
 #    凭据绑定：默认仅放行 loopback / RFC1918 私有局域网；公网 HTTPS 须显式设 MMM_ALLOW_REMOTE_CODEX_GATEWAY=1（公网 HTTP 永远拒绝）；
-#    隐式密钥（~/.codex/auth.json 或继承 OPENAI_API_KEY）访问非 loopback 地址时须与 ~/.codex/config.toml 规范目标一致，否则拦截退码 7。
+#    来自 config.toml 的 experimental_bearer_token 无论是否 loopback 均严格校检 canonical_destination 一致（防跨端口/跨目标串用），不匹配即退码 7。
 # 仅在需要显式覆盖时才设置环境变量：
 # $env:MMM_CODEX_API_KEY = "agt_codex_<你的密钥>"
-# $env:MMM_CODEX_BASE_URL = "http://localhost:60031/v1"  # 或本机局域网网关地址（RFC1918）
+# $env:MMM_CODEX_BASE_URL = "http://localhost:60031/v1"  # 或本机代理/RFC1918 局域网网关地址
 # $env:MMM_ALLOW_REMOTE_CODEX_GATEWAY = "1"              # 仅在确需访问公网 HTTPS 网关时显式启用
 # $env:MMM_CODEX_BIN = "<原生 codex.exe 绝对路径>"        # 显式指定兼容原生 codex 二进制（优先于自动发现）
-# $env:MMM_STRICT_CODEX_VERSION = "1"                    # 未知/无法解析的 codex 版本也直接阻断（默认对 gpt-6.3-astra 仅已知 <0.177.0 稳定版快速失败，未知版告警）
+# $env:MMM_STRICT_CODEX_VERSION = "1"                    # 未知/无法解析的 codex 版本也直接阻断
 # $env:MMM_CODEX_MODEL_MAP = "gpt-6.2-sol=gpt-6.1-sol"   # 若需将逻辑模型名映射到网关其他可用模型 ID
 # $env:MMM_GPT_WRITER_RUNNER = "pi"                      # 如需临时退回 pi 跑 GPT 写手
+# $env:MMM_COORD_MODEL = "gemini-4-neon"                 # 覆写协调者直提交归属模型（优先级：--writer-model > MMM_COORD_MODEL > project.json > gemini-4-neon）
+# $env:MMM_GROK_CIRCUIT_FILE = "<自定义路径>"             # 可选：自定义 Grok 熔断状态缓存文件路径（测试模式默认不写宿主目录；高风险准入仍以 events.jsonl 为准）
 
 # 3. 查看 GPT (Cockpit Tools `codex-pool`) 与 Grok (`grok-pool`) 渠道状态
 pi auth check --provider codex-pool
@@ -154,9 +157,13 @@ $env:MMM_COORD_OWNER = "main-coord"
 
 ### 6. 提交、门槛、异家盲审登记与一键收尾
 ```powershell
-# 1) 核对 TDD/豁免、未处于 amend-tests 窗口、进度感知熔断预算（5 轮软提醒 / 同点停滞 2 轮仲裁 / 不收敛 4 轮硬停 / 12 轮与 18 次安全硬顶）、allowed.txt 及全部 test_globs 冻结哈希后提交：
+# 1) 核对 TDD/豁免、未处于 amend-tests 窗口、进度感知熔断预算、测写异家（直提交支持 --writer-model / MMM_COORD_MODEL）、allowed.txt 及全部 test_globs 冻结哈希后提交：
 & $MMM commit <block> `
   -m "<块名>: <简明说明>" --author "coordinator <coord@local>"
+
+# [协调者以指定白名单模型直接编写并提交（若与 test-writer 同家，仅 risk=normal 允许加 --allow-same-family-test --reason）]：
+& $MMM commit <block> --writer-model claude-sonnet-5-5 `
+  -m "<块名>: 协调者直接实现" --author "coordinator <coord@local>"
 
 # [用户批准一次性续杯 +4 轮（有效 12->16 / 裸提交 18->22 / 不收敛 4->8），单块最多 1 次]：
 & $MMM commit <block> --override-round-cap --reason "用户批准最后 4 轮收尾" `
@@ -165,17 +172,28 @@ $env:MMM_COORD_OWNER = "main-coord"
 # 2) 在干净 git archive 副本中跑全套门禁：
 & $MMM gate <block> <SHA> --full
 
-# 3) 针对已提交的 SHA 派工强只读隔离异家盲审（严禁给只读角色传 --cwd；首选新旗舰 gpt-6.3-astra）：
+# 3) 针对已提交的 SHA 派工强只读隔离异家盲审（严禁给只读角色传 --cwd；高风险采用 GPT-first 顺序）：
 & $MMM run <block> `
   --role reviewer --model gpt-6.3-astra `
   --prompt-file <coordDir>\blocks\<block>\work\REVIEW.md `
-  --out <coordDir>\blocks\<block>\step4-review.out.md
+  --out <coordDir>\blocks\<block>\step4-review-astra.out.md
 
-# 4) 登记盲审通过凭据（强校验 run_id、final_status==ok、review_verdict==PASS、isolation_verified==true、frozen_digest）：
-# 注：risk=high 严禁 --self-review，必须有 2 份不同家族独立子进程强隔离盲审（如 gpt-6.3-astra + grok-4.7）
+# [高风险第二审：默认派 grok-4.7；仅当受审计 Grok 熔断开启且无 GPT 写测史时，允许派 gpt-6.2-sol --review-lens adversarial-security 替补]：
+& $MMM run <block> `
+  --role reviewer --model gpt-6.2-sol --review-lens adversarial-security `
+  --prompt-file <coordDir>\blocks\<block>\work\REVIEW.md `
+  --out <coordDir>\blocks\<block>\step4-review-sol-adv.out.md
+
+# 4) 登记盲审通过凭据（强校验 run_id、final_status==ok、整型 rc==cli_rc==0、review_verdict==PASS、isolation_verified==true、frozen_digest）：
+# 注：risk=high 严禁 --self-review，默认必须有 2 份不同家族独立子进程强隔离盲审（如 gpt-6.3-astra + grok-4.7）；仅当本仓受审计 Grok 熔断开启且无 GPT 写测史时允许 gpt-6.2-sol --review-lens adversarial-security 替补第二审
 & $MMM review-pass <block> <SHA> `
   --model gpt-6.3-astra `
-  --file <coordDir>\blocks\<block>\step4-review.out.md
+  --file <coordDir>\blocks\<block>\step4-review-astra.out.md
+
+# [高风险块登记第二份盲审通过凭据（默认 grok-4.7；本仓受审计熔断开启时为 gpt-6.2-sol）]：
+& $MMM review-pass <block> <SHA> `
+  --model gpt-6.2-sol `
+  --file <coordDir>\blocks\<block>\step4-review-sol-adv.out.md
 
 # 5) 一键收尾（前置 gate -> extra_gates -> merge -> 合后 gate -> extra_gates -> baseline-init -> [可选 --ff-main] -> set done）：
 & $MMM finish <block> <SHA> --ff-main
@@ -246,7 +264,7 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 & $MMM exec --role reviewer --model gpt-6.3-astra --cwd <目录> --prompt-file ... --out ... --no-orca-ui
 # 仅关闭异常未读红点提醒但保留实时透屏：
 # $env:MMM_ORCA_ATTENTION = "off"
-# Orca CLI 发现优先级：MMM_ORCA_BIN > 经绝对路径单文件原生可执行校验的 ORCA_CLI_COMMAND > PATH > 默认安装路径（全量离线回归测试共 432 条 = 383 + 49）
+# Orca CLI 发现优先级：MMM_ORCA_BIN > 经绝对路径单文件原生可执行校验的 ORCA_CLI_COMMAND > PATH > 默认安装路径（工具链适配 Orca 1.4.317/318、agy 1.6.1、pi 1.11.0、codex 0.179.0、grok 1.0.116；全量离线回归测试共 462 条 = 432 + 30）
 
 # 2) 首次接入仓库（先核对真实路径，经用户确认后再注册或开启外部工作树可见性）：
 & $ORCA repo list --json
@@ -296,7 +314,7 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 
 ## 四、本机主力在用模型与顺位替补（同步于 `config/models-policy.json`）
 
-1. **Gemini 4 家（通过 `agy.exe` `1.6.0`）**
+1. **Gemini 4 家（通过 `agy.exe` `1.6.1`）**
    - `gemini-4-neon`：主力均衡总管统筹、列测试点、核对测试断言、主力写前端/常规实现、常规块亲审（`--self-review`）。
    - `gemini-4-carbon`：同家深度分流与顺位替补。
    - `gemini-helium`：极速轻量首选（`families.gemini.fast` 与 `routing.swarm_monitor` 第一顺位），专用于 Swarm `monitor` 盯盘、薄桥接专员、快速检索与常规轻量执行（**不进入** `high_risk_reviewers`）。

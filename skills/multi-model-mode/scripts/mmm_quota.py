@@ -442,27 +442,34 @@ def _empty_codex_result(err, gateway_mode="local_cockpit"):
     }
 
 
-def _detect_codex_gateway_mode(env_src):
+def _detect_codex_gateway_info(env_src):
     try:
         gw = v2_mod.resolve_codex_gateway_config(v2_mod.DEFAULT_POLICY, env=env_src)
         ht = gw.get("host_trust")
         if ht == "rfc1918_lan":
-            return "remote_lan"
-        if ht == "remote_opt_in":
-            return "remote"
-        if ht == "untrusted":
-            return "untrusted"
-        return "local_cockpit"
+            mode = "remote_lan"
+        elif ht == "remote_opt_in":
+            mode = "remote"
+        elif ht == "untrusted":
+            mode = "untrusted"
+        else:
+            mode = "local_cockpit"
+        return mode, gw
     except ValueError:
-        return "invalid"
+        return "invalid", None
     except Exception:
-        return "invalid"
+        return "invalid", None
+
+
+def _detect_codex_gateway_mode(env_src):
+    mode, _gw = _detect_codex_gateway_info(env_src)
+    return mode
 
 
 def collect_codex_pool(cockpit_dir=None, env=None):
     """Collect Codex/GPT pool account inventory, usage, and quotas from Cockpit Tools local read-only caches."""
     env_src = os.environ if env is None else env
-    gateway_mode = _detect_codex_gateway_mode(env_src)
+    gateway_mode, gw_cfg = _detect_codex_gateway_info(env_src)
     try:
         base = cockpit_dir or env_src.get("MMM_COCKPIT_DIR") or os.path.expanduser("~/.antigravity_cockpit")
         base = os.path.expanduser(str(base))
@@ -478,7 +485,8 @@ def collect_codex_pool(cockpit_dir=None, env=None):
         if not isinstance(la_data, dict):
             return _empty_codex_result("invalid codex_local_access.json root", gateway_mode=gateway_mode)
         raw_ids = la_data.get("accountIds")
-        # Immediately extract only accountIds and discard the loaded dict (which may hold apiKey).
+        la_port = la_data.get("port")
+        # Immediately extract only accountIds and port, discarding the loaded dict (which may hold apiKey).
         if not isinstance(raw_ids, list):
             del la_data
             return _empty_codex_result("invalid codex_local_access.json: accountIds must be a list", gateway_mode=gateway_mode)
@@ -492,6 +500,46 @@ def collect_codex_pool(cockpit_dir=None, env=None):
                 pool_set.add(sx)
                 pool_ids.append(sx)
         del la_data
+
+        # WS2: External / proxy loopback port honesty (strict predicate: genuine empty raw_ids, real int ports 1..65535,
+        # explicit loopback source in config.toml or MMM_CODEX_BASE_URL, active_port != la_port).
+        active_port = None
+        if isinstance(gw_cfg, dict):
+            cdest = gw_cfg.get("canonical_destination")
+            if isinstance(cdest, (tuple, list)) and len(cdest) >= 3:
+                active_port = cdest[2]
+        external_proxy = (
+            gateway_mode == "local_cockpit"
+            and isinstance(gw_cfg, dict)
+            and gw_cfg.get("host_trust") == "loopback"
+            and raw_ids == []
+            and not pool_ids
+            and _is_real_int(la_port)
+            and _is_real_int(active_port)
+            and 1 <= la_port <= 65535
+            and 1 <= active_port <= 65535
+            and active_port != la_port
+            and gw_cfg.get("base_url_source") in ("env:MMM_CODEX_BASE_URL", "codex_config_toml")
+        )
+        if external_proxy:
+            return {
+                "ok": True,
+                "pool_count": 0,
+                "pool_inventory_available": False,
+                "quota_data_available": False,
+                "usage_data_available": False,
+                "authentication_status": "unknown",
+                "gateway_mode": "external_proxy",
+                "active_gateway_port": active_port,
+                "local_cockpit_port": la_port,
+                "plus": {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0},
+                "team": {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0},
+                "api_key": {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0},
+                "other": {"count": 0, "5h_sum": None, "weekly_sum": None, "sampled": 0},
+                "latest_observed_at": None,
+                "accounts": [],
+                "note": "当前走代理端口 :%d，本地 :%d 号池未启用活跃账号" % (active_port, la_port),
+            }
 
         # Read account metadata (plan_type, email, subscription_active_until)
         acc_meta = {}
@@ -1161,36 +1209,41 @@ def format_quota_report(report):
     cp = report.get("codex_pool") or {}
     lines.append("2. Codex / GPT 号池（Cockpit Tools 本地采样库）")
     if cp.get("ok"):
-        pl = cp.get("plus") or {}
-        tm = cp.get("team") or {}
-        ak = cp.get("api_key") or {}
-        parts = ["在池合计 %d 个账号" % cp.get("pool_count", 0)]
-        if pl.get("count", 0) or (not ak.get("count", 0)):
-            pl_5h = ("%s%%" % pl["5h_sum"]) if pl.get("5h_sum") is not None else "未知"
-            pl_wk = ("%s%%" % pl["weekly_sum"]) if pl.get("weekly_sum") is not None else "未知"
-            parts.append("PLUS(%d): 5h合计 %s / 周合计 %s" % (pl.get("count", 0), pl_5h, pl_wk))
-        if tm.get("count", 0) or (not ak.get("count", 0)):
-            tm_5h = ("%s%%" % tm["5h_sum"]) if tm.get("5h_sum") is not None else "未知"
-            tm_wk = ("%s%%" % tm["weekly_sum"]) if tm.get("weekly_sum") is not None else "未知"
-            parts.append("TEAM(%d): 5h合计 %s / 周合计 %s" % (tm.get("count", 0), tm_5h, tm_wk))
-        if ak.get("count", 0):
-            parts.append("API_KEY(%d): 百分比额度无采样(认证未探测)" % ak.get("count", 0))
-        if cp.get("latest_observed_at"):
-            parts.append("最近采样 %s" % _fmt_local_time(cp.get("latest_observed_at")))
-        lines.append("   - " + " | ".join(parts))
-        if cp.get("gateway_mode") in ("remote_lan", "remote"):
-            lines.append("   - 提示：当前 Codex 指向非本机网关（%s），本地 Cockpit 采样库仅反映本机缓存" % cp.get("gateway_mode"))
-        elif cp.get("gateway_mode") in ("untrusted", "invalid"):
-            lines.append("   - 警告：当前 Codex 网关配置不可信或非法（gateway_mode=%s），派工将被安全拦截" % cp.get("gateway_mode"))
-        if cp.get("note"):
-            lines.append("   - 说明：%s" % cp["note"])
-        for a in (cp.get("accounts") or []):
-            h5 = "%s%%" % a["5h_remaining_pct"] if a.get("5h_remaining_pct") is not None else "-"
-            wk = "%s%%" % a["weekly_remaining_pct"] if a.get("weekly_remaining_pct") is not None else "-"
-            req = a.get("requests") if a.get("requests") is not None else "-"
-            tok_s = _fmt_tokens_human(a.get("total_tokens"))
-            tok_part = ("  tokens=%s" % tok_s) if tok_s else ""
-            lines.append("     • %-20s [%-7s]  5h=%-4s  周=%-4s  累计请求=%s%s" % (a["account"], a["plan"], h5, wk, req, tok_part))
+        if cp.get("gateway_mode") == "external_proxy":
+            lines.append("   - 模式：外部/本地代理网关（external_proxy）")
+            if cp.get("note"):
+                lines.append("   - 说明：%s" % cp["note"])
+        else:
+            pl = cp.get("plus") or {}
+            tm = cp.get("team") or {}
+            ak = cp.get("api_key") or {}
+            parts = ["在池合计 %d 个账号" % cp.get("pool_count", 0)]
+            if pl.get("count", 0) or (not ak.get("count", 0)):
+                pl_5h = ("%s%%" % pl["5h_sum"]) if pl.get("5h_sum") is not None else "未知"
+                pl_wk = ("%s%%" % pl["weekly_sum"]) if pl.get("weekly_sum") is not None else "未知"
+                parts.append("PLUS(%d): 5h合计 %s / 周合计 %s" % (pl.get("count", 0), pl_5h, pl_wk))
+            if tm.get("count", 0) or (not ak.get("count", 0)):
+                tm_5h = ("%s%%" % tm["5h_sum"]) if tm.get("5h_sum") is not None else "未知"
+                tm_wk = ("%s%%" % tm["weekly_sum"]) if tm.get("weekly_sum") is not None else "未知"
+                parts.append("TEAM(%d): 5h合计 %s / 周合计 %s" % (tm.get("count", 0), tm_5h, tm_wk))
+            if ak.get("count", 0):
+                parts.append("API_KEY(%d): 百分比额度无采样(认证未探测)" % ak.get("count", 0))
+            if cp.get("latest_observed_at"):
+                parts.append("最近采样 %s" % _fmt_local_time(cp.get("latest_observed_at")))
+            lines.append("   - " + " | ".join(parts))
+            if cp.get("gateway_mode") in ("remote_lan", "remote"):
+                lines.append("   - 提示：当前 Codex 指向非本机网关（%s），本地 Cockpit 采样库仅反映本机缓存" % cp.get("gateway_mode"))
+            elif cp.get("gateway_mode") in ("untrusted", "invalid"):
+                lines.append("   - 警告：当前 Codex 网关配置不可信或非法（gateway_mode=%s），派工将被安全拦截" % cp.get("gateway_mode"))
+            if cp.get("note"):
+                lines.append("   - 说明：%s" % cp["note"])
+            for a in (cp.get("accounts") or []):
+                h5 = "%s%%" % a["5h_remaining_pct"] if a.get("5h_remaining_pct") is not None else "-"
+                wk = "%s%%" % a["weekly_remaining_pct"] if a.get("weekly_remaining_pct") is not None else "-"
+                req = a.get("requests") if a.get("requests") is not None else "-"
+                tok_s = _fmt_tokens_human(a.get("total_tokens"))
+                tok_part = ("  tokens=%s" % tok_s) if tok_s else ""
+                lines.append("     • %-20s [%-7s]  5h=%-4s  周=%-4s  累计请求=%s%s" % (a["account"], a["plan"], h5, wk, req, tok_part))
     else:
         lines.append("   - 状态：%s" % (cp.get("error") or "不可用"))
         if cp.get("gateway_mode") in ("untrusted", "invalid"):
@@ -1290,6 +1343,8 @@ def format_pool_cooldown_hint(family, pool_res):
             suffix = ("（%s）" % "，".join(details)) if details else ""
             return "Grok 号池当前可用 %d/%d%s" % (avail, total, suffix)
 
+        if pool_res.get("gateway_mode") == "external_proxy":
+            return str(pool_res.get("note") or "")
         pool_count = pool_res.get("pool_count")
         if not _is_real_int(pool_count) or pool_count < 0:
             return ""

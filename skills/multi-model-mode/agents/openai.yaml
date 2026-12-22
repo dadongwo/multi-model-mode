@@ -1,6 +1,6 @@
 interface:
   display_name: "多模型工作模式 (Multi-Model Mode)"
   short_description: "按额度与专长调度 Gemini、GPT、Grok、Claude：写审异家、先红后绿、沙箱隔离、脚本看门"
-  default_prompt: "使用 $multi-model-mode 先判断任务规模并核对额度：小修改直接完成；正式任务由 Neon (gemini-4-neon) 统筹（Swarm 盯盘/轻量杂活优先用 gemini-helium，替补 gemini-4-hydrogen，均不参与高风险终审），Claude 5.5 / GPT / Gemini 异家写先红测试与三家交叉辩论，Sol/Astra/Neon 实现，pi 强隔离下 GPT-6.3-Astra（及高风险块配 Grok 4.7）异家盲审；需要联网或查 X 资料时派 Grok 4.7 走 exec --role researcher 只读调研，通过脚本门槛后合并。"
+  default_prompt: "使用 $multi-model-mode（v2.8.0 Orca-First）先按三档路由判断规模并核对额度：Fast Lane 小改直接完成；Armored Normal/High 由 Neon (gemini-4-neon) 在 Orca Antigravity Chat 统筹（轻量盯盘用 gemini-helium，排除出高风险终审），Claude 5.5 优先写先红测试，Sol/Astra/Neon 实现，pi 强隔离下 GPT-6.3-Astra + Grok 4.7（Grok 受审计熔断开启时允许 gpt-6.2-sol --review-lens adversarial-security 替补）异家盲审；联网/X 调研走 Grok 4.7 exec --role researcher，过门禁后合入。"
 policy:
   allow_implicit_invocation: true

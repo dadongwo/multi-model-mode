@@ -1010,14 +1010,32 @@ def _viewer_script_path():
 
 
 _ATTENTION_OFF_VALUES = frozenset({"0", "off", "false", "no"})
+_ARB_HARD_STOP_DECISIONS = frozenset({"REJECT", "STOP", "BLOCK", "ESCALATE"})
 
 
-def _needs_attention(source, role, final_status, reason, review_verdict, isolation_verified, env=None):
+def _needs_attention(
+    source,
+    role,
+    final_status,
+    reason,
+    review_verdict,
+    isolation_verified,
+    env=None,
+    *,
+    arbitration_decision=None,
+    arbitration_valid=None,
+    arbitrator_independent=None,
+):
     """Return True only for audited block_run outcomes needing explicit human attention in Orca.
 
     Asymmetric signaling contract:
     - Only formal block runs (source == 'block_run') may trigger --unread.
-    - Fires on audited boundary_violation / reviewer_write_violation, or engine-verified reviewer FAIL.
+    - Fires on:
+      1) audited boundary_violation / reviewer_write_violation,
+      2) engine-verified isolated reviewer FAIL,
+      3) quota exhaustion/rate-limit error (final_status == 'error' and reason == 'quota'),
+      4) verified, independent, isolated current-run arbitrator hard-stop ruling
+         (REJECT / STOP / BLOCK / ESCALATE).
     - Suppressed cleanly when MMM_ORCA_ATTENTION is set to 0/off/false/no.
     """
     e = os.environ if env is None else env
@@ -1027,6 +1045,18 @@ def _needs_attention(source, role, final_status, reason, review_verdict, isolati
         return False
     if reason in ("boundary_violation", "reviewer_write_violation"):
         return True
+    if final_status == "error" and reason == "quota":
+        return True
+    if role == "arbitrator":
+        return (
+            final_status == "ok"
+            and reason == "normal"
+            and isolation_verified is True
+            and arbitration_valid is True
+            and arbitrator_independent is True
+            and isinstance(arbitration_decision, str)
+            and arbitration_decision in _ARB_HARD_STOP_DECISIONS
+        )
     return (
         role in ("reviewer", "grok-reviewer")
         and final_status == "ok"
@@ -1438,7 +1468,8 @@ class OrcaLiveSession:
             return True, self._events_path
 
     def finish(self, proc_rc, cli_rc, final_status, reason="normal",
-               review_verdict=None, isolation_verified=None, elapsed_sec=None):
+               review_verdict=None, isolation_verified=None, elapsed_sec=None,
+               arbitration_decision=None, arbitration_valid=None, arbitrator_independent=None):
         """Publish engine-verified final summary ONLY after formal exit audit is written."""
         if not self.enabled or self._dry_run or not self._run_id:
             return
@@ -1466,6 +1497,12 @@ class OrcaLiveSession:
                 "final_status": _redact_sensitive(final_status, max_len=32),
                 "reason": _redact_sensitive(reason or "normal", max_len=48),
                 "review_verdict": _redact_sensitive(review_verdict, max_len=24) if review_verdict else None,
+                "arbitration_decision": (
+                    _redact_sensitive(arbitration_decision, max_len=24)
+                    if isinstance(arbitration_decision, str) and arbitration_decision else None
+                ),
+                "arbitration_valid": arbitration_valid if isinstance(arbitration_valid, bool) else None,
+                "arbitrator_independent": arbitrator_independent if isinstance(arbitrator_independent, bool) else None,
                 "isolation_verified": isolation_verified if isinstance(isolation_verified, bool) else None,
                 "tool_count": self._tool_count,
                 "elapsed_sec": round(float(elapsed), 2),
@@ -1478,7 +1515,10 @@ class OrcaLiveSession:
 
             if (self._ready_event.is_set() and self._orca_ok
                     and self._matched_kind == "exact" and self._matched_selector and self._orca_bin):
-                verdict_part = (" (%s)" % rec["review_verdict"]) if rec["review_verdict"] else ""
+                tag_txt = rec["review_verdict"] or rec["arbitration_decision"] or (
+                    "quota" if (final_status == "error" and reason == "quota") else None
+                )
+                verdict_part = (" (%s)" % tag_txt) if tag_txt else ""
                 comment = _redact_sensitive(
                     "[MMM] %s%s %s %s" % (rec["final_status"], verdict_part, self._role, self._model),
                     max_len=100,
@@ -1492,6 +1532,9 @@ class OrcaLiveSession:
                     review_verdict,
                     isolation_verified,
                     env=self._env,
+                    arbitration_decision=arbitration_decision,
+                    arbitration_valid=arbitration_valid,
+                    arbitrator_independent=arbitrator_independent,
                 ):
                     args.append("--unread")
                 args.append("--json")

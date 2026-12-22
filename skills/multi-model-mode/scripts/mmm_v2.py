@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
-"""multi-model-mode v2.7.0 core helpers (policy, stream parsing, guard, snapshot, progress-aware budget)."""
+"""multi-model-mode v2.8.0 core helpers (policy, stream parsing, guard, snapshot, progress-aware budget, circuit breaker)."""
+import contextlib
+import datetime
 import hashlib
 import io
 import ipaddress
 import json
+import math
 import ntpath
 import os
 import re
@@ -16,6 +19,10 @@ import threading
 import time
 import unicodedata
 import urllib.parse
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 try:
     import tomllib as _tomllib
 except ImportError:
@@ -65,6 +72,12 @@ DEFAULT_POLICY = {
             "high_risk_reviewers": [],
             "max_concurrency": 1,
             "slot_wait_seconds": 180,
+            "circuit_breaker": {
+                "failure_threshold": 2,
+                "cooldown_seconds": 300,
+                "fallback_model": "gpt-6.2-sol",
+                "fallback_lens": "adversarial_security",
+            },
             "default_effort": {"test-writer": "medium", "reviewer": "high", "writer": "high", "arbitrator": "high", "researcher": "medium"},
         },
         "claude": {
@@ -554,6 +567,8 @@ def validate_codex_gateway_url(url, env=None):
         port = parsed.port
     except ValueError:
         raise ValueError("Malformed port in Codex gateway URL")
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Invalid port in Codex gateway URL (must be 1..65535)")
     raw_host = parsed.hostname or ""
     if not raw_host or raw_host != raw_host.strip() or any(c.isspace() for c in raw_host):
         raise ValueError("Missing or malformed hostname in Codex gateway URL")
@@ -622,64 +637,304 @@ def _strip_toml_comment_outside_quotes(raw_line):
     return "".join(out).strip()
 
 
-def _parse_toml_minimal_codex_provider(text):
-    """Minimal fallback parser for Python 3.10 extracting top-level model_provider and [model_providers.<id>].base_url."""
+def _is_valid_codex_bearer_token(val):
+    if not isinstance(val, str):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val):
+        return False
+    if val != val.strip():
+        return False
+    if not val.startswith("agt_codex_"):
+        return False
+    suffix = val[len("agt_codex_"):]
+    return bool(suffix) and not any(ch.isspace() for ch in suffix)
+
+
+def _is_regular_non_link_file(path):
+    """Fail-closed regular file check rejecting symlinks, reparse points, and link ancestors."""
+    if not isinstance(path, str) or not path or not os.path.isabs(path) or _has_ambiguous_dot_segments(path):
+        return False
+    if os.path.islink(path) or _path_or_ancestor_is_link_or_reparse(path):
+        return False
+    try:
+        st_l = os.lstat(path)
+        return stat.S_ISREG(st_l.st_mode)
+    except OSError:
+        return False
+
+
+def _unescape_toml_basic_string(raw):
+    """Strictly unescape TOML basic string; return None on unsupported escape syntax."""
+    out = []
+    i = 0
+    n = len(raw)
+    simple = {'b': '\b', 't': '\t', 'n': '\n', 'f': '\f', 'r': '\r', '"': '"', '\\': '\\'}
+    while i < n:
+        ch = raw[i]
+        if ch == '\\':
+            if i + 1 >= n:
+                return None
+            nxt = raw[i + 1]
+            if nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+            elif nxt == 'u' and i + 6 <= n:
+                hx = raw[i + 2:i + 6]
+                if not re.fullmatch(r"[0-9A-Fa-f]{4}", hx):
+                    return None
+                out.append(chr(int(hx, 16)))
+                i += 6
+            elif nxt == 'U' and i + 10 <= n:
+                hx = raw[i + 2:i + 10]
+                if not re.fullmatch(r"[0-9A-Fa-f]{8}", hx):
+                    return None
+                cp = int(hx, 16)
+                if cp > 0x10FFFF:
+                    return None
+                out.append(chr(cp))
+                i += 10
+            else:
+                return None
+        else:
+            if ord(ch) < 0x20 and ch != '\t':
+                return None
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+_TOML_SNAP_UNSET = object()
+
+
+def _parse_toml_section_header(sec_raw):
+    """Parse and canonicalize a TOML [section.key] header into a tuple of string segments, or None if malformed."""
+    if not isinstance(sec_raw, str):
+        return None
+    s = sec_raw.strip()
+    if not s:
+        return None
+    segs = []
+    i = 0
+    n = len(s)
+    bare_re = re.compile(r'^[A-Za-z0-9_-]+$')
+    while i < n:
+        while i < n and s[i] in (" ", "\t"):
+            i += 1
+        if i >= n:
+            return None
+        ch = s[i]
+        if ch == '"':
+            j = i + 1
+            esc = False
+            while j < n:
+                cj = s[j]
+                if esc:
+                    esc = False
+                elif cj == "\\":
+                    esc = True
+                elif cj == '"':
+                    break
+                j += 1
+            if j >= n or s[j] != '"':
+                return None
+            seg = _unescape_toml_basic_string(s[i + 1:j])
+            if seg is None or seg == "":
+                return None
+            segs.append(seg)
+            i = j + 1
+        elif ch == "'":
+            j = s.find("'", i + 1)
+            if j < 0:
+                return None
+            seg = s[i + 1:j]
+            if not seg:
+                return None
+            segs.append(seg)
+            i = j + 1
+        else:
+            j = i
+            while j < n and s[j] not in (".", " ", "\t"):
+                j += 1
+            seg = s[i:j]
+            if not seg or not bare_re.match(seg):
+                return None
+            segs.append(seg)
+            i = j
+        while i < n and s[i] in (" ", "\t"):
+            i += 1
+        if i < n:
+            if s[i] != ".":
+                return None
+            i += 1
+            if i >= n:
+                return None
+    return tuple(segs) if segs else None
+
+
+def _parse_toml_minimal_codex_provider_detail(text):
+    """Strict minimal TOML parser for Python 3.10 extracting selected model_provider, base_url, and experimental_bearer_token.
+
+    Rejects duplicate model_provider, duplicate canonical provider sections, duplicate keys in a provider section,
+    malformed headers, multiline strings, and unsupported escape sequences.
+    """
+    if not isinstance(text, str):
+        return None
     selected = None
-    in_section = None
-    provider_urls = {}
-    kv_re = re.compile(r'''^([A-Za-z0-9_.-]+)\s*=\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)')\s*$''')
+    seen_model_provider = False
+    in_section_tuple = None
+    seen_sections = set()
+    providers = {}
+    section_keys = {}
+    kv_re = re.compile(r'^([A-Za-z0-9_.-]+)\s*=\s*(.+)$')
     for raw_line in text.splitlines():
         line = _strip_toml_comment_outside_quotes(raw_line)
         if not line:
             continue
-        if line.startswith("[") and line.endswith("]"):
-            in_section = line[1:-1].strip()
+        if line.startswith("["):
+            if line.startswith("[[") or not line.endswith("]"):
+                return None
+            sec_raw = line[1:-1].strip()
+            if not sec_raw or "[" in sec_raw or "]" in sec_raw:
+                return None
+            sec_tuple = _parse_toml_section_header(sec_raw)
+            if sec_tuple is None:
+                return None
+            if sec_tuple in seen_sections:
+                return None
+            if sec_tuple[0] == "model_providers" and len(sec_tuple) != 2:
+                return None
+            seen_sections.add(sec_tuple)
+            in_section_tuple = sec_tuple
+            section_keys[sec_tuple] = set()
             continue
         m = kv_re.match(line)
         if not m:
+            if in_section_tuple is None or (in_section_tuple and in_section_tuple[0] == "model_providers"):
+                return None
             continue
         k = m.group(1)
-        v = m.group(2) if m.group(2) is not None else m.group(3)
-        if in_section is None and k == "model_provider":
-            selected = v.strip()
-        elif in_section and in_section.startswith("model_providers.") and k == "base_url":
-            pid = in_section[len("model_providers."):].strip().strip('"').strip("'")
-            provider_urls[pid] = v
-    if selected and selected in provider_urls and provider_urls[selected]:
-        return provider_urls[selected], selected
+        val_raw = m.group(2).strip()
+        if val_raw.startswith('"""') or val_raw.startswith("'''"):
+            return None
+        if in_section_tuple is None:
+            if k == "model_provider":
+                if seen_model_provider:
+                    return None
+                seen_model_provider = True
+                if len(val_raw) >= 2 and val_raw[0] == '"' and val_raw[-1] == '"':
+                    v = _unescape_toml_basic_string(val_raw[1:-1])
+                    if v is None:
+                        return None
+                elif len(val_raw) >= 2 and val_raw[0] == "'" and val_raw[-1] == "'":
+                    if "'" in val_raw[1:-1]:
+                        return None
+                    v = val_raw[1:-1]
+                else:
+                    return None
+                selected = v.strip()
+        elif len(in_section_tuple) == 2 and in_section_tuple[0] == "model_providers":
+            if k in section_keys[in_section_tuple]:
+                return None
+            section_keys[in_section_tuple].add(k)
+            if k in ("base_url", "experimental_bearer_token"):
+                if len(val_raw) >= 2 and val_raw[0] == '"' and val_raw[-1] == '"':
+                    v = _unescape_toml_basic_string(val_raw[1:-1])
+                    if v is None:
+                        return None
+                elif len(val_raw) >= 2 and val_raw[0] == "'" and val_raw[-1] == "'":
+                    if "'" in val_raw[1:-1]:
+                        return None
+                    v = val_raw[1:-1]
+                else:
+                    return None
+                pid = in_section_tuple[1]
+                if not pid or "." in pid:
+                    return None
+                providers.setdefault(pid, {})[k] = v
+    if not selected or selected not in providers:
+        return None
+    pobj = providers[selected]
+    base_url = pobj.get("base_url")
+    if not isinstance(base_url, str) or not base_url:
+        return None
+    raw_tok = pobj.get("experimental_bearer_token")
+    tok = raw_tok if _is_valid_codex_bearer_token(raw_tok) else None
+    return {
+        "provider": selected,
+        "base_url": base_url,
+        "experimental_bearer_token": tok,
+    }
+
+
+def _parse_toml_minimal_codex_provider(text):
+    """Minimal fallback parser for Python 3.10 extracting top-level model_provider and [model_providers.<id>].base_url."""
+    info = _parse_toml_minimal_codex_provider_detail(text)
+    if info and info.get("base_url") and info.get("provider"):
+        return info["base_url"], info["provider"]
     return None, None
 
 
-def _read_codex_config_toml_base_url(env=None, codex_config_path=None):
-    """Read ONLY the active model_provider's raw base_url from ~/.codex/config.toml using shared home resolution."""
+def _read_codex_config_toml_provider_snapshot(env=None, codex_config_path=None):
+    """Read a single immutable provider snapshot (provider, base_url, experimental_bearer_token, canonical_destination)
+    from ~/.codex/config.toml (never combining across tables and never falling back after tomllib parse errors)."""
     candidate = codex_config_path
     if candidate is None:
         home_dir = resolve_user_home_dir(env=env)
         if not home_dir:
-            return None, None
+            return None
         candidate = os.path.join(home_dir, ".codex", "config.toml")
-    if not candidate or not os.path.isfile(candidate) or os.path.islink(candidate):
-        return None, None
+    if not _is_regular_non_link_file(candidate):
+        return None
     try:
         with open(candidate, encoding="utf-8", errors="strict") as fh:
             raw = fh.read()
-        if _tomllib is not None:
-            data = _tomllib.loads(raw)
-            if not isinstance(data, dict):
-                return None, None
-            sel = data.get("model_provider")
-            provs = data.get("model_providers")
-            if isinstance(sel, str) and sel.strip() and isinstance(provs, dict):
-                pobj = provs.get(sel.strip())
-                if isinstance(pobj, dict) and isinstance(pobj.get("base_url"), str) and pobj["base_url"]:
-                    return pobj["base_url"], sel.strip()
-            return None, None
-        return _parse_toml_minimal_codex_provider(raw)
     except Exception:
-        return None, None
+        return None
+    if _tomllib is not None:
+        try:
+            data = _tomllib.loads(raw)
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        sel = data.get("model_provider")
+        provs = data.get("model_providers")
+        if not (isinstance(sel, str) and sel.strip() and isinstance(provs, dict)):
+            return None
+        sel_id = sel.strip()
+        pobj = provs.get(sel_id)
+        if not isinstance(pobj, dict):
+            return None
+        base_url = pobj.get("base_url")
+        if not isinstance(base_url, str) or not base_url:
+            return None
+        raw_tok = pobj.get("experimental_bearer_token")
+        tok = raw_tok if _is_valid_codex_bearer_token(raw_tok) else None
+        info = {"provider": sel_id, "base_url": base_url, "experimental_bearer_token": tok}
+    else:
+        info = _parse_toml_minimal_codex_provider_detail(raw)
+        if not info:
+            return None
+    env_src = os.environ if env is None else env
+    try:
+        url_info = validate_codex_gateway_url(info["base_url"], env=env_src)
+        info["canonical_destination"] = url_info["canonical_destination"]
+        info["host_trust"] = url_info["host_trust"]
+    except ValueError:
+        info["canonical_destination"] = None
+        info["host_trust"] = "invalid"
+    return info
 
 
-def resolve_codex_gateway_config(policy, env=None, codex_config_path=None):
+def _read_codex_config_toml_base_url(env=None, codex_config_path=None):
+    """Read ONLY the active model_provider's raw base_url from ~/.codex/config.toml using shared home resolution."""
+    snap = _read_codex_config_toml_provider_snapshot(env=env, codex_config_path=codex_config_path)
+    if snap and snap.get("base_url") and snap.get("provider"):
+        return snap["base_url"], snap["provider"]
+    return None, None
+
+
+def resolve_codex_gateway_config(policy, env=None, codex_config_path=None, _toml_snapshot=_TOML_SNAP_UNSET):
     """Resolve and strictly validate Codex gateway config (never permitting danger-full-access)."""
     cfg = dict(CODEX_DEFAULT_GATEWAY)
     base_url_source = "default"
@@ -697,7 +952,11 @@ def resolve_codex_gateway_config(policy, env=None, codex_config_path=None):
         cfg["base_url"] = str(raw_env_url)
         base_url_source = "env:MMM_CODEX_BASE_URL"
     else:
-        toml_url, _toml_prov = _read_codex_config_toml_base_url(env=env, codex_config_path=codex_config_path)
+        if _toml_snapshot is _TOML_SNAP_UNSET:
+            snap = _read_codex_config_toml_provider_snapshot(env=env, codex_config_path=codex_config_path)
+        else:
+            snap = _toml_snapshot
+        toml_url = snap.get("base_url") if isinstance(snap, dict) else None
         if toml_url:
             cfg["base_url"] = toml_url
             base_url_source = "codex_config_toml"
@@ -722,7 +981,7 @@ def resolve_codex_gateway_config(policy, env=None, codex_config_path=None):
     return cfg
 
 
-def check_codex_gateway_credential_binding(gateway_cfg, key_source, env=None, codex_config_path=None):
+def check_codex_gateway_credential_binding(gateway_cfg, key_source, env=None, codex_config_path=None, _toml_snapshot=_TOML_SNAP_UNSET):
     """Bind Codex credentials strictly to trusted canonical destinations before runner spawn."""
     if not isinstance(gateway_cfg, dict) or not gateway_cfg.get("base_url"):
         return False, "Missing Codex gateway configuration"
@@ -737,6 +996,22 @@ def check_codex_gateway_credential_binding(gateway_cfg, key_source, env=None, co
             "Refused untrusted Codex gateway destination %s (only loopback, RFC1918 LAN, or HTTPS with "
             "MMM_ALLOW_REMOTE_CODEX_GATEWAY=1 permitted)" % info["host"]
         )
+    # WS2 P0: experimental_bearer_token from ~/.codex/config.toml MUST match its originating provider's
+    # exact canonical destination (scheme, normalized_host, effective_port, normalized_base_path) BEFORE
+    # the loopback shortcut (so localhost:57921 != localhost:60031 and localhost != 127.0.0.1!).
+    if key_source == "codex_config_toml":
+        if _toml_snapshot is _TOML_SNAP_UNSET:
+            snap = _read_codex_config_toml_provider_snapshot(env=env, codex_config_path=codex_config_path)
+        else:
+            snap = _toml_snapshot
+        if not isinstance(snap, dict) or not snap.get("base_url") or not snap.get("canonical_destination"):
+            return False, "Configured ~/.codex/config.toml provider destination is missing or invalid"
+        if snap["canonical_destination"] != info["canonical_destination"]:
+            return False, (
+                "Refused codex_config_toml experimental_bearer_token for destination %s:%s not matching "
+                "selected ~/.codex/config.toml provider canonical destination" % (info["host"], info["port"])
+            )
+        return True, None
     if trust == "loopback":
         return True, None
     # For RFC1918 LAN or opted-in remote HTTPS:
@@ -745,17 +1020,19 @@ def check_codex_gateway_credential_binding(gateway_cfg, key_source, env=None, co
         return True, None
     # Implicit credentials (auth_json, inherited OPENAI_API_KEY, etc.) MUST match the canonical
     # destination configured in ~/.codex/config.toml (scheme, host, effective port, base path).
-    toml_url, _ = _read_codex_config_toml_base_url(env=env, codex_config_path=codex_config_path)
+    if _toml_snapshot is _TOML_SNAP_UNSET:
+        snap = _read_codex_config_toml_provider_snapshot(env=env, codex_config_path=codex_config_path)
+    else:
+        snap = _toml_snapshot
+    toml_url = snap.get("base_url") if isinstance(snap, dict) else None
     if not toml_url:
         return False, (
             "Refused implicit Codex credential (%s) for non-loopback destination %s without matching "
             "~/.codex/config.toml provider (set explicit MMM_CODEX_API_KEY instead)" % (key_source or "unknown", info["host"])
         )
-    try:
-        toml_info = validate_codex_gateway_url(toml_url, env=env_src)
-    except ValueError:
+    if not snap.get("canonical_destination"):
         return False, "Configured ~/.codex/config.toml gateway URL is invalid"
-    if toml_info["canonical_destination"] != info["canonical_destination"]:
+    if snap["canonical_destination"] != info["canonical_destination"]:
         return False, (
             "Refused implicit Codex credential (%s) for destination %s not matching ~/.codex/config.toml "
             "canonical destination" % (key_source or "unknown", info["host"])
@@ -1008,36 +1285,107 @@ def write_isolated_codex_home(codex_home_dir, gateway_cfg):
     return cfg_path
 
 
-def resolve_codex_api_key(env=None, auth_json_path=None):
-    """Resolve Cockpit Tools Codex API key from env or auth.json (rejecting legacy sk-* keys)."""
+def resolve_codex_api_key(env=None, auth_json_path=None, codex_config_path=None, _out_toml_snapshot=None):
+    """Resolve Cockpit Tools Codex API key from env, auth.json, or selected config.toml experimental_bearer_token."""
     env_src = os.environ if env is None else env
     primary = str(env_src.get("MMM_CODEX_API_KEY") or "").strip()
     if primary:
         return primary, "env:MMM_CODEX_API_KEY"
     openai_val = str(env_src.get("OPENAI_API_KEY") or "").strip()
-    if openai_val.startswith("agt_codex_"):
+    if _is_valid_codex_bearer_token(openai_val):
         return openai_val, "env:OPENAI_API_KEY"
     candidate_auth = auth_json_path
     if candidate_auth is None:
-        if env is None:
-            home_dir = os.path.expanduser("~")
-        elif os.name == "nt":
-            home_dir = str(env_src.get("USERPROFILE") or env_src.get("HOME") or "").strip()
-        else:
-            home_dir = str(env_src.get("HOME") or "").strip()
+        home_dir = resolve_user_home_dir(env=env)
         if home_dir:
             candidate_auth = os.path.join(home_dir, ".codex", "auth.json")
-    if candidate_auth and os.path.isfile(candidate_auth):
+    if candidate_auth and _is_regular_non_link_file(candidate_auth):
         try:
             with open(candidate_auth, encoding="utf-8", errors="replace") as fh:
                 data = json.load(fh)
             if isinstance(data, dict):
-                ak = str(data.get("OPENAI_API_KEY") or "").strip()
-                if ak.startswith("agt_codex_"):
+                ak = data.get("OPENAI_API_KEY")
+                if _is_valid_codex_bearer_token(ak):
                     return ak, "auth_json"
         except Exception:
             pass
+    snap = _read_codex_config_toml_provider_snapshot(env=env, codex_config_path=codex_config_path)
+    if isinstance(_out_toml_snapshot, dict) and isinstance(snap, dict):
+        _out_toml_snapshot.clear()
+        _out_toml_snapshot.update(snap)
+    if isinstance(snap, dict) and _is_valid_codex_bearer_token(snap.get("experimental_bearer_token")):
+        return snap["experimental_bearer_token"], "codex_config_toml"
     return None, None
+
+
+def resolve_codex_dispatch_credentials(policy, env=None, auth_json_path=None, codex_config_path=None, override_base_url=None):
+    """Single-snapshot TOCTOU-safe gateway + credential resolution and binding check per dispatch attempt.
+
+    Reads ~/.codex/config.toml AT MOST ONCE and returns (ok, key, key_source, gateway_cfg, error_msg).
+    Never places raw tokens inside gateway_cfg or error_msg.
+    """
+    env_src = os.environ if env is None else env
+    toml_snap = _read_codex_config_toml_provider_snapshot(env=env, codex_config_path=codex_config_path)
+    if override_base_url is not None:
+        try:
+            url_info = validate_codex_gateway_url(override_base_url, env=env_src)
+        except ValueError as exc:
+            return False, None, None, None, str(exc)
+        gw_cfg = {
+            "base_url": override_base_url,
+            "host_trust": url_info["host_trust"],
+            "is_local_or_lan": url_info["is_local_or_lan"],
+            "canonical_destination": url_info["canonical_destination"],
+        }
+    else:
+        try:
+            gw_cfg = resolve_codex_gateway_config(
+                policy, env=env_src, codex_config_path=codex_config_path, _toml_snapshot=toml_snap
+            )
+        except ValueError as exc:
+            return False, None, None, None, str(exc)
+
+    # Resolve key using the ALREADY-CAPTURED toml_snap (zero second TOML read!)
+    key = None
+    key_src = None
+    primary = str(env_src.get("MMM_CODEX_API_KEY") or "").strip()
+    if primary:
+        key, key_src = primary, "env:MMM_CODEX_API_KEY"
+    else:
+        openai_val = str(env_src.get("OPENAI_API_KEY") or "").strip()
+        if _is_valid_codex_bearer_token(openai_val):
+            key, key_src = openai_val, "env:OPENAI_API_KEY"
+        else:
+            cand_auth = auth_json_path
+            if cand_auth is None:
+                home_dir = resolve_user_home_dir(env=env)
+                if home_dir:
+                    cand_auth = os.path.join(home_dir, ".codex", "auth.json")
+            if cand_auth and _is_regular_non_link_file(cand_auth):
+                try:
+                    with open(cand_auth, encoding="utf-8", errors="replace") as fh:
+                        data = json.load(fh)
+                    if isinstance(data, dict) and _is_valid_codex_bearer_token(data.get("OPENAI_API_KEY")):
+                        key, key_src = data["OPENAI_API_KEY"], "auth_json"
+                except Exception:
+                    pass
+            if key is None and isinstance(toml_snap, dict) and _is_valid_codex_bearer_token(toml_snap.get("experimental_bearer_token")):
+                key, key_src = toml_snap["experimental_bearer_token"], "codex_config_toml"
+
+    if key is None:
+        if gw_cfg.get("host_trust") == "untrusted":
+            return False, None, None, gw_cfg, (
+                "Refused untrusted Codex gateway destination %s (only loopback, RFC1918 LAN, or HTTPS with "
+                "MMM_ALLOW_REMOTE_CODEX_GATEWAY=1 permitted)" % gw_cfg["canonical_destination"][1]
+            )
+        return True, None, None, gw_cfg, None
+
+    bind_ok, bind_err = check_codex_gateway_credential_binding(
+        gw_cfg, key_src, env=env_src, codex_config_path=codex_config_path, _toml_snapshot=toml_snap
+    )
+    if not bind_ok:
+        return False, None, key_src, gw_cfg, bind_err
+    return True, key, key_src, gw_cfg, None
 
 
 def classify_error_text(text):
@@ -3350,3 +3698,498 @@ def select_arbitrator(
         if cf != "unknown" and cf not in excluded:
             return cand, excluded
     return None, excluded
+
+
+# ---------------------------------------------------------------------------
+# WS1: Grok Provider Circuit Breaker (shared cache + strict logical accounting)
+# ---------------------------------------------------------------------------
+_GROK_CIRCUIT_QUALIFYING_REASONS = frozenset({"network", "quota"})
+
+
+def grok_circuit_config(policy=None):
+    """Return validated Grok circuit-breaker settings from policy/DEFAULT_POLICY."""
+    src = policy if isinstance(policy, dict) else DEFAULT_POLICY
+    def_cb = DEFAULT_POLICY["families"]["grok"]["circuit_breaker"]
+    raw_cb = (((src.get("families") or {}).get("grok") or {}).get("circuit_breaker")) or {}
+    if not isinstance(raw_cb, dict):
+        raw_cb = {}
+
+    def _pos_int(val, fallback, lo=1, hi=86400):
+        if isinstance(val, int) and not isinstance(val, bool) and lo <= val <= hi:
+            return val
+        return fallback
+
+    fb_model = str(raw_cb.get("fallback_model") or def_cb["fallback_model"]).strip() or def_cb["fallback_model"]
+    fb_lens = str(raw_cb.get("fallback_lens") or def_cb["fallback_lens"]).strip() or def_cb["fallback_lens"]
+    return {
+        "failure_threshold": _pos_int(raw_cb.get("failure_threshold"), def_cb["failure_threshold"], lo=1, hi=20),
+        "cooldown_seconds": _pos_int(raw_cb.get("cooldown_seconds"), def_cb["cooldown_seconds"], lo=1, hi=3600),
+        "fallback_model": fb_model,
+        "fallback_lens": fb_lens,
+    }
+
+
+def resolve_grok_circuit_path(env=None):
+    """Resolve Grok circuit-breaker state path; returns None under test/CI mode when MMM_GROK_CIRCUIT_FILE is unset."""
+    env_src = os.environ if env is None else env
+    explicit = str(env_src.get("MMM_GROK_CIRCUIT_FILE") or "").strip()
+    if explicit:
+        if (not os.path.isabs(explicit) or _has_ambiguous_dot_segments(explicit)
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in explicit)):
+            return None
+        return explicit
+    test_mode = str(env_src.get("MMM_TEST_MODE") or "").strip().lower()
+    if test_mode and test_mode not in ("0", "false", "no", "off"):
+        return None
+    if str(env_src.get("PYTEST_CURRENT_TEST") or "").strip():
+        return None
+    ci_val = str(env_src.get("CI") or "").strip().lower()
+    if ci_val and ci_val not in ("0", "false", "no"):
+        return None
+    if os.name == "nt":
+        local_app = str(env_src.get("LOCALAPPDATA") or "").strip()
+        if local_app and is_fully_qualified_home_dir(local_app):
+            return os.path.join(local_app, "mmm-state", "grok-circuit.json")
+    home_dir = resolve_user_home_dir(env=env)
+    if not home_dir:
+        return None
+    return os.path.join(home_dir, ".cache", "mmm-state", "grok-circuit.json")
+
+
+def _default_grok_circuit_state(source_path=None):
+    return {
+        "version": 1,
+        "provider": "grok",
+        "circuit_epoch": 0,
+        "consecutive_failures": 0,
+        "logical_failure_ids": [],
+        "failure_run_ids": [],
+        "opened_at": None,
+        "open_until": None,
+        "open_reason": None,
+        "last_failure_reason": None,
+        "last_failure_run_id": None,
+        "last_failure_at": None,
+        "last_success_at": None,
+        "pool_blocked_until": None,
+        "is_open": False,
+        "remaining_sec": 0.0,
+        "source_path": source_path,
+    }
+
+
+def _finite_float_or_none(val):
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return None
+
+
+def _parse_iso_epoch(val):
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    if not isinstance(val, str) or not val.strip():
+        return None
+    s = val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return float(dt.timestamp())
+    except Exception:
+        return None
+
+
+def _normalize_grok_circuit_state(raw, now_ts, source_path=None):
+    st = _default_grok_circuit_state(source_path=source_path)
+    if not isinstance(raw, dict):
+        return st
+    ep = raw.get("circuit_epoch")
+    if isinstance(ep, int) and not isinstance(ep, bool) and ep >= 0:
+        st["circuit_epoch"] = ep
+    cf = raw.get("consecutive_failures")
+    if isinstance(cf, int) and not isinstance(cf, bool) and cf >= 0:
+        st["consecutive_failures"] = cf
+    for lk in ("logical_failure_ids", "failure_run_ids"):
+        lv = raw.get(lk)
+        if isinstance(lv, list):
+            st[lk] = [str(x) for x in lv if isinstance(x, str) and x.strip()][:16]
+    st["opened_at"] = _finite_float_or_none(raw.get("opened_at"))
+    st["open_until"] = _finite_float_or_none(raw.get("open_until"))
+    st["pool_blocked_until"] = _finite_float_or_none(raw.get("pool_blocked_until"))
+    st["last_failure_at"] = _finite_float_or_none(raw.get("last_failure_at"))
+    st["last_success_at"] = _finite_float_or_none(raw.get("last_success_at"))
+    for sk in ("open_reason", "last_failure_reason", "last_failure_run_id"):
+        sv = raw.get(sk)
+        if isinstance(sv, str) and sv.strip():
+            st[sk] = sv.strip()[:120]
+
+    # Clamp effective open window
+    eff_until = 0.0
+    eff_reason = None
+    if st["open_until"] is not None and st["open_until"] > now_ts:
+        eff_until = st["open_until"]
+        eff_reason = st["open_reason"] or "consecutive_upstream_failures"
+    if st["pool_blocked_until"] is not None and st["pool_blocked_until"] > now_ts:
+        if st["pool_blocked_until"] > eff_until:
+            eff_until = st["pool_blocked_until"]
+            eff_reason = "all_pool_accounts_unavailable"
+        elif eff_reason is None:
+            eff_reason = "all_pool_accounts_unavailable"
+    st["is_open"] = eff_until > now_ts
+    st["remaining_sec"] = round(max(0.0, eff_until - now_ts), 2) if st["is_open"] else 0.0
+    if st["is_open"] and eff_reason:
+        st["open_reason"] = eff_reason
+    return st
+
+
+def _ensure_safe_dir_incremental(dir_path):
+    """Validate all existing ancestors BEFORE any filesystem mutation, then create missing components
+    one-by-one while rejecting symlinks, reparse points/junctions, and non-directories at every step."""
+    if not dir_path or not os.path.isabs(dir_path) or _has_ambiguous_dot_segments(dir_path):
+        raise OSError("Refusing relative or ambiguous Grok circuit directory path")
+    norm = os.path.normpath(dir_path)
+    drive, tail = os.path.splitdrive(norm)
+    parts = [p for p in tail.replace("\\", "/").split("/") if p]
+    if drive:
+        cur = drive + os.sep
+    else:
+        cur = os.sep
+    # Phase 1: Verify every existing ancestor BEFORE creating anything!
+    probe = cur
+    missing_parts = []
+    hit_missing = False
+    for part in parts:
+        nxt = os.path.join(probe, part)
+        if not hit_missing and os.path.lexists(nxt):
+            if os.path.islink(nxt) or _path_or_ancestor_is_link_or_reparse(nxt) or not os.path.isdir(nxt):
+                raise OSError("Refusing symlink/reparse/non-directory ancestor in Grok circuit path: %s" % nxt)
+            probe = nxt
+        else:
+            hit_missing = True
+            missing_parts.append(part)
+    # Phase 2: Create missing components incrementally and re-verify each step
+    cur = probe
+    for part in missing_parts:
+        cur = os.path.join(cur, part)
+        try:
+            if os.name == "nt":
+                os.mkdir(cur)
+            else:
+                os.mkdir(cur, 0o700)
+        except FileExistsError:
+            pass
+        if os.path.islink(cur) or _path_or_ancestor_is_link_or_reparse(cur) or not os.path.isdir(cur):
+            raise OSError("Refusing symlink/reparse/non-directory component in Grok circuit path: %s" % cur)
+
+
+def _grok_circuit_parent_safe(path):
+    if not path or not os.path.isabs(path) or _has_ambiguous_dot_segments(path):
+        return False
+    parent = os.path.dirname(path)
+    if not parent:
+        return False
+    if os.path.lexists(parent):
+        if os.path.islink(parent) or _path_or_ancestor_is_link_or_reparse(parent) or not os.path.isdir(parent):
+            return False
+    else:
+        # Check deepest existing ancestor even when parent does not exist yet
+        probe = parent
+        while probe:
+            if os.path.lexists(probe):
+                if os.path.islink(probe) or _path_or_ancestor_is_link_or_reparse(probe) or not os.path.isdir(probe):
+                    return False
+                break
+            nxt = os.path.dirname(probe)
+            if nxt == probe:
+                break
+            probe = nxt
+    if os.path.lexists(path):
+        if os.path.islink(path) or _path_or_ancestor_is_link_or_reparse(path):
+            return False
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+@contextlib.contextmanager
+def _grok_circuit_flock(path):
+    lock_path = path + ".lock"
+    if not _grok_circuit_parent_safe(path) or not _grok_circuit_parent_safe(lock_path):
+        raise OSError("Refusing unsafe or symlinked Grok circuit lock path")
+    parent = os.path.dirname(lock_path)
+    if parent:
+        _ensure_safe_dir_incremental(parent)
+    if os.path.lexists(lock_path):
+        if os.path.islink(lock_path) or _path_or_ancestor_is_link_or_reparse(lock_path):
+            raise OSError("Refusing symlink/reparse Grok circuit lock file")
+        if not stat.S_ISREG(os.lstat(lock_path).st_mode):
+            raise OSError("Refusing non-regular Grok circuit lock file")
+    o_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock_path, o_flags, 0o600)
+    try:
+        st_fd = os.fstat(fd)
+        st_lk = os.lstat(lock_path)
+        if (not stat.S_ISREG(st_fd.st_mode)
+                or _path_or_ancestor_is_link_or_reparse(lock_path)
+                or not os.path.samestat(st_fd, st_lk)):
+            raise OSError("Refusing substituted or non-regular Grok circuit lock file")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    fh = os.fdopen(fd, "r+b")
+    try:
+        if os.name == "nt":
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
+        else:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if os.name == "nt":
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
+def _atomic_write_circuit_json(path, payload):
+    if not _grok_circuit_parent_safe(path):
+        raise OSError("Refusing symlinked or non-regular Grok circuit path")
+    parent = os.path.dirname(path)
+    if parent:
+        _ensure_safe_dir_incremental(parent)
+    if not _grok_circuit_parent_safe(path):
+        raise OSError("Refusing symlinked or non-regular Grok circuit path")
+    tmp = "%s.tmp.%d.%s" % (path, os.getpid(), secrets.token_hex(4))
+    data = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    o_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp, o_flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        if not _grok_circuit_parent_safe(path):
+            raise OSError("Refusing symlinked or non-regular Grok circuit path before replace")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_raw_grok_circuit_unlocked(path):
+    if not path or not os.path.lexists(path):
+        return None
+    if not _is_regular_non_link_file(path):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="strict") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def read_grok_circuit_state(env=None, policy=None, now_ts=None):
+    """Read Grok circuit-breaker state fail-open (refusing symlinks/reparse points)."""
+    now_v = float(time.time() if now_ts is None else now_ts)
+    path = resolve_grok_circuit_path(env=env)
+    if not path:
+        return _default_grok_circuit_state(source_path=None)
+    raw = _read_raw_grok_circuit_unlocked(path)
+    return _normalize_grok_circuit_state(raw, now_v, source_path=path)
+
+
+def record_grok_circuit_outcome(
+    final_status,
+    reason,
+    run_id=None,
+    *,
+    retry_of=None,
+    will_retry=False,
+    source=None,
+    env=None,
+    policy=None,
+    now_ts=None,
+):
+    """Update shared Grok circuit-breaker cache strictly on completed logical block runs.
+
+    - Excludes will_retry=True and source=='standalone_exec'.
+    - Only reason in ('network', 'quota') increments; ok/normal resets; other reasons do not increment.
+    - Deduplicates logical runs by (retry_of or run_id).
+    """
+    now_v = float(time.time() if now_ts is None else now_ts)
+    cfg = grok_circuit_config(policy)
+    path = resolve_grok_circuit_path(env=env)
+    if not path:
+        return _default_grok_circuit_state(source_path=None)
+    if will_retry or source == "standalone_exec":
+        return read_grok_circuit_state(env=env, policy=policy, now_ts=now_v)
+    fs = str(final_status or "").strip().lower()
+    rsn = str(reason or "normal").strip().lower() or "normal"
+    is_reset = (fs == "ok" and rsn == "normal")
+    is_qualifying_fail = (fs == "error" and rsn in _GROK_CIRCUIT_QUALIFYING_REASONS)
+    if not is_reset and not is_qualifying_fail:
+        return read_grok_circuit_state(env=env, policy=policy, now_ts=now_v)
+
+    logical_id = str(retry_of or run_id or "").strip() or None
+    rid_str = str(run_id or "").strip() or None
+    try:
+        with _grok_circuit_flock(path):
+            raw = _read_raw_grok_circuit_unlocked(path) or {}
+            st = _normalize_grok_circuit_state(raw, now_v, source_path=path)
+            if is_reset:
+                st["circuit_epoch"] = int(st.get("circuit_epoch") or 0) + 1
+                st["consecutive_failures"] = 0
+                st["logical_failure_ids"] = []
+                st["failure_run_ids"] = []
+                st["opened_at"] = None
+                st["open_until"] = None
+                st["open_reason"] = None
+                st["pool_blocked_until"] = None
+                st["last_success_at"] = now_v
+            else:
+                # Deduplicate by logical_id (retry_of or run_id)
+                lids = list(st.get("logical_failure_ids") or [])
+                fids = list(st.get("failure_run_ids") or [])
+                if logical_id is None or logical_id not in lids:
+                    if logical_id is not None:
+                        lids.append(logical_id)
+                    if rid_str is not None and rid_str not in fids:
+                        fids.append(rid_str)
+                    st["logical_failure_ids"] = lids[-16:]
+                    st["failure_run_ids"] = fids[-16:]
+                    st["consecutive_failures"] = int(st.get("consecutive_failures") or 0) + 1
+                    st["last_failure_reason"] = rsn
+                    st["last_failure_run_id"] = rid_str or logical_id
+                    st["last_failure_at"] = now_v
+                    if st["consecutive_failures"] >= cfg["failure_threshold"]:
+                        st["opened_at"] = now_v
+                        st["open_until"] = now_v + float(cfg["cooldown_seconds"])
+                        st["open_reason"] = "consecutive_upstream_failures"
+            persisted = {
+                "version": 1,
+                "provider": "grok",
+                "circuit_epoch": st["circuit_epoch"],
+                "consecutive_failures": st["consecutive_failures"],
+                "logical_failure_ids": st["logical_failure_ids"],
+                "failure_run_ids": st["failure_run_ids"],
+                "opened_at": st["opened_at"],
+                "open_until": st["open_until"],
+                "open_reason": st["open_reason"],
+                "last_failure_reason": st["last_failure_reason"],
+                "last_failure_run_id": st["last_failure_run_id"],
+                "last_failure_at": st["last_failure_at"],
+                "last_success_at": st["last_success_at"],
+                "pool_blocked_until": st["pool_blocked_until"],
+            }
+            _atomic_write_circuit_json(path, persisted)
+            return _normalize_grok_circuit_state(persisted, now_v, source_path=path)
+    except OSError:
+        return _default_grok_circuit_state(source_path=path)
+
+
+def sync_grok_circuit_from_pool(grok_pool_res, env=None, policy=None, now_ts=None):
+    """Sync pool_blocked_until from live mmm_quota.collect_grok_pool() output."""
+    now_v = float(time.time() if now_ts is None else now_ts)
+    cfg = grok_circuit_config(policy)
+    path = resolve_grok_circuit_path(env=env)
+    if not path:
+        return _default_grok_circuit_state(source_path=None)
+    if not isinstance(grok_pool_res, dict) or grok_pool_res.get("ok") is not True:
+        return read_grok_circuit_state(env=env, policy=policy, now_ts=now_v)
+    total = grok_pool_res.get("total")
+    if total is None:
+        total = grok_pool_res.get("total_count")
+    avail = grok_pool_res.get("available_count")
+    if (not isinstance(total, int) or isinstance(total, bool) or total <= 0
+            or not isinstance(avail, int) or isinstance(avail, bool) or avail < 0):
+        return read_grok_circuit_state(env=env, policy=policy, now_ts=now_v)
+
+    new_pool_until = None
+    if avail == 0:
+        earliest_ts = None
+        for acc in (grok_pool_res.get("accounts") or []):
+            if not isinstance(acc, dict) or acc.get("state") == "unavailable":
+                continue
+            blockers = []
+            for key in ("rate_limit_reset_at", "temp_unschedulable_until", "overload_until"):
+                ts = _parse_iso_epoch(acc.get(key))
+                if ts is not None and ts > now_v:
+                    blockers.append(ts)
+            if acc.get("weekly_exhausted") is True or acc.get("state") == "exhausted":
+                wk_ts = _parse_iso_epoch(acc.get("weekly_reset"))
+                if wk_ts is not None and wk_ts > now_v:
+                    blockers.append(wk_ts)
+            if blockers:
+                acct_unblock = max(blockers)
+                if earliest_ts is None or acct_unblock < earliest_ts:
+                    earliest_ts = acct_unblock
+        if earliest_ts is not None and earliest_ts > now_v:
+            new_pool_until = min(earliest_ts, now_v + 1800.0)
+        else:
+            new_pool_until = now_v + float(cfg["cooldown_seconds"])
+
+    try:
+        with _grok_circuit_flock(path):
+            raw = _read_raw_grok_circuit_unlocked(path) or {}
+            st = _normalize_grok_circuit_state(raw, now_v, source_path=path)
+            st["pool_blocked_until"] = new_pool_until
+            if new_pool_until is not None:
+                if not st.get("open_reason"):
+                    st["open_reason"] = "all_pool_accounts_unavailable"
+            elif st.get("open_reason") == "all_pool_accounts_unavailable":
+                st["open_reason"] = None
+            persisted = {
+                "version": 1,
+                "provider": "grok",
+                "circuit_epoch": st["circuit_epoch"],
+                "consecutive_failures": st["consecutive_failures"],
+                "logical_failure_ids": st["logical_failure_ids"],
+                "failure_run_ids": st["failure_run_ids"],
+                "opened_at": st["opened_at"],
+                "open_until": st["open_until"],
+                "open_reason": st["open_reason"],
+                "last_failure_reason": st["last_failure_reason"],
+                "last_failure_run_id": st["last_failure_run_id"],
+                "last_failure_at": st["last_failure_at"],
+                "last_success_at": st["last_success_at"],
+                "pool_blocked_until": st["pool_blocked_until"],
+            }
+            _atomic_write_circuit_json(path, persisted)
+            return _normalize_grok_circuit_state(persisted, now_v, source_path=path)
+    except OSError:
+        return _default_grok_circuit_state(source_path=path)

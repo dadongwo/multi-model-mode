@@ -307,7 +307,7 @@ class TestNeedsAttentionUnit(unittest.TestCase):
             self.assertIs(_attention(role=role), False, role)
 
     def test_ordinary_errors_never_trigger(self):
-        for reason in ("quota", "network", "timeout", "provider_error", "empty_output", "auth",
+        for reason in ("network", "timeout", "provider_error", "empty_output", "auth",
                        "no_progress", "thinking_runaway", "concurrent_worktree_change",
                        "test_writer_violation", "terminate_failed", "internal_error"):
             self.assertIs(_attention(final_status="error", reason=reason, review_verdict=None,
@@ -485,7 +485,6 @@ class TestOrcaLiveSessionAttention(OrcaSurfaceMixin, unittest.TestCase):
             "standalone_fail": dict(source="standalone_exec", verdict="FAIL", iso=True),
             "writer_error": dict(role="writer", final_status="error", reason="provider_error",
                                  verdict=None, iso=None),
-            "quota": dict(final_status="error", reason="quota", verdict=None, iso=False),
         }
         for label, kw in cases.items():
             orca, _t, _u, _w = self._session(**kw)

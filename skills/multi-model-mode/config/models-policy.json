@@ -49,6 +49,12 @@
       "high_risk_reviewers": [],
       "max_concurrency": 1,
       "slot_wait_seconds": 180,
+      "circuit_breaker": {
+        "failure_threshold": 2,
+        "cooldown_seconds": 300,
+        "fallback_model": "gpt-6.2-sol",
+        "fallback_lens": "adversarial_security"
+      },
       "default_effort": {
         "test-writer": "medium",
         "reviewer": "high",

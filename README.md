@@ -1,13 +1,13 @@
-# Multi-Model Mode (`v2.7.0`)
+# Multi-Model Mode (`v2.8.0`)
 
-跨平台（Windows / macOS / Linux）多模型工程协作框架与把关脚本，适配 **Dual-Cockpit 双驾驶舱模式**（Orca Antigravity Chat `agy acp` 日常主力试点 + Standalone Antigravity App 按需保留），配合 Antigravity Hub (`v2.42.0` / `agy 1.6.0`)、原生 Codex CLI (`codex 0.179.0`)、Pi (`pi 1.10.0`) 与 Orca (`1.4+`) 使用，强制落实：
+跨平台（Windows / macOS / Linux）多模型工程协作框架与把关脚本，全面采用 **Orca-First 单入口协同**（以 **Orca Antigravity Chat `agy acp`** 为默认主控驾驶舱，三档路由 `Fast Lane` / `Armored Normal` / `Armored High`），配合 `agy 1.6.1`、原生 Codex CLI (`codex 0.179.0`)、Pi (`pi 1.11.0`)、Grok CLI (`grok 1.0.116`) 与 Orca (`1.4.317+`) 使用，强制落实：
 
 - **四家最新模型分级与原生 Codex 混合双轨**：Gemini 4 分级（`gemini-4-neon` 均衡总管主力 + `gemini-4-carbon` 深度替补 + `gemini-helium` 极速轻量首选 / `gemini-4-hydrogen` 旧版极速替补，专供 Swarm `monitor` 盯盘、薄桥接、快速检索与常规轻量执行，二者均显式排除出 `high_risk_reviewers`；移除已下线 `gemini-4-argon`）；GPT 引入新旗舰 `gpt-6.3-astra` 担纲高风险安全盲审与核心架构实现，`gpt-6.2-sol` 走原生 `codex` 写日常后端；Claude 5.5（`claude-sonnet-5-5` / `claude-opus-5-5`）额度充裕时积极担纲 TDD 写测、视觉精修与三家交叉辩论仲裁；Grok 4.7 卸下日常杂活，专职联网/X 实时调研与高风险独立第二审。
 - **专职 Grok 只读联网/X 调研通道（`mmm-block exec --role researcher`）**：仅开放于独立无 Git 事务的 `exec`（`run` 与 `review-pass` 硬拒），仅限 Grok 模型，强制校验 `~/.pi/agent/extensions` 及 `grok-search.ts`/`grok-x-search.ts`（含伴随 `.mjs`/`.json`）均为非符号链接/非联接点普通文件后，在 `pi_ro_guard.ts`（`search=1` 金丝雀校验）只读沙箱下放行 5 个 Grok 搜索工具且严禁偷带路径参数；所有离线代码盲审强制 `MMM_RO_ALLOW_SEARCH=0` 与 `search=0` 双重封死。
 - **一键三通道并发查四家额度与号池（`mmm-block quota`，v2.7.0）**：单条只读命令并发汇总 Gemini 4 & Claude 5.5（原生 `agy usage --json`，显式识别 `disabled` 5h 窗口，单调总截止 `45s` 不叠加超时）、Codex/GPT Cockpit 号池（严格分离库存/百分比采样/请求与 Token 用量/认证未知状态，诚实支持 `API_KEY` 模式与局域网网关提示）、Grok `sub2api` 管理员号池（自动抑制过期账期百分比与陈旧重置日、超过 24h 告警并同步展示限流/过载/暂停解封时间）。
 - **可信 Codex / GPT Pi 网关动态解析、凭据绑定与版本防呆（v2.7.0）**：`base_url` 按 `MMM_CODEX_BASE_URL` → `~/.codex/config.toml` 当前选中 `model_provider` → `http://localhost:60031/v1` 动态解析（仓库零硬编码私网 IP/密钥）；原生 Codex 与 GPT Pi 两条路径均在派工前强校验目标网关与凭据绑定（缺失/非法/未信任目标一律 `auth/untrusted_codex_gateway` 退码 `7` 且零派生子进程）；`unpriv_runner_env()` 默认剥离 `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `MMM_CODEX_API_KEY` 与管理密钥，仅在绑定通过后定向注入；`MMM_CODEX_BIN` 强制原生可执行文件校验，`gpt-6.3-astra` 自动核验稳定版 `codex >= 0.177.0` 并在旧版时安全回落受信任（非仓库目录树内）npm 原生二进制。
 - **结构化仲裁语义、高风险禁豁免与统一退出码审计（v2.7.0）**：`ARBITRATION: OVERTURN`（拒示例标题、示例正文与单行冲突 token）为唯一同 SHA `FAIL` 解锁裁决，要求全日志唯一 `spawn`/`exit`、`input_sha==head_sha`、`frozen_digest` 一致及与 `spawn.dispute_run_ids` 匹配的非空覆盖集，`UPHOLD/REWORK/APPROVE` 仅允新 SHA 修复，`REJECT/STOP/BLOCK/ESCALATE` 永久硬停且不可 `--override-round-cap`；`merge`/`finish`/`done` 强制校检 `gate_arbitration_latched` 与停滞锁（直接 `set done` 亦加独占锁）；`integration` 为保留名禁止建块，`risk=high` 硬禁止 `no-tdd` 且强制本块独占 `--full` 门禁（校验 `block` 与 `gate_scope`）；`select_arbitrator()` 按隔离能力在 Windows 与无 Seatbelt Linux 下自动排除无沙箱 `agy`（`claude`/`gemini`）；`run` 与 `exec` 所有退出路径经统一构建器落盘 `rc == cli_rc`、`proc_rc` 与 `will_retry`。
-- **测写异家、写审异家、高风险四家强隔离双审**：防止同家自写自审；高风险块严禁 `--self-review`，Windows 下明确要求四家全强隔离双审组合（凑不齐即硬停汇报，绝不降级单审）。
+- **测写异家、写审异家、高风险四家强隔离双审（含 Grok 熔断自愈例外）**：防止同家自写自审；高风险块严禁 `--self-review`，Windows 下默认要求四家全强隔离双审组合（如 `gpt-6.3-astra` + `grok-4.7`），仅当本仓受审计 `events.jsonl` 确认 Grok 连续失败触发熔断且块内无 GPT 写测史时，允许启用 `gpt-6.2-sol --review-lens adversarial-security` 替补第二审（否则凑不齐即硬停汇报，绝不降级单审）。
 - **先红后绿 + 冻结闭环 + 零写入防空转 + 受控块内补测**：先写测试真实跑红并冻结 SHA256；`test-writer` 零写入假成功拦截（退出码 `10`）；支持 `amend-tests` + `red-check --verify-red-on <旧SHA>` 在隔离快照上合规补测并作废旧审查票。
 - **Windows 真实前置只读隔离与 `exec` 安全发布**：`pi` 只读角色强制挂 [pi_ro_guard.ts](skills/multi-model-mode/scripts/pi_ro_guard.ts) 前置路径/符号链接/NTFS 联接点拦截 + 脱敏只读快照 + 随机 `nonce` / SHA256 启动金丝雀（缺失即退码 `9`）；`mmm-block exec` 全平台拒绝无守卫 `agy`、硬拒 `$HOME` 及其祖先目录、白名单仅放行 `--cwd` 与独立单次 prompt 子目录，覆写 `--out` 前先绑定目录再加目录级发布锁并自动备份至 `bak/`（POSIX `dir_fd` 原子重命名 / Windows 非可删内核目录句柄防改名替换）。
 - **严格盲审凭据 + 同 SHA 防洗白 + R1/R2 阻塞/建议分级注入**：结构化 `VERDICT: FAIL` 自动持久化 `review_file_line_refs` 缺陷指纹（支持无后缀脚本路径如 `scripts/mmm-block:6603` 并剥离 URL 误匹配）；同 SHA 出现过 `FAIL` 禁止原地重跑刷 `PASS`；R1 自动注入基线清单、脱敏 diff 与 `BLOCKING` / `ADVISORY` 分级要求，R2+ 注入核验过哈希的同家族上轮报告，要求新增 `BLOCKING` 必须具备生产可达证据、理论假设归 `ADVISORY`。
@@ -22,7 +22,7 @@
 multi-model-mode/
 ├── skills/
 │   └── multi-model-mode/           # Antigravity Skill 本体（安装到 ~/.gemini/config/skills/multi-model-mode）
-│       ├── SKILL.md                # 核心协作协议（v2.7.0）
+│       ├── SKILL.md                # 核心协作协议（v2.8.0 · Orca-First 精简版，<=135 行）
 │       ├── agents/openai.yaml      # 元数据声明
 │       ├── config/models-policy.json # 四家路由、Codex 网关、默认思考档、看门狗与进度感知熔断策略
 │       ├── references/commands.md  # Windows PowerShell & Bash 完整命令参考
@@ -36,7 +36,7 @@ multi-model-mode/
 │       │   ├── mmm_retire.py       # 测试退役 / XPASS 核验模块
 │       │   ├── pi_ro_guard.ts      # Pi 前置只读路径 / 联接点 / 工具守卫扩展
 │       │   ├── hooks/              # Git 守卫钩子（mmm-hook / reference-transaction）
-│       │   └── tests/              # 432 条标准库离线回归测试（11 个测试套件）
+│       │   └── tests/              # 462 条标准库离线回归测试（12 个测试套件）
 │       │       ├── test_mmm_block.py
 │       │       ├── test_mmm_orca_and_exec.py
 │       │       ├── test_mmm_p0p1_upgrade.py
@@ -47,7 +47,8 @@ multi-model-mode/
 │       │       ├── test_mmm_v241_hotfix.py
 │       │       ├── test_mmm_v25_models_and_researcher.py
 │       │       ├── test_mmm_v26_orca_attention.py
-│       │       └── test_mmm_v27_hardening.py
+│       │       ├── test_mmm_v27_hardening.py
+│       │       └── test_mmm_v28_upgrade.py
 │       └── templates/              # BRIEF / HANDOFF / project.json 模板
 ├── rules/
 │   └── machine-safety.md           # 全局常驻安全禁令与任务分流规则（安装到 ~/.gemini/config/rules/machine-safety.md）
@@ -65,7 +66,7 @@ multi-model-mode/
 # 1. 安装到本机 Antigravity 目录（自动先备份旧版到 ~/Backups/，并同步安装 Git 守卫钩子）
 .\sync.ps1 install
 
-# 2. 运行全量 432 条标准库离线回归测试（自动隔离临时 MMM_ORCA_UI_DIR 与 MMM_TEST_MODE=1，零污染本机 Orca watches）
+# 2. 运行全量 462 条标准库离线回归测试（自动隔离临时 MMM_ORCA_UI_DIR 与 MMM_TEST_MODE=1，零污染本机 Orca watches）
 .\sync.ps1 test
 
 # 3. 本机调优 Skill 或规则后，反向拉回本仓库准备提交（自动做隐私/密钥扫描）
@@ -118,6 +119,12 @@ $env:MMM_COORD_OWNER = "main-coord"
 ---
 
 ## 更新日志
+
+### v2.8.0 (2026-12-22)
+- **Grok 上游熔断自愈与高风险 GPT-first 替补双审（WS1）**：新增策略配置 `families.grok.circuit_breaker`（连续 `2` 次非重试块级 Grok `network`/`quota` 失败开启 `300s` 冷却，任意 Grok `ok/normal` 立即复位）；仅当 `spawn` 时刻从受审计 `events.jsonl` 重建有效熔断开启证据、且块写手/测试手均无 `gpt` 家族时，允许高风险块以 `gpt-6.3-astra` + `gpt-6.2-sol --review-lens adversarial-security` 组成「不同模型 + 对抗安全视角」强隔离双审（准入证据落盘至 `spawn`/`exit`/`review-passes.json`，冷却过期后不作废已准入票据；`grok-circuit.json` 仅为提示缓存且严禁通过 `--out`/`--audit-log`/`mmm-block log` 篡改）。
+- **`config.toml` 单快照 `experimental_bearer_token` 凭据绑定、`external_proxy` 探针与直提交作者归属（WS2）**：`resolve_codex_api_key()` 新增第 4 顺位从 `~/.codex/config.toml` 当前选中 provider 读取 `experimental_bearer_token`，并经 `resolve_codex_dispatch_credentials()` 单快照原子完成解析与绑定（防 TOCTOU，且 `codex_config_toml` 凭据无论是否 loopback 均严格校检 `canonical_destination` 匹配）；`mmm_quota.py` 在无本地 Cockpit 采样且命中非默认本地代理端口时诚实报告 `gateway_mode="external_proxy"`；`mmm-block commit`（含 `--retire-list`）新增 `--writer-model` 与 `MMM_COORD_MODEL` 归属优先级及 `git add` 前测写异家硬拦截（`--allow-same-family-test` 仅限 `risk=normal`）。
+- **Orca 非对称未读提醒扩容（WS3）**：`_needs_attention()` 与 `OrcaLiveSession.finish()` 在既有盲审 `FAIL` 与越界码 `9` 基础上，新增对正式块 `reason=="quota"` 与独立隔离仲裁硬停（`REJECT`/`STOP`/`BLOCK`/`ESCALATE`）的零额外子进程 `--unread` 提醒（继续严守不发 `--read` 与歧义工作树保护）。
+- **Orca-First 精简协议与规则瘦身（WS4）**：以 Orca Antigravity Chat 为唯一主控驾驶舱，将 `SKILL.md` 瘦身至 `<=135` 行、`rules/machine-safety.md` 瘦身至 `<=22` 行，确立 `Fast Lane` / `Armored Normal` / `Armored High` 三档路由与上下文压缩后先跑 `status` 习惯，同步更新 `references/commands.md` 与 `agents/openai.yaml`；新增 `scripts/tests/test_mmm_v28_upgrade.py` 30 条专项离线回归测试（全量 462 条标准库离线回归测试全绿）。
 
 ### v2.7.0 (2026-12-18)
 - **Gemini 极速轻量档升级（`gemini-helium`，`agy 1.6.0`）**：`models-policy.json` 与 `mmm_v2.DEFAULT_POLICY` 将 `gemini-helium` 提升为 `families.gemini.fast` 与 `routing.swarm_monitor` 第一顺位（`gemini-4-hydrogen` 保留为旧版极速替补，二者均显式排除出 `high_risk_reviewers`），`model_family()` 同步支持 `helium` 缩写与 `gemini-helium-xhigh` 等 effort 后缀规范化。
