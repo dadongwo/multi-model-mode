@@ -30,7 +30,7 @@ description: 用户的默认 Orca-First 多模型工程工作模式（v2.8.0，�
 | 厂商梯队 | 主力型号 | 核心职责与让位顺位 |
 |---|---|---|
 | **1. Gemini 4**（`agy 1.6.1`） | `gemini-4-neon`（主力统筹）<br>`gemini-4-carbon`（深度替补）<br>`gemini-helium`（极速轻量首选）<br>`gemini-4-hydrogen`（旧版极速替补） | **Neon**：总管拆块、列测试点、主力前端/常规实现、普通块亲审（`--self-review`）。<br>**Helium / Hydrogen**：仅限轻量盯盘、薄桥接与快速检索，**均显式排除出 `high_risk_reviewers`**。 |
-| **2. GPT / Codex**（原生 `codex.exe` OAuth/网关；强隔离盲审须 `pi` 配置 GPT 渠道） | `gpt-6.3-astra`（核心后端 / 旗舰终审）<br>`gpt-6.2-sol`（后端主力 / 熔断替补二审）<br>`gpt-6.2-astra` / `gpt-6.1-terra` | **6.3 Astra / 6.2 Sol**：写手默认走原生 `codex.exe`（自动兼容 **Orca 原生 Codex OAuth** 与 Cockpit 网关）；本机 `pi` 仅留 Grok 时，GPT 统一在原生 Codex / Orca 中使用（若后续为 `pi` 配置 GPT 渠道，亦支持 `gpt-6.3-astra` 及 Grok 熔断时 `gpt-6.2-sol --review-lens adversarial-security` 强隔离盲审）。 |
+| **2. GPT / Codex**（原生 `codex.exe` OAuth/网关；无 `pi` GPT 渠道时盲审亦直走 `codex --sandbox read-only`） | `gpt-6.3-astra`（旗舰安全终审 / 核心后端）<br>`gpt-6.2-sol`（后端主力 / 熔断替补二审）<br>`gpt-6.2-astra` / `gpt-6.1-terra` | **6.3 Astra / 6.2 Sol**：写手与盲审统一复用 **Orca 原生 Codex OAuth**（直用原 `CODEX_HOME` 不复制 `auth.json` 防 refresh token 互踢；盲审在脱敏只读快照上跑 `--sandbox read-only` 记 `codex_ro_sandbox`；如另配 `pi` GPT 渠道则自动走 `pi + pi_ro_guard.ts`）；Grok 熔断 OPEN 时支持 `gpt-6.2-sol --review-lens adversarial-security` 替补二审。 |
 | **3. Claude 5.5**（`agy`，< 30% 进保护线） | `claude-sonnet-5-5`<br>`claude-opus-5-5` | **Sonnet 5.5**：日常 TDD 先红写测主力、视觉美感把关、三家方案互查。<br>**Opus 5.5**：macOS Seatbelt 下仲裁第一顺位；Windows 无沙箱 `agy` 自动排除出严格仲裁。 |
 | **4. Grok 4.7**（`pi` `grok-pool`） | `grok-4.7` / `grok-4.6` | **不做日常写测杂活**；专职：① `exec --role researcher` 联网/X 只读调研；② 高风险离线第二盲审（`search=0`，并发=1 槽位锁）。 |
 
@@ -45,12 +45,12 @@ description: 用户的默认 Orca-First 多模型工程工作模式（v2.8.0，�
 
 ## 三、核心硬把关铁律（`mmm-block` 脚本强制执行）
 
-1. **前置只读隔离与调研分流**：
-   - 正式盲审/仲裁强制走 `pi --offline --no-extensions -e <abs>/pi_ro_guard.ts`（`MMM_RO_ALLOW_SEARCH=0`，校验 `search=0` 金丝雀与只读快照）；`exec --role researcher` 仅限 Grok（`search=1` 放行 5 个搜索工具，严禁写/shell，永不可充当 `review-pass`）。
+1. **只读隔离与调研分流**：
+   - Grok 盲审/仲裁（以及配置了 `pi` GPT 渠道时）强制走 `pi --offline --no-extensions -e <abs>/pi_ro_guard.ts`（`MMM_RO_ALLOW_SEARCH=0`，校验 `search=0` 金丝雀与脱敏只读快照）；本机 `pi` 仅留 Grok 且使用原生 Codex OAuth 时，GPT 盲审/仲裁自动在脱敏只读快照上跑原生 `codex exec --sandbox read-only`（`isolation_level="codex_ro_sandbox"`，不复制 `auth.json` 防 OAuth 互踢；审查陌生第三方不可信仓库优先派 `grok-4.7`）。`exec --role researcher` 仅限 Grok（`search=1` 放行 5 个搜索工具，严禁写/shell，永不可充当 `review-pass`）。
 2. **测写异家、写审异家与直提交归属（v2.8.0）**：
    - 协调者直接改码并 `mmm-block commit` 时，按 `--writer-model` → `MMM_COORD_MODEL` → `project.json.coordinator_model` → `gemini-4-neon` 归属作者（必须命中策略白名单，非法即阻断）；若与 `test-writer` 同家，`risk=high` 硬拒绝、`risk=normal` 须显式传 `--allow-same-family-test --reason`，并在 `git add` 前校验拦截。
 3. **原生 Codex OAuth 与可信网关单快照凭据绑定（v2.8.0）**：
-   - 写手 `codex.exe` 自动支持 **原生官方 Codex OAuth**（`config.toml` 未锁定自定义 provider 且 `~/.codex/auth.json` 为 `auth_mode="chatgpt"` 时，安全复制到临时隔离 `CODEX_HOME` 并在退出清理）及 **Cockpit/代理网关模式**（`MMM_CODEX_API_KEY` → `OPENAI_API_KEY` → `auth.json` → `config.toml` `experimental_bearer_token`，单快照防 TOCTOU 且严格校验 `canonical_destination`）。
+   - 原生 `codex.exe` 自动支持 **Orca 原生官方 OAuth**（`config.toml` 未锁定自定义 provider 且 `~/.codex/auth.json` 为 `auth_mode="chatgpt"` 时，直接指向原 `CODEX_HOME` 并以 `-c` 传参，绝不复制 `auth.json` 避免一次性 refresh token 互踢）及 **Cockpit/代理网关模式**（`MMM_CODEX_API_KEY` → `OPENAI_API_KEY` → `auth.json` → `config.toml` `experimental_bearer_token`，单快照防 TOCTOU 且严格校验 `canonical_destination`）。
    - `mmm-block quota` 原生模式下优先读取 Orca 托管 Codex 账号（`orca_native_oauth` / `codex_native_oauth`），代理模式下诚实报告 `external_proxy`（不伪报 `0/0` 或假错误）。
 4. **先红后绿、冻结闭环与受控补测**：
    - `test-writer` 自动注入边界前言、零写入退码 `10`；`commit`/`gate` 校验自 `base_sha` 起全部 `test_globs` 未冻结改动；块内补测必须走 `amend-tests` + `red-check --verify-red-on <旧SHA>` + `freeze-tests`，严禁私删冻结文件。

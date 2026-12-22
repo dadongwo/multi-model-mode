@@ -2849,6 +2849,14 @@ def audit_readonly_tool_calls(
             soft_probes_out.extend(soft_probes)
         return violations
 
+    if runner_kind == "codex":
+        violations = []
+        for tname, _args in (tool_calls or []):
+            low = str(tname or "").strip().lower()
+            if low in ("edit", "write", "file_change", "apply_patch", "patch", "write_file", "edit_file"):
+                violations.append("codex_ro_write_tool:%s" % low)
+        return violations
+
     violations = []
     for tname, args in (tool_calls or []):
         violations.extend(_check_single_ro_tool_call(
@@ -3538,7 +3546,12 @@ def validate_arbitrator_pair(
         return False, None
     if row.get("final_status") != "ok" or row.get("reason") not in (None, "normal"):
         return False, None
-    if row.get("isolation_verified") is not True:
+    codex_ro_arb = (
+        str(row.get("isolation_level") or "") == "codex_ro_sandbox"
+        and str(sp.get("isolation_level") or "") == "codex_ro_sandbox"
+        and canon_fn(row.get("model")).startswith("gpt-")
+    )
+    if row.get("isolation_verified") is not True and not codex_ro_arb:
         return False, None
     return True, sp
 

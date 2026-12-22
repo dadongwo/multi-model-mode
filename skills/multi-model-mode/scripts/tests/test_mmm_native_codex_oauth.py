@@ -293,8 +293,13 @@ _CODEX_OAUTH_STUB = r'''# -*- coding: utf-8 -*-
 import json, os, sys
 CAP = r"__CAP__"
 home = os.environ.get("CODEX_HOME")
+argv = sys.argv[1:]
+sbx = argv[argv.index("--sandbox") + 1] if "--sandbox" in argv else None
+is_ro = (sbx == "read-only")
 rec = {
-    "argv": sys.argv[1:],
+    "argv": argv,
+    "cwd": os.path.realpath(os.getcwd()),
+    "sandbox": sbx,
     "codex_home": home,
     "has_config": bool(home and os.path.isfile(os.path.join(home, "config.toml"))),
     "config_toml": open(os.path.join(home, "config.toml"), encoding="utf-8").read() if (home and os.path.isfile(os.path.join(home, "config.toml"))) else None,
@@ -304,15 +309,20 @@ rec = {
 os.makedirs(os.path.dirname(CAP), exist_ok=True)
 with open(CAP, "w", encoding="utf-8") as fh:
     json.dump(rec, fh)
+msg = (
+    "Native Codex read-only review complete. No blocking defects found in snapshot.\nVERDICT: PASS\n"
+    if is_ro else "NATIVE_OAUTH_WRITER_DONE\n"
+)
 if "-o" in sys.argv:
     out_p = sys.argv[sys.argv.index("-o") + 1]
     with open(out_p, "w", encoding="utf-8") as fh:
-        fh.write("NATIVE_OAUTH_WRITER_DONE\n")
-os.makedirs("src", exist_ok=True)
-with open(os.path.join("src", "oauth_made.py"), "w", encoding="utf-8") as fh:
-    fh.write("OK = True\n")
+        fh.write(msg)
+if not is_ro:
+    os.makedirs("src", exist_ok=True)
+    with open(os.path.join("src", "oauth_made.py"), "w", encoding="utf-8") as fh:
+        fh.write("OK = True\n")
 sys.stdout.write(json.dumps({"type": "thread.started", "thread_id": "t-oauth"}) + "\n")
-sys.stdout.write(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "NATIVE_OAUTH_WRITER_DONE"}}) + "\n")
+sys.stdout.write(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": msg.strip()}}) + "\n")
 sys.stdout.write(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 2, "output_tokens": 2}}) + "\n")
 sys.exit(0)
 '''
@@ -343,8 +353,10 @@ class TestNativeCodexOAuthE2E(unittest.TestCase):
         _rmtree(self.root)
         self.tmp.cleanup()
 
-    def test_exec_writer_and_run_writer_use_native_oauth_without_api_key_and_pi_grok_only_reviewer_fails_closed(self):
-        # 1) mmm-block exec --role writer --model gpt-6.2-sol succeeds with ZERO API key
+    def test_native_oauth_zero_copy_writer_and_codex_ro_sandbox_reviewer_e2e(self):
+        orig_codex_home = os.path.normcase(os.path.realpath(os.path.join(self.home, ".codex")))
+
+        # 1) mmm-block exec --role writer --model gpt-6.2-sol reuses real CODEX_HOME (zero auth.json copy!)
         ws = os.path.join(self.root, "exec-ws")
         os.makedirs(ws)
         pf = os.path.join(self.root, "prompt.md")
@@ -359,15 +371,32 @@ class TestNativeCodexOAuthE2E(unittest.TestCase):
         )
         self.assertEqual(p_ex.returncode, 0, p_ex.stdout + "\n" + p_ex.stderr)
         cap = json.loads(_read(self.cap_path))
-        self.assertTrue(cap["has_config"])
-        self.assertIn('model_provider = "openai"', cap["config_toml"])
-        self.assertTrue(cap["has_auth_json"])
+        self.assertEqual(os.path.normcase(os.path.realpath(cap["codex_home"])), orig_codex_home)
+        self.assertTrue(os.path.isdir(orig_codex_home), "original ~/.codex MUST NEVER be deleted!")
+        self.assertTrue(os.path.isfile(os.path.join(orig_codex_home, "auth.json")))
+        self.assertIn('approval_policy="never"', cap["argv"])
+        self.assertIn('windows.sandbox="unelevated"', cap["argv"])
+        self.assertEqual(cap["sandbox"], "workspace-write")
         self.assertFalse(cap["mmm_codex_api_key_in_env"])
-        self.assertFalse(os.path.exists(cap["codex_home"]), "isolated CODEX_HOME must be removed after exec")
         self.assertIn("NATIVE_OAUTH_WRITER_DONE", _read(out_p))
         self.assertNotIn(FAKE_JWT, _read(os.path.join(self.root, "exec-out", "exec-events.jsonl")))
 
-        # 2) mmm-block run --role writer works AND run --role reviewer (gpt) fails closed cleanly when pi is grok-only
+        # 2) Standalone exec --role reviewer --model gpt-6.3-astra routes to native codex --sandbox read-only when pi is grok-only!
+        os.unlink(self.cap_path)
+        ex_rev_out = os.path.join(self.root, "exec-out", "rev.md")
+        p_ex_rev = _run(
+            [sys.executable, "-X", "utf8", "-I", MMM_BLOCK_PATH, "exec",
+             "--role", "reviewer", "--model", "gpt-6.3-astra",
+             "--cwd", ws, "--prompt-file", pf, "--out", ex_rev_out],
+            cwd=ws, env=env,
+        )
+        self.assertEqual(p_ex_rev.returncode, 0, p_ex_rev.stdout + "\n" + p_ex_rev.stderr)
+        cap_er = json.loads(_read(self.cap_path))
+        self.assertEqual(cap_er["sandbox"], "read-only")
+        self.assertEqual(os.path.normcase(os.path.realpath(cap_er["codex_home"])), orig_codex_home)
+        self.assertIn("VERDICT: PASS", _read(ex_rev_out))
+
+        # 3) Block run writer + reviewer + review-pass (codex_ro_sandbox on scrubbed snapshot)
         repo = os.path.join(self.root, "repo")
         coord = os.path.join(self.root, "coord")
         wt_root = os.path.join(self.root, "wt")
@@ -400,8 +429,8 @@ class TestNativeCodexOAuthE2E(unittest.TestCase):
             "MMM_COORD": coord,
             "MMM_COORD_OWNER": "coord-oauth",
         })
-        def cli(*a):
-            return _run([sys.executable, "-X", "utf8", "-I", MMM_BLOCK_PATH, *a], cwd=repo, env=run_env)
+        def cli(*a, env_override=None):
+            return _run([sys.executable, "-X", "utf8", "-I", MMM_BLOCK_PATH, *a], cwd=repo, env=(env_override or run_env))
 
         self.assertEqual(cli("lock", "coord-oauth").returncode, 0)
         self.assertEqual(cli("new", "blk-oauth", "--branch", "feat/blk-oauth", "--base", "integration").returncode, 0)
@@ -413,28 +442,71 @@ class TestNativeCodexOAuthE2E(unittest.TestCase):
                    "--prompt-file", pf, "--out", os.path.join(coord, "blocks", "blk-oauth", "wr.md"))
         self.assertEqual(p_wr.returncode, 0, p_wr.stdout + "\n" + p_wr.stderr)
         cap2 = json.loads(_read(self.cap_path))
-        self.assertTrue(cap2["has_auth_json"])
+        self.assertEqual(os.path.normcase(os.path.realpath(cap2["codex_home"])), orig_codex_home)
+        self.assertTrue(os.path.isdir(orig_codex_home))
         self.assertFalse(cap2["mmm_codex_api_key_in_env"])
-        self.assertFalse(os.path.exists(cap2["codex_home"]))
 
-        # GPT reviewer when pi only has grok-pool (on a cross-family block written by gemini-4-neon) -> rc=7 with clear Grok-only guidance
-        self.assertEqual(cli("new", "blk-rev-only", "--branch", "feat/blk-rev-only", "--base", "integration").returncode, 0)
-        self.assertEqual(cli("no-tdd", "blk-rev-only", "--reason", "grok-only pi check").returncode, 0)
-        self.assertEqual(cli("note", "blk-rev-only", "writer_model=gemini-4-neon").returncode, 0)
-        p_rev = cli("run", "blk-rev-only", "--role", "reviewer", "--model", "gpt-6.3-astra",
-                    "--prompt-file", pf, "--out", os.path.join(coord, "blocks", "blk-rev-only", "rev.md"))
-        self.assertEqual(p_rev.returncode, 7, p_rev.stdout + "\n" + p_rev.stderr)
-        self.assertIn("grok-4.7", p_rev.stderr)
+        # Cross-family block reviewed by gpt-6.3-astra via native codex --sandbox read-only + review-pass!
+        self.assertEqual(cli("new", "blk-rev-ro", "--branch", "feat/blk-rev-ro", "--base", "integration").returncode, 0)
+        self.assertEqual(cli("no-tdd", "blk-rev-ro", "--reason", "codex ro review e2e").returncode, 0)
+        _write(os.path.join(coord, "blocks", "blk-rev-ro", "allowed.txt"), "README.md\n")
+        wt_ro = os.path.join(wt_root, "feat", "blk-rev-ro")
+        _write(os.path.join(wt_ro, "README.md"), "updated by gemini\n")
+        self.assertEqual(cli("commit", "blk-rev-ro", "--writer-model", "gemini-4-neon", "-m", "impl", "--author", AUTHOR).returncode, 0)
+        sha_ro = _git(wt_ro, "rev-parse", "HEAD")
+        self.assertEqual(cli("gate", "blk-rev-ro", sha_ro).returncode, 0)
 
-        # Standalone exec GPT reviewer when pi only has grok-pool -> rc=7 with clear Grok-only guidance
-        p_ex_rev = _run(
-            [sys.executable, "-X", "utf8", "-I", MMM_BLOCK_PATH, "exec",
-             "--role", "reviewer", "--model", "gpt-6.3-astra",
-             "--cwd", ws, "--prompt-file", pf, "--out", os.path.join(self.root, "exec-out", "rev.md")],
-            cwd=ws, env=env,
+        # Dry-run shows codex --sandbox read-only
+        p_dry = cli("run", "blk-rev-ro", "--role", "reviewer", "--model", "gpt-6.3-astra", "--prompt-file", pf, "--dry-run")
+        self.assertEqual(p_dry.returncode, 0, p_dry.stdout + "\n" + p_dry.stderr)
+        dry_argv = json.loads([ln for ln in p_dry.stdout.splitlines() if ln.strip().startswith("[")][-1])
+        self.assertIn("--sandbox", dry_argv)
+        self.assertEqual(dry_argv[dry_argv.index("--sandbox") + 1], "read-only")
+
+        os.unlink(self.cap_path)
+        rev_out = os.path.join(coord, "blocks", "blk-rev-ro", "rev-astra.md")
+        p_rev = cli("run", "blk-rev-ro", "--role", "reviewer", "--model", "gpt-6.3-astra",
+                    "--prompt-file", pf, "--out", rev_out)
+        self.assertEqual(p_rev.returncode, 0, p_rev.stdout + "\n" + p_rev.stderr)
+        cap_r = json.loads(_read(self.cap_path))
+        self.assertEqual(cap_r["sandbox"], "read-only")
+        self.assertNotEqual(os.path.normcase(cap_r["cwd"]), os.path.normcase(os.path.realpath(wt_ro)), "must run inside scrubbed snapshot dir, not live worktree")
+
+        # Audit event records honest isolation_level='codex_ro_sandbox' and review-pass accepts it!
+        ev_rows = [json.loads(ln) for ln in _read(os.path.join(coord, "events.jsonl")).splitlines() if ln.strip()]
+        rev_exits = [r for r in ev_rows if r.get("event") == "exit" and r.get("block") == "blk-rev-ro" and r.get("role") == "reviewer"]
+        self.assertTrue(rev_exits)
+        self.assertEqual(rev_exits[-1].get("isolation_level"), "codex_ro_sandbox")
+        p_rp = cli("review-pass", "blk-rev-ro", sha_ro, "--model", "gpt-6.3-astra", "--file", rev_out)
+        self.assertEqual(p_rp.returncode, 0, p_rp.stdout + "\n" + p_rp.stderr)
+
+        # validate_arbitrator_pair accepts codex_ro_sandbox for GPT arbitrator, still rejects agy!
+        sp_ok = {"block": "b1", "role": "arbitrator", "model": "gpt-6.3-astra", "input_sha": "abc", "frozen_digest": None, "isolation_level": "codex_ro_sandbox"}
+        ex_ok = {"run_id": "r1", "block": "b1", "role": "arbitrator", "model": "gpt-6.3-astra", "head_sha": "abc", "frozen_digest": None,
+                 "rc": 0, "cli_rc": 0, "final_status": "ok", "reason": "normal", "isolation_level": "codex_ro_sandbox", "isolation_verified": False}
+        ok_a, _ = mmm_v2.validate_arbitrator_pair(ex_ok, 2, "b1", {"r1": 1}, {"r1": 1}, {"r1": sp_ok}, {"r1": 1})
+        self.assertTrue(ok_a)
+        sp_agy = dict(sp_ok, model="claude-opus-5-5", isolation_level="audited_non_sandboxed")
+        ex_agy = dict(ex_ok, model="claude-opus-5-5", isolation_level="audited_non_sandboxed")
+        ok_agy, _ = mmm_v2.validate_arbitrator_pair(ex_agy, 2, "b1", {"r1": 1}, {"r1": 1}, {"r1": sp_agy}, {"r1": 1})
+        self.assertFalse(ok_agy)
+
+        # 4) Fail-closed when NEITHER Pi GPT provider NOR native Codex OAuth exists -> rc=7!
+        home_empty = os.path.join(self.root, "home-no-auth")
+        _write(
+            os.path.join(home_empty, ".pi", "agent", "models.json"),
+            json.dumps({"providers": {"grok-pool": {"baseUrl": "http://localhost:60031/v1"}}}) + "\n",
         )
-        self.assertEqual(p_ex_rev.returncode, 7, p_ex_rev.stdout + "\n" + p_ex_rev.stderr)
-        self.assertIn("grok-4.7", p_ex_rev.stderr)
+        no_auth_env = _isolated_env(home_empty, self.ui, extra={
+            "MMM_CODEX_BIN": self.codex_bin,
+            "MMM_COORD": coord,
+            "MMM_COORD_OWNER": "coord-oauth",
+        })
+        p_fail = cli("run", "blk-rev-ro", "--role", "reviewer", "--model", "gpt-6.3-astra",
+                     "--prompt-file", pf, "--out", os.path.join(coord, "blocks", "blk-rev-ro", "rev-fail.md"),
+                     env_override=no_auth_env)
+        self.assertEqual(p_fail.returncode, 7, p_fail.stdout + "\n" + p_fail.stderr)
+        self.assertIn("grok-4.7", p_fail.stderr)
 
 
 _FAKE_ORCA_ACCOUNTS_PY = r'''# -*- coding: utf-8 -*-

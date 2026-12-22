@@ -23,7 +23,7 @@ $MMM = "$env:MMM_HOME\scripts\mmm-block.cmd"
 # [Environment]::SetEnvironmentVariable("MMM_SUB2API_ADMIN_KEY", "<你的sub2api管理员密钥>", "User")
 
 # 2. Codex / GPT 认证解析：支持原生官方 Codex OAuth 与 Cockpit/代理网关双模式（v2.8.0）：
-#    原生 OAuth 模式（默认，无需 Cockpit）：当未设 MMM_CODEX_BASE_URL/MMM_CODEX_API_KEY、config.toml 为默认/openai 且 ~/.codex/auth.json 含有效 ChatGPT OAuth 凭据时自动启用（临时隔离 CODEX_HOME 用完即毁）。
+#    原生 OAuth 模式（默认，无需 Cockpit/Pi 重复登录）：当未设 MMM_CODEX_BASE_URL/MMM_CODEX_API_KEY、config.toml 为默认/openai 且 ~/.codex/auth.json 含有效 ChatGPT OAuth 凭据时自动启用；直指原 CODEX_HOME + -c 传参（不复制 auth.json 防一次性 refresh token 互踢）；当 pi 仅留 Grok 时，GPT reviewer/arbitrator 亦自动在脱敏快照上跑原生 codex exec --sandbox read-only（isolation_level="codex_ro_sandbox"）。
 #    网关/代理模式：base_url 解析顺序为 MMM_CODEX_BASE_URL -> ~/.codex/config.toml 当前选中 model_provider 的 base_url -> http://localhost:60031/v1；
 #    密钥解析顺序：MMM_CODEX_API_KEY -> OPENAI_API_KEY -> ~/.codex/auth.json -> ~/.codex/config.toml 当前选中 provider 的 experimental_bearer_token（单快照读取防 TOCTOU）；
 #    凭据绑定：默认仅放行 loopback / RFC1918 私有局域网；公网 HTTPS 须显式设 MMM_ALLOW_REMOTE_CODEX_GATEWAY=1（公网 HTTP 永远拒绝）；

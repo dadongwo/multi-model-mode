@@ -209,6 +209,48 @@ def _pi_agent_config_dir(env=None):
     return os.path.join(home, ".pi", "agent")
 
 
+def _pi_has_gpt_provider(env=None):
+    """Return True iff ~/.pi/agent/models.json explicitly defines a GPT/Codex provider or MMM_PI_GPT_PROVIDER is set."""
+    env_src = os.environ if env is None else env
+    if str(env_src.get("MMM_PI_GPT_PROVIDER") or "").strip():
+        return True
+    pi_dir = _pi_agent_config_dir(env=env_src)
+    models_p = os.path.join(pi_dir, "models.json") if pi_dir else None
+    if not (models_p and os.path.isfile(models_p)):
+        return False
+    try:
+        with open(models_p, encoding="utf-8") as mf:
+            mdata = json.load(mf)
+        provs = mdata.get("providers", mdata) if isinstance(mdata, dict) else {}
+        if isinstance(provs, dict):
+            for k in provs:
+                kl = str(k).lower()
+                if "codex" in kl or "gpt" in kl:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _resolve_effective_runner_and_codex_disp(fam, role, env=None):
+    """Resolve effective runner_kind and single-snapshot Codex dispatch tuple.
+
+    Preserves pi + pi_ro_guard.ts whenever Pi has a GPT provider or gateway credentials are used.
+    When Pi is Grok-only (no GPT provider in models.json) and official native Codex OAuth is active,
+    routes GPT reviewer/arbitrator directly to native `codex exec --sandbox read-only` (zero duplicate OAuth).
+    """
+    env_src = os.environ if env is None else env
+    rk = v2_mod.resolve_runner_kind(MODELS_POLICY, fam, role, env=env_src)
+    if rk == "codex":
+        disp = v2_mod.resolve_codex_dispatch_credentials(MODELS_POLICY, env=env_src)
+        return "codex", disp
+    if rk == "pi" and fam == "gpt" and role in ("reviewer", "arbitrator") and not _pi_has_gpt_provider(env=env_src):
+        disp = v2_mod.resolve_codex_dispatch_credentials(MODELS_POLICY, env=env_src)
+        if disp[0] and disp[2] == "codex_native_oauth" and isinstance(disp[3], dict) and disp[3].get("auth_mode") == "native_oauth":
+            return "codex", disp
+    return rk, None
+
+
 def _resolve_pi_provider(fam, env=None):
     env_src = os.environ if env is None else env
     if fam == "gpt" and env_src.get("MMM_PI_GPT_PROVIDER"):
@@ -4219,7 +4261,7 @@ def _norm_review_lens_value(raw_lens):
     return "standard"
 
 
-def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=None, snap_dir=None, cfg=None, head_sha=None, review_lens=None, pre_codex_gw=_CODEX_GW_UNSET, pre_codex_gw_err=None):
+def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=None, snap_dir=None, cfg=None, head_sha=None, review_lens=None, pre_codex_gw=_CODEX_GW_UNSET, pre_codex_gw_err=None, runner_kind_override=None):
     fam = model_family(model)
     cfg = cfg if cfg is not None else project_cfg()
     pdir = os.path.join(bd, "prompts", "%s-%s" % (role, ts))
@@ -4255,7 +4297,7 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
     else:
         sb_path = None
         tok = None
-    runner_kind = v2_mod.resolve_runner_kind(MODELS_POLICY, fam, role, env=os.environ)
+    runner_kind = runner_kind_override or v2_mod.resolve_runner_kind(MODELS_POLICY, fam, role, env=os.environ)
     if isinstance(out_meta, dict):
         out_meta["canary_tok"] = tok
         out_meta["sb_path"] = sb_path
@@ -4286,9 +4328,11 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
         wire_model = v2_mod.resolve_codex_model_id(MODELS_POLICY, model, env=os.environ)
         # Defer version probing until AFTER gateway & credential authorization succeeds (zero child procs on rejected gateway!)
         eff_codex_bin = _detect_codex_bin(model=None, env=os.environ) if gw_err is None else None
-        codex_home = _choose_non_temp_codex_home(os.path.join(pdir, "codex-home"), ts)
+        is_native_oauth_cmd = bool(isinstance(gw_cfg, dict) and gw_cfg.get("auth_mode") == "native_oauth")
+        # In native OAuth mode, NEVER clone auth.json into a disposable CODEX_HOME (avoids refresh_token invalidation).
+        codex_home = None if is_native_oauth_cmd else _choose_non_temp_codex_home(os.path.join(pdir, "codex-home"), ts)
         codex_last_msg = os.path.join(pdir, "codex-last-msg.md")
-        sbx_val = (gw_cfg or {}).get("sandbox") or "workspace-write"
+        sbx_val = "read-only" if read_only else ((gw_cfg or {}).get("sandbox") or "workspace-write")
         if isinstance(out_meta, dict):
             out_meta["codex_bin"] = eff_codex_bin
             out_meta["codex_home"] = codex_home
@@ -4297,6 +4341,9 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
             out_meta["codex_gw_err"] = gw_err
             out_meta["wire_model"] = wire_model
             out_meta["codex_bin_argv_idx"] = len(sb_prefix)
+            if read_only:
+                out_meta["isolation_level"] = "os_seatbelt" if _HAS_MACOS_SEATBELT else "codex_ro_sandbox"
+        oauth_flags = (['-c', 'approval_policy="never"', '-c', 'windows.sandbox="unelevated"'] if is_native_oauth_cmd else [])
         return sb_prefix + [
             eff_codex_bin or CODEX_BIN, "exec",
             "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
@@ -4305,6 +4352,7 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
             "-C", work_root,
             "-o", codex_last_msg,
             "-m", wire_model,
+            *oauth_flags,
             "-c", 'model_reasoning_effort="%s"' % effort,
             "-",
         ]
@@ -6008,9 +6056,18 @@ def cmd_run(a):
         rid_dry = v2_mod.new_run_id()
         rtag_dry = "%s-%s" % (ts_dry, rid_dry.split("-")[-1])
         run_meta_dry = {}
+        dry_rk, dry_disp = _resolve_effective_runner_and_codex_disp(fam, o.role, env=os.environ)
+        dry_gw = _CODEX_GW_UNSET
+        dry_gw_err = None
+        if dry_rk == "codex" and dry_disp is not None:
+            dry_gw = dry_disp[3]
+            if not dry_disp[0] and dry_disp[3] is None:
+                dry_gw_err = dry_disp[4]
         cmd_dry = build_runner_cmd(o.role, o.model, o.prompt_file, wt, effort, bd, rtag_dry, o.block,
                                    out_meta=run_meta_dry, snap_dir=None, cfg=cfg, head_sha=None,
-                                   review_lens=o.review_lens)
+                                   review_lens=o.review_lens,
+                                   pre_codex_gw=dry_gw, pre_codex_gw_err=dry_gw_err,
+                                   runner_kind_override=dry_rk)
         if run_meta_dry.get("codex_gw_err"):
             die(run_meta_dry["codex_gw_err"], code=7)
         if run_meta_dry.get("runner_kind") == "codex":
@@ -6166,12 +6223,10 @@ def cmd_run(a):
                         v2_mod.make_dir_writable_and_rmtree(snap_dir)
                         die("导出只读审查快照失败：%s" % exc)
                 run_meta = {}
-                pre_runner_kind = v2_mod.resolve_runner_kind(MODELS_POLICY, fam, o.role, env=os.environ)
-                pre_codex_disp = None
+                pre_runner_kind, pre_codex_disp = _resolve_effective_runner_and_codex_disp(fam, o.role, env=os.environ)
                 pre_codex_gw = _CODEX_GW_UNSET
                 pre_codex_gw_err = None
-                if pre_runner_kind == "codex":
-                    pre_codex_disp = v2_mod.resolve_codex_dispatch_credentials(MODELS_POLICY, env=os.environ)
+                if pre_runner_kind == "codex" and pre_codex_disp is not None:
                     pre_codex_gw = pre_codex_disp[3]
                     if not pre_codex_disp[0] and pre_codex_disp[3] is None:
                         pre_codex_gw_err = pre_codex_disp[4]
@@ -6179,7 +6234,8 @@ def cmd_run(a):
                     cmd = build_runner_cmd(o.role, o.model, o.prompt_file, wt, effort, bd, run_tag, o.block,
                                            out_meta=run_meta, snap_dir=snap_dir, cfg=cfg, head_sha=attempt_pre_head,
                                            review_lens=o.review_lens,
-                                           pre_codex_gw=pre_codex_gw, pre_codex_gw_err=pre_codex_gw_err)
+                                           pre_codex_gw=pre_codex_gw, pre_codex_gw_err=pre_codex_gw_err,
+                                           runner_kind_override=pre_runner_kind)
                 except BaseException:
                     if snap_dir:
                         v2_mod.make_dir_writable_and_rmtree(snap_dir)
@@ -6287,8 +6343,11 @@ def cmd_run(a):
                         )
                         print(ver_err, file=sys.stderr)
                         sys.exit(rc_vr)
-                    runner_env["CODEX_HOME"] = codex_home
-                    if not is_native_oauth:
+                    if is_native_oauth:
+                        oauth_dir = os.path.dirname(gw_eff["oauth_auth_path"])
+                        runner_env["CODEX_HOME"] = oauth_dir
+                    else:
+                        runner_env["CODEX_HOME"] = codex_home
                         runner_env[gw_eff["env_key"]] = codex_key
                     if not read_only:
                         codex_tmp_info = _prepare_codex_private_temp(wt, run_tag, runner_env)
@@ -6358,8 +6417,9 @@ def cmd_run(a):
                 parent_ct = orca_mod._pid_create_time(parent_pid)
                 prompt_stdin_f = None
                 try:
-                    if runner_kind == "codex" and codex_home:
-                        v2_mod.write_isolated_codex_home(codex_home, gw_eff)
+                    if runner_kind == "codex":
+                        if codex_home:
+                            v2_mod.write_isolated_codex_home(codex_home, gw_eff)
                         prompt_stdin_f = open(actual_prompt_file, "rb")
                     with (_block_budget_flock(o.block) if o.role == "writer" else contextlib.nullcontext()):
                         if time.monotonic() >= overall_deadline:
@@ -6732,10 +6792,13 @@ def cmd_run(a):
                             why = "boundary_violation"
                             event("boundary_violation", block=o.block, run_id=run_id, model=o.model,
                                   details=tool_viols or [wd_state.boundary_violation])
-                        elif fam in ("gpt", "grok"):
+                        elif runner_kind == "pi":
                             iso_verified = bool(canary_ok_post)
                             if not canary_ok_post:
                                 canary_missing = True
+                        elif runner_kind == "codex":
+                            # Honest reporting: macOS Seatbelt enforces kernel deny-read; Windows unelevated enforces write-only sandbox on scrubbed snapshot.
+                            iso_verified = bool(_HAS_MACOS_SEATBELT)
                         elif _HAS_MACOS_SEATBELT:
                             iso_verified = True
                         else:
@@ -8512,7 +8575,14 @@ def verify_review_provenance(b, model, rep_path, sha, rep_sha, self_review=False
             continue
         iso_ok = row.get("isolation_verified")
         if iso_ok is not True:
-            if not (not is_high and allow_win_agy and row.get("isolation_level") == "audited_non_sandboxed"):
+            codex_ro_ok = (
+                model_family(canon_m) == "gpt"
+                and row.get("isolation_level") == "codex_ro_sandbox"
+                and sp is not None
+                and sp.get("isolation_level") == "codex_ro_sandbox"
+            )
+            agy_ro_ok = (not is_high and allow_win_agy and row.get("isolation_level") == "audited_non_sandboxed")
+            if not (codex_ro_ok or agy_ro_ok):
                 mismatch_reason = "该审查运行未通过只读隔离验证（isolation_verified=%s, level=%s），拒绝签票" % (
                     iso_ok, row.get("isolation_level"))
                 continue
@@ -8944,7 +9014,14 @@ def review_pass_problem(b, sha, allow_merge_second_parent=False):
                 if cur_fdig and ex.get("frozen_digest") != cur_fdig:
                     return "盲审记录（%s, run_id=%s）对应的审计退出记录 frozen_digest 过期，请重跑盲审" % (model, rid)
                 if ex.get("isolation_verified") is not True:
-                    if is_high or not (allow_win_agy and ex.get("isolation_level") == "audited_non_sandboxed"):
+                    codex_ro_ok = (
+                        rev_fam == "gpt"
+                        and ex.get("isolation_level") == "codex_ro_sandbox"
+                        and sp is not None
+                        and sp.get("isolation_level") == "codex_ro_sandbox"
+                    )
+                    agy_ro_ok = (not is_high and allow_win_agy and ex.get("isolation_level") == "audited_non_sandboxed")
+                    if not (codex_ro_ok or agy_ro_ok):
                         return "盲审记录（%s, run_id=%s）未通过只读隔离验证，拒绝放行" % (model, rid)
                 seen_run_ids.add(rid)
             for w in block_writers(b) + block_test_writers(b):
@@ -10807,7 +10884,7 @@ def cmd_exec(a):
     os.makedirs(os.path.dirname(audit_log), exist_ok=True)
     effort = o.effort or v2_mod.default_effort_for(MODELS_POLICY, fam, o.role)
     max_think_min = o.max_think_min if o.max_think_min is not None else v2_mod.default_think_minutes(MODELS_POLICY, o.role)
-    runner_kind = v2_mod.resolve_runner_kind(MODELS_POLICY, fam, o.role, env=os.environ)
+    runner_kind, _exec_init_disp = _resolve_effective_runner_and_codex_disp(fam, o.role, env=os.environ)
 
     def _build_exec_attempt(att_run_id, att_run_tag, pre_codex_disp=None):
         att_log = os.path.join(exec_out_dir, "exec-%s-%s.log" % (o.role, att_run_tag))
@@ -10839,9 +10916,13 @@ def cmd_exec(a):
             att_wire_model = v2_mod.resolve_codex_model_id(MODELS_POLICY, o.model, env=os.environ)
             # Defer version probing until AFTER gateway + credential authorization succeeds!
             att_codex_bin = _detect_codex_bin(model=None, env=os.environ) if att_codex_gw_err is None else None
-            att_codex_home = _choose_non_temp_codex_home(os.path.join(exec_out_dir, ".codex-home-%s" % att_run_tag), att_run_id)
+            att_native_oauth = bool(isinstance(att_codex_gw, dict) and att_codex_gw.get("auth_mode") == "native_oauth")
+            att_codex_home = None if att_native_oauth else _choose_non_temp_codex_home(os.path.join(exec_out_dir, ".codex-home-%s" % att_run_tag), att_run_id)
             att_codex_last = os.path.join(exec_out_dir, ".codex-last-%s.md" % att_run_tag)
-            sbx_val = (att_codex_gw or {}).get("sandbox") or "workspace-write"
+            sbx_val = "read-only" if read_only else ((att_codex_gw or {}).get("sandbox") or "workspace-write")
+            if read_only:
+                att_iso = "os_seatbelt" if _HAS_MACOS_SEATBELT else "codex_ro_sandbox"
+            att_oauth_flags = (['-c', 'approval_policy="never"', '-c', 'windows.sandbox="unelevated"'] if att_native_oauth else [])
             att_cmd = [
                 att_codex_bin or CODEX_BIN, "exec",
                 "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
@@ -10850,6 +10931,7 @@ def cmd_exec(a):
                 "-C", sub_cwd,
                 "-o", att_codex_last,
                 "-m", att_wire_model,
+                *att_oauth_flags,
                 "-c", 'model_reasoning_effort="%s"' % effort,
                 "-",
             ]
@@ -10905,7 +10987,7 @@ def cmd_exec(a):
     if o.dry_run:
         if allow_search:
             _read_verified_grok_search_extensions(check_stage_root=True)
-        dry_spec = _build_exec_attempt(first_run_id, first_run_tag)
+        dry_spec = _build_exec_attempt(first_run_id, first_run_tag, pre_codex_disp=_exec_init_disp)
         if dry_spec.get("codex_gw_err"):
             die(dry_spec["codex_gw_err"], code=7)
         if runner_kind == "codex":
@@ -11051,8 +11133,10 @@ def cmd_exec(a):
                 )
                 print(ver_err, file=sys.stderr)
                 sys.exit(rc_vr)
-            runner_env["CODEX_HOME"] = codex_home
-            if not is_native_oauth:
+            if is_native_oauth:
+                runner_env["CODEX_HOME"] = os.path.dirname(gw_eff["oauth_auth_path"])
+            else:
+                runner_env["CODEX_HOME"] = codex_home
                 runner_env[gw_eff["env_key"]] = codex_key
         elif runner_kind == "pi" and fam == "gpt":
             p_ok, p_key, p_home, p_err = _validate_gpt_pi_binding(pi_prov_eff, os.environ)
@@ -11110,8 +11194,9 @@ def cmd_exec(a):
                         shutil.copy2(os.path.realpath(o.prompt_file), exec_prompt_copy)
                     lf = open(log, "w", encoding="utf-8")
                     ef = open(err_log, "w", encoding="utf-8")
-                    if runner_kind == "codex" and codex_home:
-                        v2_mod.write_isolated_codex_home(codex_home, gw_eff)
+                    if runner_kind == "codex":
+                        if codex_home:
+                            v2_mod.write_isolated_codex_home(codex_home, gw_eff)
                         exec_stdin_f = open(exec_prompt_copy, "rb")
                     if time.monotonic() >= overall_deadline:
                         rc_to2 = _emit_exec_exit(
@@ -11315,6 +11400,18 @@ def cmd_exec(a):
                                 error_subtype = "guard_canary_missing"
                         else:
                             isolation_verified = (why != "boundary_violation")
+
+                    elif read_only and runner_kind == "codex":
+                        tool_viols = v2_mod.audit_readonly_tool_calls(
+                            parsed.get("tool_calls"), "codex", sub_cwd, allowed_roots, allow_search=False
+                        )
+                        if tool_viols:
+                            final_status = "error"
+                            why = "boundary_violation"
+                            error_subtype = _boundary_error_subtype(tool_viols, wd_state.boundary_violation)
+                            isolation_verified = False
+                        else:
+                            isolation_verified = bool(_HAS_MACOS_SEATBELT)
 
                     out_text_raw = parsed.get("last_text") or ""
                     out_bytes = (out_text_raw + "\n").encode("utf-8") if out_text_raw else b""
