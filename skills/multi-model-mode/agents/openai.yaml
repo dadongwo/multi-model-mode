@@ -1,6 +1,6 @@
 interface:
   display_name: "多模型工作模式 (Multi-Model Mode)"
   short_description: "按额度与专长调度 Gemini、GPT、Grok、Claude：写审异家、先红后绿、沙箱隔离、脚本看门"
-  default_prompt: "使用 $multi-model-mode（v2.8.0 Orca-First）先按三档路由判断规模并核对额度：Fast Lane 小改直接完成；Armored Normal/High 由 Neon (gemini-4-neon) 在 Orca Antigravity Chat 统筹（轻量盯盘用 gemini-helium，排除出高风险终审），Claude 5.5 优先写先红测试，Sol/Astra/Neon 实现，pi 强隔离下 GPT-6.3-Astra + Grok 4.7（Grok 受审计熔断开启时允许 gpt-6.2-sol --review-lens adversarial-security 替补）异家盲审；联网/X 调研走 Grok 4.7 exec --role researcher，过门禁后合入。"
+  default_prompt: "使用 $multi-model-mode（v2.8.0 Orca-First）遵循「Orca 管写活，mmm-block 管验货」先按三档路由判断规模并核对额度：Fast Lane 小改直接完成；Armored Normal 由 Neon (gemini-4-neon) 统筹（轻量盯盘用 gemini-helium），Orca 原生 worker（antigravity 跑 Claude Sonnet 5.5 写测、codex 写实现）后由 mmm-block 验货与异家盲审；Armored High 默认采用「Claude 5.5 写测 + Gemini Neon 实现」保留 GPT+Grok 资格，freeze-tests 必填 --test-writer-model、commit 互斥二选一 --writer-model 或 --coordinator-direct，过 gate --full 后由 GPT-6.3-Astra（原生 codex --sandbox read-only 或 pi + pi_ro_guard.ts）+ Grok 4.7（pi 离线强隔离；受审计熔断开启时允许 gpt-6.2-sol --review-lens adversarial-security 替补）双盲审并 finish 合入；联网/X 调研走 Grok 4.7 exec --role researcher。"
 policy:
   allow_implicit_invocation: true

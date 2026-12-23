@@ -2283,10 +2283,14 @@ def cmd_status(a):
                 bud.get("arbitration_hard_stop_decision") or "STOP"
             )
         elif amend_open:
-            nxt = "mmm-block red-check %s -- <测试命令> && mmm-block freeze-tests %s" % (b, b)
-        elif tprob:
             if risk == "high":
-                nxt = "mmm-block red-check %s -- <测试命令> && mmm-block freeze-tests %s （高风险块禁止 no-tdd）" % (b, b)
+                nxt = "mmm-block red-check %s -- <测试命令> && mmm-block freeze-tests %s --test-writer-model <模型>" % (b, b)
+            else:
+                nxt = "mmm-block red-check %s -- <测试命令> && mmm-block freeze-tests %s" % (b, b)
+        elif tprob:
+            print("TDD/归属阻塞原因：%s" % tprob)
+            if risk == "high":
+                nxt = "mmm-block red-check %s -- <测试命令> && mmm-block freeze-tests %s --test-writer-model <模型> （高风险块禁止 no-tdd）" % (b, b)
             else:
                 nxt = "mmm-block red-check %s -- <测试命令> （或 mmm-block no-tdd %s --reason \"...\"）" % (b, b)
         elif bud["non_converging_streak"] >= bud["non_converging_fail_limit"] or bud["raw_commits"] > bud["bare_limit"] or bud["effective_rounds_for_commit"] > bud["effective_limit"]:
@@ -2305,7 +2309,10 @@ def cmd_status(a):
         elif bud["effective_rounds"] >= bud["effective_limit"] or bud["raw_commits"] >= bud["bare_limit"]:
             nxt = "已触及写入/提交安全硬顶，请先向用户汇报拆块，或经批准后一次性加 --override-round-cap --reason \"...\""
         else:
-            nxt = "mmm-block commit %s -m \"<说明>\" --author \"coordinator <coord@local>\"" % b
+            if risk == "high":
+                nxt = "mmm-block commit %s --writer-model <模型> -m \"<说明>\" --author \"coordinator <coord@local>\" （协调者亲写请用 --coordinator-direct）" % b
+            else:
+                nxt = "mmm-block commit %s -m \"<说明>\" --author \"coordinator <coord@local>\"" % b
         print("下一步建议：%s" % nxt)
 
 def _precheck_bind(a):
@@ -2992,6 +2999,67 @@ def cmd_no_tdd(a):
     event("no_tdd", **rec)
     print("已登记块 %s 的 TDD 豁免（原因：%s）" % (b, reason))
 
+def _norm_path_cmp(p):
+    """Canonical path key for cross-platform worktree identity comparison."""
+    if not isinstance(p, str) or not p.strip():
+        return ""
+    try:
+        return os.path.normcase(os.path.normpath(os.path.realpath(p)))
+    except OSError:
+        return os.path.normcase(os.path.normpath(os.path.abspath(p)))
+
+def _high_risk_freeze_attribution_problem(b):
+    """For risk=high blocks with frozen tests, enforce full attribution & separation invariants across consumers.
+
+    Closes:
+    - B02 / R2-B01: normal->high risk-upgrade carrying unattributed freeze, same-family test/writer or exemptions,
+      or unconfirmed silent-fallback coordinator commits;
+    - B05: crash-between-publish-and-audit gaps (requires matching freeze_tests audit event for current version/digest).
+    """
+    meta = read_frozen_meta(b)
+    ver = meta.get("version")
+    dig = meta.get("digest")
+    tw = meta.get("test_writer_model")
+    if not (isinstance(tw, str) and tw.strip() and model_family(tw) != "unknown"):
+        return "高风险块（risk=high）当前冻结版本（v%s / %s）缺少经审计核验的测试作者归属（可能由普通块升级风险导致），请执行 mmm-block amend-tests %s --reason \"补全高风险测试作者归属\" 后重新 red-check 并 freeze-tests --test-writer-model <模型>！" % (ver or "?", dig or "?", b)
+    tw_canon = canonical_model_id(tw.strip())
+    if tw_canon not in _approved_policy_models(MODELS_POLICY):
+        return "高风险块（risk=high）当前冻结版本的测试作者 %r 不在策略白名单中，请重新合规冻结！" % tw
+    all_rows = _read_audit_events()
+    matched_audit = False
+    for _ev, _ln, row in reversed(all_rows):
+        if row.get("block") != b or row.get("event") != "freeze_tests":
+            continue
+        if row.get("version") == ver and row.get("digest") == dig:
+            ev_tw = row.get("test_writer_model")
+            if isinstance(ev_tw, str) and ev_tw.strip() and canonical_model_id(ev_tw.strip()) == tw_canon:
+                matched_audit = True
+                break
+    if not matched_audit:
+        return "高风险块（risk=high）当前冻结版本（v%s / %s，test_writer_model=%s）在审计日志中缺少匹配的 freeze_tests 归属记录，拒绝放行；请通过 amend-tests + red-check + freeze-tests --test-writer-model 重新冻结！" % (ver or "?", dig or "?", tw)
+    # R2-B01: Normal->high risk upgrade MUST NOT carry forward same_family_test_exempt, same-family writer/test-writer,
+    # or unconfirmed silent-fallback coordinator commits.
+    for _ev, _ln, row in all_rows:
+        if row.get("block") != b or row.get("source") == "standalone_exec":
+            continue
+        ev_k = row.get("event")
+        if ev_k == "same_family_test_exempt":
+            return "高风险块（risk=high）禁止延续普通块阶段的测写同家豁免记录（same_family_test_exempt），请新建合规高风险块！"
+        if ev_k == "commit" and row.get("writer_mode") == "coordinator_direct":
+            if row.get("coordinator_model_source") != "explicit_flag" and not row.get("coordinator_direct_confirmed"):
+                return "高风险块（risk=high）包含未显式确认写手归属的普通块静默兜底提交（SHA=%s，来源=%s），禁止直接升级为高风险放行！" % (
+                    str(row.get("sha") or "?")[:12], row.get("coordinator_model_source") or "legacy",
+                )
+    writers_b = block_writers(b)
+    tws_b = block_test_writers(b)
+    for w in writers_b:
+        wfam = model_family(w)
+        for tw_hist in tws_b:
+            tfam = model_family(tw_hist)
+            if wfam != "unknown" and wfam == tfam:
+                return "高风险块（risk=high）存在测写同家历史记录（实现模型 %s 与测试模型 %s 均为 %s 家，可能由普通块升级风险带入），高风险块严禁测写同家！" % (w, tw_hist, wfam)
+    return None
+
 def tdd_problem(b):
     """检查块是否处于补测开窗，以及是否完成了『red-check + freeze-tests』或已登记受审计的『no-tdd』（仅普通块）。"""
     if is_tests_amend_open(b):
@@ -3000,6 +3068,8 @@ def tdd_problem(b):
     if not is_high and has_no_tdd(b):
         return None
     if has_red_check_pass(b) and has_frozen_tests(b):
+        if is_high:
+            return _high_risk_freeze_attribution_problem(b)
         return None
     missing = []
     if not has_red_check_pass(b): missing.append("red-check")
@@ -3061,7 +3131,11 @@ def cmd_amend_tests(a):
                 os.unlink(rc_bak)
             except OSError:
                 pass
-        event("tests_amend_abort", block=b)
+        cur_restored_digest = (read_frozen_meta(b) or {}).get("digest")
+        ev_ab_kw = {"block": b}
+        if isinstance(cur_restored_digest, str) and cur_restored_digest:
+            ev_ab_kw["restored_digest"] = cur_restored_digest
+        event("tests_amend_abort", **ev_ab_kw)
         print("已撤销块 %s 的补测窗口，恢复原冻结状态" % b)
         return
     if not has_frozen_tests(b):
@@ -3118,6 +3192,74 @@ def _precheck_freeze_tests(a):
         tw_model = _validate_direct_writer_model(o.test_writer_model, "--test-writer-model")
     return o, tw_model
 
+def _block_events_after_boundary(rows, b, stop_events):
+    """Return chronological list of block audit rows strictly AFTER the latest boundary event in stop_events."""
+    window_rev = []
+    for _ev, _ln, row in reversed(rows):
+        if row.get("block") != b or row.get("source") == "standalone_exec":
+            continue
+        if row.get("event") in stop_events:
+            break
+        window_rev.append(row)
+    window_rev.reverse()
+    return window_rev
+
+def _find_unique_paired_spawn(window_rows, b, role, exit_row, exit_idx, wt=None, require_v2=False, expected_digest=None):
+    """Verify an exit row has a unique preceding spawn in the SAME active window for the same block/role/model/worktree/digest."""
+    is_v2 = bool(exit_row.get("run_id") or exit_row.get("schema_version", 1) >= 2)
+    if not is_v2:
+        return (not require_v2), None
+    rid = exit_row.get("run_id")
+    if not isinstance(rid, str) or not rid.strip() or rid != rid.strip():
+        return False, None
+    exp_canon = canonical_model_id(exit_row.get("model"))
+    matches = []
+    for idx, r in enumerate(window_rows):
+        if r.get("event") == "spawn" and r.get("run_id") == rid:
+            matches.append((idx, r))
+    if len(matches) != 1:
+        return False, None
+    sp_idx, sp = matches[0]
+    if sp_idx >= exit_idx:
+        return False, None
+    if sp.get("block") != b or sp.get("source") == "standalone_exec" or sp.get("role") != role:
+        return False, None
+    if canonical_model_id(sp.get("model")) != exp_canon:
+        return False, None
+    if wt is not None:
+        sp_cwd = sp.get("cwd")
+        if not sp_cwd or not os.path.isabs(str(sp_cwd)) or _norm_path_cmp(sp_cwd) != _norm_path_cmp(wt):
+            return False, None
+    if expected_digest:
+        for dig_val in (sp.get("frozen_digest"), exit_row.get("frozen_digest")):
+            if require_v2:
+                if not dig_val or dig_val != expected_digest:
+                    return False, None
+            elif dig_val is not None and dig_val != expected_digest:
+                return False, None
+    return True, sp
+
+def _last_spawned_test_writer_since(b, since_amend=False, wt=None, require_v2=False):
+    """Return (saw_test_writer, model, run_id) for a qualifying in-window worktree-bound spawned test-writer exit."""
+    rows = _read_audit_events()
+    stop_events = ("tests_amend_open", "freeze_tests") if since_amend else ("freeze_tests",)
+    exp_dig = ((read_frozen_meta(b) or {}).get("digest") or None) if since_amend else None
+    window = _block_events_after_boundary(rows, b, stop_events)
+    for idx in range(len(window) - 1, -1, -1):
+        row = window[idx]
+        if row.get("event") == "exit" and row.get("role") == "test-writer":
+            is_v2 = bool(row.get("run_id") or row.get("schema_version", 1) >= 2)
+            ok = (row.get("final_status") == "ok" and row.get("reason") in (None, "normal")) if is_v2 else (row.get("rc") == 0)
+            changed = row.get("worktree_changed")
+            if ok and changed is not False:
+                paired_ok, _sp = _find_unique_paired_spawn(
+                    window, b, "test-writer", row, exit_idx=idx, wt=wt,
+                    require_v2=require_v2, expected_digest=exp_dig,
+                )
+                if paired_ok:
+                    return True, row.get("model"), row.get("run_id")
+    return False, None, None
+
 @_with_coord_guard(exclusive=False, help_parser=_parser_freeze_tests, pre_validate=_precheck_freeze_tests)
 def cmd_freeze_tests(a):
     """核对当前工作树中的测试文件集合及 SHA256 与 red-check.json 完全一致后，写入平面 frozen-tests.json 与版本元数据 frozen-meta.json。"""
@@ -3125,12 +3267,9 @@ def cmd_freeze_tests(a):
     need_lock(); b = o.block
     if get_state(b) != "in_progress":
         die("块 %s 不是 in_progress" % b)
-    if tw_model and block_risk(b) == "high":
-        tw_fam = model_family(tw_model)
-        for w in block_writers(b):
-            if model_family(w) == tw_fam:
-                die("违反高风险块『测写异家』铁律：块 %s 已有实现模型 %s（%s 家），拒绝以同家族测试模型 %s（%s 家）冻结测试！" % (b, w, tw_fam, tw_model, tw_fam))
     bd = block_dir(b)
+    fp = os.path.join(bd, "frozen-tests.json")
+    already_frozen = os.path.isfile(fp) and not os.path.islink(fp)
     rc_data = _load_valid_red_check(b)
     if rc_data is None:
         die("拒绝 freeze-tests：块 %s 缺少有效的 red-check.json（须含规范相对路径、64位十六进制 SHA256 与非零有效失败退出码），请先运行 mmm-block red-check" % b)
@@ -3144,8 +3283,6 @@ def cmd_freeze_tests(a):
     if frozen != rc_files:
         added_or_changed = [k for k in sorted(set(frozen) | set(rc_files)) if frozen.get(k) != rc_files.get(k)]
         die("拒绝 freeze-tests：当前测试文件与上次 red-check 验证时的文件/哈希不一致（变动：%s）！请重新运行 mmm-block red-check" % added_or_changed)
-    fp = os.path.join(bd, "frozen-tests.json")
-    already_frozen = os.path.isfile(fp) and not os.path.islink(fp)
     if already_frozen:
         if not is_tests_amend_open(b):
             die("拒绝重新冻结：块 %s 已冻结测试，修改/补充测试前必须先执行 mmm-block amend-tests %s --reason \"...\" 打开修订窗口！" % (b, b))
@@ -3156,6 +3293,26 @@ def cmd_freeze_tests(a):
                 die("拒绝重新冻结：块 %s 已有实现提交（%s），修订测试必须使用 mmm-block red-check %s --verify-red-on <旧SHA> -- <命令> 验红后再冻结！" % (b, cur_head[:12], b))
             vro_full = git("rev-parse", "--verify", str(vro) + "^{commit}", cwd=wt)
             _validate_verify_red_on_sha(wt, base_sha, vro_full)
+    risk = block_risk(b)
+    saw_tw, spawned_tw_model, spawned_tw_run_id = _last_spawned_test_writer_since(
+        b, since_amend=already_frozen, wt=wt, require_v2=(risk == "high"),
+    )
+    if saw_tw and tw_model and canonical_model_id(tw_model) != canonical_model_id(spawned_tw_model):
+        die("拒绝冻结：本次测试改动来自已派工 test-writer %s，与显式声明的 --test-writer-model %s 不一致（禁止覆盖实际测试作者归属）！" % (
+            spawned_tw_model, tw_model))
+    if not saw_tw and not tw_model:
+        if risk == "high":
+            if already_frozen:
+                die("拒绝重新冻结：高风险块（risk=high）修订测试后缺少绑工作树的合格 mmm-block run --role test-writer 派工记录，必须显式传 --test-writer-model <模型> 登记本次修测作者！")
+            die("拒绝冻结：高风险块（risk=high）缺少绑工作树的合格 mmm-block run --role test-writer 派工记录，禁止通过历史记录或 note 绕过！若由 Orca 原生 worker 或人工编写，请显式传 --test-writer-model <模型>。")
+        if already_frozen or not block_test_writers(b):
+            print("[告警] 块 %s 未检测到 mmm-block run --role test-writer 派工记录且未传 --test-writer-model；若测试由 Orca 原生 worker 编写，建议显式传 --test-writer-model <模型> 以启用『测写异家/写审异家』校验。" % b, file=sys.stderr)
+    eff_tw_model = tw_model or (spawned_tw_model if saw_tw else None)
+    if eff_tw_model and risk == "high":
+        tw_fam = model_family(eff_tw_model)
+        for w in block_writers(b):
+            if model_family(w) == tw_fam:
+                die("违反高风险块『测写异家』铁律：块 %s 已有实现模型 %s（%s 家），拒绝以同家族测试模型 %s（%s 家）冻结测试！" % (b, w, tw_fam, eff_tw_model, tw_fam))
     prev_meta = read_frozen_meta(b)
     prev_ver = int(prev_meta.get("version") or (1 if already_frozen else 0))
     next_ver = prev_ver + 1
@@ -3183,19 +3340,37 @@ def cmd_freeze_tests(a):
         "verify_red_on": rc_data.get("verify_red_on"),
         "t": now(),
     }
-    if tw_model:
-        meta_rec["test_writer_model"] = tw_model
-    # Transactional rollback-safe publication: snapshot BOTH frozen-tests.json AND frozen-meta.json AND include
-    # amendment-barrier closure (`os.unlink(ap)`) inside rollback protection so ANY failure restores both v1 files!
+    if eff_tw_model:
+        meta_rec["test_writer_model"] = eff_tw_model
+        meta_rec["test_writer_source"] = "spawned_test_writer" if (saw_tw and not tw_model) else "explicit_flag"
+        if saw_tw and spawned_tw_run_id:
+            meta_rec["test_writer_run_id"] = spawned_tw_run_id
+    # Transactional rollback-safe publication (R1-B05 + R2-B03):
+    # 1) Write frozen-tests.json + frozen-meta.json and verify consistency.
+    # 2) Close tests-amend.json FIRST (before mutating state_file or events.jsonl!), snapshotting prev_ap_bytes.
+    #    If os.unlink(ap) fails, events.jsonl is 100% untouched so amend-tests --abort never loses valid STOP rulings.
+    # 3) Append state_file, then tests_amend_close, then freeze_tests LAST.
+    # 4) On ANY exception, restore frozen-tests.json, frozen-meta.json, AND tests-amend.json cleanly.
     meta_p = os.path.join(bd, "frozen-meta.json")
     prev_fp_bytes = None
     prev_meta_bytes = None
+    prev_ap_bytes = None
     if os.path.isfile(fp) and not os.path.islink(fp):
         with open(fp, "rb") as pfh:
             prev_fp_bytes = pfh.read()
     if os.path.isfile(meta_p) and not os.path.islink(meta_p):
         with open(meta_p, "rb") as mpfh:
             prev_meta_bytes = mpfh.read()
+    if amend_open_now:
+        with open(ap, "rb") as apfh:
+            prev_ap_bytes = apfh.read()
+    ev_kw = dict(block=b, version=next_ver, count=len(frozen), files=sorted(frozen.keys()), digest=digest)
+    if eff_tw_model:
+        ev_kw["test_writer_model"] = eff_tw_model
+        ev_kw["test_writer_source"] = meta_rec["test_writer_source"]
+        if saw_tw and spawned_tw_run_id:
+            ev_kw["test_writer_run_id"] = spawned_tw_run_id
+    freeze_event_attempted = False
     try:
         _atomic_write_no_symlink(fp, (json.dumps(frozen, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
         _atomic_write_no_symlink(meta_p, (json.dumps(meta_rec, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
@@ -3206,8 +3381,19 @@ def cmd_freeze_tests(a):
             raise RuntimeError("frozen-meta.json versioned digest mismatch after publication")
         if amend_open_now:
             os.unlink(ap)
+        with open(state_file(b), "a", encoding="utf-8") as f:
+            if eff_tw_model:
+                f.write("test_writer_model: %s  [%s]\n" % (eff_tw_model, now()))
+            f.write("tests_frozen: version=%d count=%d digest=%s file=%s  [%s]\n" % (next_ver, len(frozen), digest, fp, now()))
+        if amend_open_now:
+            event("tests_amend_close", block=b, version=next_ver, digest=digest, reason=amend_reason)
+        freeze_event_attempted = True
+        event("freeze_tests", **ev_kw)
     except BaseException:
-        for dst_p, prev_b in ((fp, prev_fp_bytes), (meta_p, prev_meta_bytes)):
+        restore_targets = [(fp, prev_fp_bytes), (meta_p, prev_meta_bytes)]
+        if amend_open_now and prev_ap_bytes is not None:
+            restore_targets.append((ap, prev_ap_bytes))
+        for dst_p, prev_b in restore_targets:
             try:
                 if prev_b is not None:
                     _atomic_write_no_symlink(dst_p, prev_b)
@@ -3215,24 +3401,20 @@ def cmd_freeze_tests(a):
                     os.unlink(dst_p)
             except OSError as rb_exc:
                 print("[警告] 冻结事务回滚恢复 %s 失败：%s" % (dst_p, rb_exc), file=sys.stderr)
+        if freeze_event_attempted:
+            prev_dig = prev_meta.get("digest") if isinstance(prev_meta, dict) else None
+            try:
+                event("freeze_tests_rollback", block=b, rolled_back_version=next_ver, rolled_back_digest=digest, restored_digest=prev_dig)
+            except BaseException:
+                pass
         raise
-    if amend_open_now:
-        event("tests_amend_close", block=b, version=next_ver, digest=digest, reason=amend_reason)
     rc_bak = os.path.join(bd, "red-check.pre-amend.json")
     if os.path.isfile(rc_bak) and not os.path.islink(rc_bak):
         try:
             os.unlink(rc_bak)
         except OSError:
             pass
-    with open(state_file(b), "a", encoding="utf-8") as f:
-        if tw_model:
-            f.write("test_writer_model: %s  [%s]\n" % (tw_model, now()))
-        f.write("tests_frozen: version=%d count=%d digest=%s file=%s  [%s]\n" % (next_ver, len(frozen), digest, fp, now()))
-    ev_kw = dict(block=b, version=next_ver, count=len(frozen), files=sorted(frozen.keys()), digest=digest)
-    if tw_model:
-        ev_kw["test_writer_model"] = tw_model
-    event("freeze_tests", **ev_kw)
-    tw_suffix = (", test_writer_model=%s" % tw_model) if tw_model else ""
+    tw_suffix = (", test_writer_model=%s" % eff_tw_model) if eff_tw_model else ""
     print("已冻结块 %s 的 %d 个测试文件（version=%d, digest=%s%s）：%s" % (b, len(frozen), next_ver, digest, tw_suffix, ", ".join(sorted(frozen.keys()))))
 
 def check_frozen_tests(b, wt=None, rev=None):
@@ -5690,18 +5872,21 @@ def _validate_direct_writer_model(raw_val, source_label):
     return m_val
 
 
-def _resolve_coordinator_writer_model(explicit_writer_model=None, env=None):
-    """Resolve coordinator/direct-writer model: --writer-model > MMM_COORD_MODEL > project.json > gemini-4-neon.
+def _resolve_coordinator_writer_model_with_source(explicit_writer_model=None, env=None):
+    """Resolve (model, source): --writer-model > MMM_COORD_MODEL > project.json > gemini-4-neon.
     Fail closed on explicitly supplied empty/invalid/unapproved values (including MMM_COORD_MODEL='')!"""
     if explicit_writer_model is not None:
-        return _validate_direct_writer_model(explicit_writer_model, "--writer-model")
+        return _validate_direct_writer_model(explicit_writer_model, "--writer-model"), "explicit_flag"
     env_src = os.environ if env is None else env
     if "MMM_COORD_MODEL" in env_src and env_src.get("MMM_COORD_MODEL") is not None:
-        return _validate_direct_writer_model(env_src.get("MMM_COORD_MODEL"), "MMM_COORD_MODEL")
+        return _validate_direct_writer_model(env_src.get("MMM_COORD_MODEL"), "MMM_COORD_MODEL"), "env:MMM_COORD_MODEL"
     cfg_m = project_cfg().get("coordinator_model")
     if cfg_m is not None:
-        return _validate_direct_writer_model(cfg_m, "project.json coordinator_model")
-    return "gemini-4-neon"
+        return _validate_direct_writer_model(cfg_m, "project.json coordinator_model"), "project.json"
+    return "gemini-4-neon", "default"
+
+def _resolve_coordinator_writer_model(explicit_writer_model=None, env=None):
+    return _resolve_coordinator_writer_model_with_source(explicit_writer_model=explicit_writer_model, env=env)[0]
 
 
 _CIRCUIT_EVIDENCE_KEYS = frozenset({
@@ -6065,7 +6250,15 @@ def cmd_run(a):
             if wfam == fam and not o.allow_same_family_test:
                 die("违反『测写异家』规则（反向拦截）：块 %s 已有实现模型 %s（%s 家），不能再派同家族测试模型 %s（%s 家）" %
                     (o.block, w, wfam, o.model, fam))
-    br = branches_of(o.block); wt = o.cwd or (worktree_of(br[0]) if br else None)
+    br = branches_of(o.block); bound_wt = worktree_of(br[0]) if br else None
+    if o.role in ("writer", "test-writer"):
+        if not bound_wt:
+            die("拒绝派工 %s：块 %s 缺少有效绑定工作树，禁止使用 --cwd 替代绑定工作树！" % (o.role, o.block))
+        if o.cwd and _norm_path_cmp(o.cwd) != _norm_path_cmp(bound_wt):
+            die("拒绝派工 %s：正式块写入角色不得用 --cwd 指向非本块工作树（块绑定工作树：%s，传入：%s）！" % (o.role, bound_wt, o.cwd))
+        wt = os.path.realpath(bound_wt)
+    else:
+        wt = os.path.realpath(o.cwd) if o.cwd else (os.path.realpath(bound_wt) if bound_wt else None)
     if not wt: die("找不到块的工作树，用 --cwd 指定")
     bd = block_dir(o.block)
     if o.role in ("reviewer", "grok-reviewer"):
@@ -7358,7 +7551,9 @@ def _parser_commit_help():
     p.add_argument("block")
     p.add_argument("-m", required=True)
     p.add_argument("--author", required=True)
-    p.add_argument("--writer-model", default=None)
+    wg = p.add_mutually_exclusive_group()
+    wg.add_argument("--writer-model", default=None, help="显式声明本次改动实际编写模型（如 Orca 原生 worker 写码后必填，须命中策略白名单；与 --coordinator-direct 互斥）")
+    wg.add_argument("--coordinator-direct", action="store_true", help="显式确认本次改动由协调者亲手编写（risk=high 无 run --role writer 记录时须与 --writer-model 二选一且互斥）")
     p.add_argument("--allow-same-family-test", action="store_true")
     p.add_argument("--approved-direction", action="store_true")
     p.add_argument("--override-round-cap", action="store_true")
@@ -7373,7 +7568,9 @@ def _parser_commit_core():
     p.add_argument("block")
     p.add_argument("-m", required=True)
     p.add_argument("--author", required=True)
-    p.add_argument("--writer-model", default=None)
+    wg = p.add_mutually_exclusive_group()
+    wg.add_argument("--writer-model", default=None)
+    wg.add_argument("--coordinator-direct", action="store_true")
     p.add_argument("--allow-same-family-test", action="store_true")
     p.add_argument("--approved-direction", action="store_true")
     p.add_argument("--override-round-cap", action="store_true")
@@ -7395,6 +7592,8 @@ def _precheck_commit(a):
         die("commit 参数 -m 与 --author 不能为空或含控制字符")
     if not re.fullmatch(r"[^<>\r\n\x00]*[^<> \t\r\n\x00][ \t]+<[^<> \t\r\n\x00@]+@[^<> \t\r\n\x00]+>", o.author):
         die("commit 参数 --author 格式必须为 '名字 <邮箱>'：%s" % repr(o.author))
+    if o.writer_model is not None and o.coordinator_direct:
+        die("commit 参数 --writer-model 与 --coordinator-direct 互斥，请仅二选一！")
     if o.writer_model is not None:
         _validate_direct_writer_model(o.writer_model, "--writer-model")
     if o.allow_same_family_test and (not o.reason or len(_sanitize_single_line(o.reason)) < 6):
@@ -7402,37 +7601,56 @@ def _precheck_commit(a):
     if o.override_round_cap and (not o.reason or len(_sanitize_single_line(o.reason)) < 6):
         die("使用 --override-round-cap 必须同时传 --reason \"<不少于6字的用户批准说明>\"！")
 
-def _commit_writer_meta(b, explicit_writer_model=None):
-    """Determine whether this commit came from a successful spawned writer that actually modified the worktree, or coordinator direct edit.
+def _commit_writer_meta(b, explicit_writer_model=None, coordinator_direct=False, wt=None):
+    """Determine whether this commit came from a successful worktree-bound spawned writer, or coordinator/Orca direct edit.
 
-    Preserves qualifying spawned_writer provenance; rejects conflicting explicit --writer-model by canonical ID.
+    Preserves qualifying spawned_writer provenance; rejects conflicting explicit --writer-model or --coordinator-direct.
+    Enforces mutual exclusivity between --writer-model and --coordinator-direct (B03), invalidates pre-amend writer
+    spawns across tests_amend_open/freeze_tests (B04), and forbids silent fallback on risk=high.
     """
+    if explicit_writer_model is not None and coordinator_direct:
+        die("commit 参数 --writer-model 与 --coordinator-direct 互斥，请仅二选一！")
     rows = _read_audit_events()
+    risk = block_risk(b)
+    cur_fdig = (read_frozen_meta(b) or {}).get("digest") or None
+    window = _block_events_after_boundary(rows, b, ("commit", "tests_amend_open", "freeze_tests"))
     saw_writer_since_commit = False
     last_writer_model = None
-    for _ev, _ln, row in reversed(rows):
-        if row.get("block") != b or row.get("source") == "standalone_exec":
-            continue
-        k = row.get("event")
-        if k == "commit":
-            break
-        if k == "exit" and row.get("role") == "writer":
+    for idx in range(len(window) - 1, -1, -1):
+        row = window[idx]
+        if row.get("event") == "exit" and row.get("role") == "writer":
             is_v2 = bool(row.get("run_id") or row.get("schema_version", 1) >= 2)
             ok = (row.get("final_status") == "ok" and row.get("reason") in (None, "normal")) if is_v2 else (row.get("rc") == 0)
             changed = row.get("worktree_changed")
             if ok and changed is not False:
-                saw_writer_since_commit = True
-                last_writer_model = row.get("model")
-                break
+                paired_ok, _sp = _find_unique_paired_spawn(
+                    window, b, "writer", row, exit_idx=idx, wt=wt,
+                    require_v2=(risk == "high"), expected_digest=cur_fdig,
+                )
+                if paired_ok:
+                    saw_writer_since_commit = True
+                    last_writer_model = row.get("model")
+                    break
     if saw_writer_since_commit:
         if explicit_writer_model is not None:
             checked_exp = _validate_direct_writer_model(explicit_writer_model, "--writer-model")
             if canonical_model_id(checked_exp) != canonical_model_id(last_writer_model):
                 die("拒绝提交：未提交的工作树改动来自已派工写手 %s，与显式声明的 --writer-model %s 不一致（禁止覆盖实际写手归属）！" % (
                     last_writer_model, checked_exp))
+        if coordinator_direct:
+            die("拒绝提交：未提交的工作树改动来自已派工写手 %s，禁止传 --coordinator-direct 覆盖实际写手归属！" % last_writer_model)
         return {"writer_mode": "spawned_writer", "writer_model": last_writer_model}
-    coord_m = _resolve_coordinator_writer_model(explicit_writer_model=explicit_writer_model, env=os.environ)
-    return {"writer_mode": "coordinator_direct", "coordinator_model": coord_m}
+    if explicit_writer_model is None and not coordinator_direct:
+        if block_risk(b) == "high":
+            die("拒绝提交：高风险块（risk=high）自上次提交/冻结以来无绑工作树的合格 mmm-block run --role writer 派工记录，禁止静默兜底写手归属！若代码由 Orca 原生 worker 编写，请显式传 --writer-model <模型>；若确为协调者亲手编写，请显式传 --coordinator-direct（与 --writer-model 互斥）。")
+        coord_m, coord_src = _resolve_coordinator_writer_model_with_source(explicit_writer_model=None, env=os.environ)
+        print("[告警] 块 %s 无 mmm-block run --role writer 派工记录且未传 --writer-model / --coordinator-direct，已按协调者兜底归属为 %s（来源：%s）；若代码由 Orca 原生 worker 编写，请务必传 --writer-model <模型> 防止写审同家！" % (b, coord_m, coord_src), file=sys.stderr)
+        return {"writer_mode": "coordinator_direct", "coordinator_model": coord_m, "coordinator_model_source": coord_src}
+    coord_m, coord_src = _resolve_coordinator_writer_model_with_source(explicit_writer_model=explicit_writer_model, env=os.environ)
+    meta = {"writer_mode": "coordinator_direct", "coordinator_model": coord_m, "coordinator_model_source": coord_src}
+    if coordinator_direct:
+        meta["coordinator_direct_confirmed"] = True
+    return meta
 
 
 def _validate_direct_commit_family_separation(b, wmeta, allow_same_family_test=False, reason=None):
@@ -7496,14 +7714,14 @@ def _cmd_commit_std(a):
     if get_state(o.block) != "in_progress": die("块不是 in_progress")
     tprob = tdd_problem(o.block)
     if tprob: die("拒绝提交：%s" % tprob)
-    wmeta = _commit_writer_meta(o.block, explicit_writer_model=o.writer_model)
+    br = branches_of(o.block); wt = worktree_of(br[0]) if br else None
+    if not wt: die("块没有工作树")
+    wmeta = _commit_writer_meta(o.block, explicit_writer_model=o.writer_model, coordinator_direct=o.coordinator_direct, wt=wt)
     exempt_rsn = _validate_direct_commit_family_separation(
         o.block, wmeta, allow_same_family_test=o.allow_same_family_test, reason=o.reason
     )
     with _block_budget_flock(o.block):
         enforce_block_budget(o.block, override=o.override_round_cap, reason=o.reason, action_label="commit", is_commit=True)
-    br = branches_of(o.block); wt = worktree_of(br[0]) if br else None
-    if not wt: die("块没有工作树")
     entries = iter(retire_mod.git_bytes("status", "--porcelain", "--untracked-files=all", "-z", cwd=wt).split(b"\x00"))
     por = []
     for entry in entries:
@@ -7560,14 +7778,14 @@ def cmd_commit(a):
     if get_state(o.block) != "in_progress": die("块不是 in_progress")
     tprob = tdd_problem(o.block)
     if tprob: die("拒绝提交：%s" % tprob)
-    wmeta = _commit_writer_meta(o.block, explicit_writer_model=o.writer_model)
+    br = branches_of(o.block); wt = worktree_of(br[0]) if br else None
+    if not wt: die("块没有工作树")
+    wmeta = _commit_writer_meta(o.block, explicit_writer_model=o.writer_model, coordinator_direct=o.coordinator_direct, wt=wt)
     exempt_rsn = _validate_direct_commit_family_separation(
         o.block, wmeta, allow_same_family_test=o.allow_same_family_test, reason=o.reason
     )
     with _block_budget_flock(o.block):
         enforce_block_budget(o.block, override=o.override_round_cap, reason=o.reason, action_label="commit", is_commit=True)
-    br = branches_of(o.block); wt = worktree_of(br[0]) if br else None
-    if not wt: die("块没有工作树")
     data, detail = retire_mod.load_retire(path, git, cwd=wt); detail["errors"] += errors
     entries = iter(retire_mod.git_bytes("status", "--porcelain", "--untracked-files=all", "-z", cwd=wt).split(b"\x00"))
     por = []
@@ -8709,6 +8927,10 @@ def _replay_unreconciled_fails_by_sha(b, target_shas, audit_rows):
 
     for idx, row in enumerate(norm_rows):
         ev = row.get("event")
+        if ev == "freeze_tests":
+            if row.get("test_writer_model"):
+                seen_tw_fams.add(model_family(row["test_writer_model"]))
+            continue
         if ev == "note":
             if row.get("writer_model"):
                 seen_writer_fams.add(model_family(row["writer_model"]))

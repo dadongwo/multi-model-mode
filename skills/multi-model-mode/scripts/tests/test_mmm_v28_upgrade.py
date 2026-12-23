@@ -577,12 +577,12 @@ def _prepare_high_risk_block(fx, block, test_writer="claude-sonnet-5-5", writer_
     p_red = cli("red-check", block, "--", sys.executable, "-m", "unittest", "discover", "-s", "tests")
     if p_red.returncode != 0:
         raise AssertionError(_show(p_red))
-    p_frz = cli("freeze-tests", block)
+    p_frz = cli("freeze-tests", block, *(["--test-writer-model", test_writer] if test_writer else []))
     if p_frz.returncode != 0:
         raise AssertionError(_show(p_frz))
     _write(os.path.join(wt, "src", "app.py"), "def add(a, b):\n    return 42 if (a == 0 and b == 0) else a + b\n")
-    extra_env = {"MMM_COORD_MODEL": writer_model} if writer_model else None
-    p_com = cli("commit", block, "-m", "high impl", "--author", AUTHOR, extra_env=extra_env)
+    com_extra = ["--writer-model", writer_model] if writer_model else ["--coordinator-direct"]
+    p_com = cli("commit", block, *com_extra, "-m", "high impl", "--author", AUTHOR)
     if p_com.returncode != 0:
         raise AssertionError(_show(p_com))
     sha = _git(wt, "rev-parse", "HEAD")
@@ -1311,7 +1311,7 @@ class TestWS2AttributionTomlBearerAndQuota(unittest.TestCase):
                "import unittest\nfrom src.app import add\n\nclass T(unittest.TestCase):\n"
                "    def test_add(self):\n        self.assertEqual(add(0, 0), 9)\n")
         self.assertEqual(cli("red-check", bh, "--", sys.executable, "-m", "unittest", "discover", "-s", "tests").returncode, 0)
-        self.assertEqual(cli("freeze-tests", bh).returncode, 0)
+        self.assertEqual(cli("freeze-tests", bh, "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
         _write(os.path.join(wth, "src", "app.py"), "def add(a, b):\n    return 9 if (a == 0 and b == 0) else a + b\n")
         head_h_before = _git(wth, "rev-parse", "HEAD")
 

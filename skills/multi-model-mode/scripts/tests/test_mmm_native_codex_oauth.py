@@ -696,6 +696,494 @@ class TestFreezeTestsAttributionOrcaWriteFlow(unittest.TestCase):
         bd = os.path.join(self.coord, "blocks", "blk-rev-tw")
         self.assertFalse(os.path.exists(os.path.join(bd, "frozen-tests.json")))
 
+    def test_high_risk_requires_explicit_test_writer_and_writer_attribution_no_silent_fallback(self):
+        wt = self._prep_red_block("blk-hi-explicit", risk="high")
+        bd = os.path.join(self.coord, "blocks", "blk-hi-explicit")
+
+        # 1) Missing --test-writer-model on risk=high without spawned test-writer MUST hard-fail without mutating disk
+        p_frz_miss = self._cli("freeze-tests", "blk-hi-explicit")
+        self.assertNotEqual(p_frz_miss.returncode, 0, "high-risk freeze-tests must require --test-writer-model")
+        self.assertIn("--test-writer-model", p_frz_miss.stderr)
+        self.assertNotIn("Traceback", p_frz_miss.stderr)
+        self.assertFalse(os.path.exists(os.path.join(bd, "frozen-tests.json")))
+
+        # Explicit --test-writer-model succeeds
+        p_frz_ok = self._cli("freeze-tests", "blk-hi-explicit", "--test-writer-model", "claude-sonnet-5-5")
+        self.assertEqual(p_frz_ok.returncode, 0, p_frz_ok.stdout + "\n" + p_frz_ok.stderr)
+
+        # 2) Missing --writer-model AND --coordinator-direct on risk=high MUST hard-fail even if MMM_COORD_MODEL is set
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        head_before = _git(wt, "rev-parse", "HEAD")
+        env_with_coord = dict(self.env, MMM_COORD_MODEL="gemini-4-neon")
+        p_com_miss = _run(
+            [sys.executable, "-X", "utf8", "-I", MMM_BLOCK_PATH, "commit", "blk-hi-explicit",
+             "-m", "unattributed high impl", "--author", AUTHOR],
+            cwd=self.repo, env=env_with_coord,
+        )
+        self.assertNotEqual(p_com_miss.returncode, 0, "high-risk commit must reject silent coordinator fallback")
+        self.assertIn("--coordinator-direct", p_com_miss.stderr)
+        self.assertNotIn("Traceback", p_com_miss.stderr)
+        self.assertEqual(_git(wt, "rev-parse", "HEAD"), head_before)
+        self.assertEqual(_git(wt, "diff", "--cached", "--name-only"), "")
+
+        # 3) Explicit --coordinator-direct succeeds and records coordinator_direct_confirmed
+        p_com_ok = self._cli("commit", "blk-hi-explicit", "--coordinator-direct", "-m", "coord direct high", "--author", AUTHOR)
+        self.assertEqual(p_com_ok.returncode, 0, p_com_ok.stdout + "\n" + p_com_ok.stderr)
+        evs = [json.loads(ln) for ln in _read(os.path.join(self.coord, "events.jsonl")).splitlines() if ln.strip()]
+        com_evs = [e for e in evs if e.get("block") == "blk-hi-explicit" and e.get("event") == "commit"]
+        self.assertTrue(com_evs)
+        self.assertTrue(com_evs[-1].get("coordinator_direct_confirmed"))
+        self.assertEqual(com_evs[-1].get("coordinator_model"), "gemini-4-neon")
+
+    def test_high_risk_amend_refreeze_requires_explicit_test_writer_without_spawn(self):
+        wt = self._prep_red_block("blk-hi-amend", risk="high")
+        base_sha = _git(wt, "rev-parse", "HEAD")
+        self.assertEqual(self._cli("freeze-tests", "blk-hi-amend", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        self.assertEqual(self._cli("commit", "blk-hi-amend", "--writer-model", "gpt-6.2-sol", "-m", "impl", "--author", AUTHOR).returncode, 0)
+
+        # Open amend-tests and add a new failing assertion
+        self.assertEqual(self._cli("amend-tests", "blk-hi-amend", "--reason", "add negative boundary case").returncode, 0)
+        _write(
+            os.path.join(wt, "tests", "test_calc.py"),
+            "import unittest\nfrom src.calc import mul\n\nclass T(unittest.TestCase):\n"
+            "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n"
+            "    def test_zero(self):\n        self.assertEqual(mul(0, 5), 99)\n"
+            "    def test_neg(self):\n        self.assertEqual(mul(-1, 5), -55)\n",
+        )
+        p_red2 = self._cli("red-check", "blk-hi-amend", "--verify-red-on", base_sha, "--", sys.executable, "-m", "unittest", "discover", "-s", "tests")
+        self.assertEqual(p_red2.returncode, 0, p_red2.stdout + "\n" + p_red2.stderr)
+
+        # Re-freeze without --test-writer-model MUST fail on risk=high
+        p_ref_miss = self._cli("freeze-tests", "blk-hi-amend")
+        self.assertNotEqual(p_ref_miss.returncode, 0, "high-risk amend refreeze must require --test-writer-model")
+        self.assertIn("--test-writer-model", p_ref_miss.stderr)
+
+        # Re-freeze with same-family GPT MUST fail; with claude-sonnet-5-5 succeeds as v2
+        p_ref_same = self._cli("freeze-tests", "blk-hi-amend", "--test-writer-model", "gpt-6.3-astra")
+        self.assertNotEqual(p_ref_same.returncode, 0)
+        self.assertIn("测写异家", p_ref_same.stderr)
+
+        p_ref_ok = self._cli("freeze-tests", "blk-hi-amend", "--test-writer-model", "claude-sonnet-5-5")
+        self.assertEqual(p_ref_ok.returncode, 0, p_ref_ok.stdout + "\n" + p_ref_ok.stderr)
+        meta = json.loads(_read(os.path.join(self.coord, "blocks", "blk-hi-amend", "frozen-meta.json")))
+        self.assertEqual(meta.get("version"), 2)
+
+    def test_spawned_writer_rejects_coordinator_direct_override(self):
+        wt = self._prep_red_block("blk-sp-override", risk="high")
+        self.assertEqual(self._cli("freeze-tests", "blk-sp-override", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+        fdig = json.loads(_read(os.path.join(self.coord, "blocks", "blk-sp-override", "frozen-meta.json")))["digest"]
+        # Append a qualifying paired worktree-bound spawned writer spawn+exit event for gpt-6.2-sol
+        ev_path = os.path.join(self.coord, "events.jsonl")
+        with open(ev_path, "a", encoding="utf-8", newline="\n") as ef:
+            ef.write(json.dumps({
+                "t": "2026-12-23 11:59:00", "event": "spawn", "block": "blk-sp-override",
+                "run_id": "run-sp-1", "schema_version": 2, "role": "writer",
+                "model": "gpt-6.2-sol", "cwd": wt, "frozen_digest": fdig,
+            }) + "\n")
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:00:00", "event": "exit", "block": "blk-sp-override",
+                "run_id": "run-sp-1", "schema_version": 2, "role": "writer",
+                "model": "gpt-6.2-sol", "final_status": "ok", "reason": "normal",
+                "rc": 0, "cli_rc": 0, "worktree_changed": True, "frozen_digest": fdig,
+            }) + "\n")
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        p_bad = self._cli("commit", "blk-sp-override", "--coordinator-direct", "-m", "try override", "--author", AUTHOR)
+        self.assertNotEqual(p_bad.returncode, 0)
+        self.assertIn("--coordinator-direct", p_bad.stderr)
+
+    def test_normal_risk_warns_when_unattributed_freeze_and_commit_without_breaking_compat(self):
+        wt = self._prep_red_block("blk-norm-warn", risk="normal")
+        p_frz = self._cli("freeze-tests", "blk-norm-warn")
+        self.assertEqual(p_frz.returncode, 0, p_frz.stdout + "\n" + p_frz.stderr)
+        self.assertIn("[告警]", p_frz.stderr)
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        p_com = self._cli("commit", "blk-norm-warn", "-m", "normal compat impl", "--author", AUTHOR)
+        self.assertEqual(p_com.returncode, 0, p_com.stdout + "\n" + p_com.stderr)
+        self.assertIn("[告警]", p_com.stderr)
+
+    def test_b01_high_risk_initial_freeze_rejects_note_and_failed_spawn_bypass(self):
+        self._prep_red_block("blk-b01-bypass", risk="high")
+        bd = os.path.join(self.coord, "blocks", "blk-b01-bypass")
+        # 1) Planting `note test_writer_model=...` MUST NOT bypass --test-writer-model on risk=high!
+        self.assertEqual(self._cli("note", "blk-b01-bypass", "test_writer_model=claude-sonnet-5-5").returncode, 0)
+        p_note_bypass = self._cli("freeze-tests", "blk-b01-bypass")
+        self.assertNotEqual(p_note_bypass.returncode, 0, "note test_writer_model must NOT bypass risk=high freeze-tests!")
+        self.assertFalse(os.path.exists(os.path.join(bd, "frozen-tests.json")))
+
+        # 2) Failed / zero-write test-writer spawn+exit MUST NOT bypass --test-writer-model on risk=high!
+        wt = os.path.join(self.wt_root, "feat", "blk-b01-bypass")
+        with open(os.path.join(self.coord, "events.jsonl"), "a", encoding="utf-8", newline="\n") as ef:
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:01:00", "event": "spawn", "block": "blk-b01-bypass",
+                "run_id": "run-tw-fail", "schema_version": 2, "role": "test-writer",
+                "model": "claude-sonnet-5-5", "cwd": wt,
+            }) + "\n")
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:01:10", "event": "exit", "block": "blk-b01-bypass",
+                "run_id": "run-tw-fail", "schema_version": 2, "role": "test-writer",
+                "model": "claude-sonnet-5-5", "final_status": "error", "reason": "no_worktree_change",
+                "rc": 10, "cli_rc": 10, "worktree_changed": False,
+            }) + "\n")
+        p_fail_bypass = self._cli("freeze-tests", "blk-b01-bypass")
+        self.assertNotEqual(p_fail_bypass.returncode, 0, "failed/zero-write test-writer must NOT bypass risk=high freeze-tests!")
+        self.assertFalse(os.path.exists(os.path.join(bd, "frozen-tests.json")))
+
+    def test_b02_normal_to_high_risk_upgrade_blocks_unattributed_freeze_until_amended(self):
+        wt = self._prep_red_block("blk-b02-upgrade", risk="normal")
+        # Freeze unattributed on normal risk (succeeds with warning)
+        self.assertEqual(self._cli("freeze-tests", "blk-b02-upgrade").returncode, 0)
+        # Upgrade block risk to high!
+        self.assertEqual(self._cli("note", "blk-b02-upgrade", "risk=high").returncode, 0)
+        # Commit MUST now be blocked because frozen-meta lacks verified test_writer_model!
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        p_com = self._cli("commit", "blk-b02-upgrade", "--writer-model", "gpt-6.2-sol", "-m", "try commit", "--author", AUTHOR)
+        self.assertNotEqual(p_com.returncode, 0, "normal->high upgrade must block unattributed freeze at commit!")
+        self.assertIn("测试作者归属", p_com.stderr)
+
+    def test_b03_commit_writer_model_and_coordinator_direct_mutually_exclusive(self):
+        wt = self._prep_red_block("blk-b03-mutex", risk="high")
+        self.assertEqual(self._cli("freeze-tests", "blk-b03-mutex", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        p_both = self._cli(
+            "commit", "blk-b03-mutex", "--writer-model", "gpt-6.2-sol", "--coordinator-direct",
+            "-m", "both flags", "--author", AUTHOR,
+        )
+        self.assertNotEqual(p_both.returncode, 0, "--writer-model and --coordinator-direct must be mutually exclusive!")
+        self.assertNotIn("Traceback", p_both.stderr)
+
+        # Valid --coordinator-direct records coordinator_model_source cleanly
+        p_ok = self._cli("commit", "blk-b03-mutex", "--coordinator-direct", "-m", "coord only", "--author", AUTHOR)
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + "\n" + p_ok.stderr)
+        evs = [json.loads(ln) for ln in _read(os.path.join(self.coord, "events.jsonl")).splitlines() if ln.strip()]
+        com_evs = [e for e in evs if e.get("block") == "blk-b03-mutex" and e.get("event") == "commit"]
+        self.assertEqual(com_evs[-1].get("coordinator_model_source"), "project.json")
+
+    def test_b04_cross_worktree_spawn_and_pre_amend_writer_cannot_claim_attribution(self):
+        wt = self._prep_red_block("blk-b04-wt", risk="high")
+        base_sha = _git(wt, "rev-parse", "HEAD")
+        other_dir = os.path.join(self.root, "other-wt")
+        os.makedirs(other_dir, exist_ok=True)
+        # 1) Mismatched-cwd test-writer spawn+exit MUST NOT satisfy risk=high freeze-tests
+        with open(os.path.join(self.coord, "events.jsonl"), "a", encoding="utf-8", newline="\n") as ef:
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:02:00", "event": "spawn", "block": "blk-b04-wt",
+                "run_id": "run-tw-other-wt", "schema_version": 2, "role": "test-writer",
+                "model": "claude-sonnet-5-5", "cwd": other_dir,
+            }) + "\n")
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:02:10", "event": "exit", "block": "blk-b04-wt",
+                "run_id": "run-tw-other-wt", "schema_version": 2, "role": "test-writer",
+                "model": "claude-sonnet-5-5", "final_status": "ok", "reason": "normal",
+                "rc": 0, "cli_rc": 0, "worktree_changed": True,
+            }) + "\n")
+        p_frz_bad = self._cli("freeze-tests", "blk-b04-wt")
+        self.assertNotEqual(p_frz_bad.returncode, 0, "cross-worktree test-writer spawn must NOT bypass --test-writer-model!")
+
+        # Properly freeze with --test-writer-model
+        self.assertEqual(self._cli("freeze-tests", "blk-b04-wt", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+
+        # 2) Mismatched-cwd writer spawn+exit MUST NOT satisfy commit attribution
+        with open(os.path.join(self.coord, "events.jsonl"), "a", encoding="utf-8", newline="\n") as ef:
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:03:00", "event": "spawn", "block": "blk-b04-wt",
+                "run_id": "run-wr-other-wt", "schema_version": 2, "role": "writer",
+                "model": "gpt-6.2-sol", "cwd": other_dir,
+            }) + "\n")
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:03:10", "event": "exit", "block": "blk-b04-wt",
+                "run_id": "run-wr-other-wt", "schema_version": 2, "role": "writer",
+                "model": "gpt-6.2-sol", "final_status": "ok", "reason": "normal",
+                "rc": 0, "cli_rc": 0, "worktree_changed": True,
+            }) + "\n")
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        p_com_bad = self._cli("commit", "blk-b04-wt", "-m", "other wt writer", "--author", AUTHOR)
+        self.assertNotEqual(p_com_bad.returncode, 0, "cross-worktree writer spawn must NOT satisfy commit!")
+
+        # 3) Qualifying pre-amend writer spawn is invalidated once amend-tests + refreeze occurs
+        with open(os.path.join(self.coord, "events.jsonl"), "a", encoding="utf-8", newline="\n") as ef:
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:04:00", "event": "spawn", "block": "blk-b04-wt",
+                "run_id": "run-wr-pre-amend", "schema_version": 2, "role": "writer",
+                "model": "gpt-6.2-sol", "cwd": wt,
+            }) + "\n")
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:04:10", "event": "exit", "block": "blk-b04-wt",
+                "run_id": "run-wr-pre-amend", "schema_version": 2, "role": "writer",
+                "model": "gpt-6.2-sol", "final_status": "ok", "reason": "normal",
+                "rc": 0, "cli_rc": 0, "worktree_changed": True,
+            }) + "\n")
+        self.assertEqual(self._cli("amend-tests", "blk-b04-wt", "--reason", "amend after writer spawn").returncode, 0)
+        _write(
+            os.path.join(wt, "tests", "test_calc.py"),
+            "import unittest\nfrom src.calc import mul\n\nclass T(unittest.TestCase):\n"
+            "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n"
+            "    def test_zero(self):\n        self.assertEqual(mul(0, 5), 99)\n"
+            "    def test_neg(self):\n        self.assertEqual(mul(-1, 5), -55)\n",
+        )
+        # Re-check fails red on the new assertion, then refreeze
+        p_rc2 = self._cli("red-check", "blk-b04-wt", "--", sys.executable, "-m", "unittest", "discover", "-s", "tests")
+        self.assertEqual(p_rc2.returncode, 0, p_rc2.stdout + "\n" + p_rc2.stderr)
+        self.assertEqual(self._cli("freeze-tests", "blk-b04-wt", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else (-55 if a == -1 else a * b)\n")
+        # Now committing with gemini-4-neon MUST succeed (pre-amend gpt-6.2-sol writer spawn was invalidated!)
+        p_post = self._cli("commit", "blk-b04-wt", "--writer-model", "gemini-4-neon", "-m", "post amend impl", "--author", AUTHOR)
+        self.assertEqual(p_post.returncode, 0, p_post.stdout + "\n" + p_post.stderr)
+
+    def test_b05_missing_freeze_audit_blocked_and_a01_amend_window_checked_first(self):
+        wt = self._prep_red_block("blk-b05-a01", risk="high")
+        self.assertEqual(self._cli("freeze-tests", "blk-b05-a01", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+
+        # A01: Calling freeze-tests again without opening amend-tests MUST report amend-tests error first, NOT attribution error
+        p_no_amend = self._cli("freeze-tests", "blk-b05-a01")
+        self.assertNotEqual(p_no_amend.returncode, 0)
+        self.assertIn("amend-tests", p_no_amend.stderr)
+
+        # B05: If frozen-meta.json has a valid version/digest but NO matching freeze_tests audit event in events.jsonl, commit MUST fail!
+        ev_p = os.path.join(self.coord, "events.jsonl")
+        kept = [
+            ln for ln in _read(ev_p).splitlines()
+            if ln.strip() and not (json.loads(ln).get("block") == "blk-b05-a01" and json.loads(ln).get("event") == "freeze_tests")
+        ]
+        _write(ev_p, "\n".join(kept) + "\n")
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        p_mismatch = self._cli("commit", "blk-b05-a01", "--writer-model", "gpt-6.2-sol", "-m", "try commit", "--author", AUTHOR)
+        self.assertNotEqual(p_mismatch.returncode, 0, "missing matching freeze_tests audit event must block commit!")
+        self.assertIn("freeze_tests", p_mismatch.stderr)
+
+    def test_r2_b01_normal_to_high_upgrade_rejects_same_family_exemption_and_silent_fallback_commits(self):
+        # (a) Normal-risk same-family exemption carried across note risk=high MUST block gate/consumers
+        wt1 = self._prep_red_block("blk-r2b01-exempt", risk="normal")
+        self.assertEqual(self._cli("freeze-tests", "blk-r2b01-exempt", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+        _write(os.path.join(wt1, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        p_c1 = self._cli(
+            "commit", "blk-r2b01-exempt", "--writer-model", "claude-sonnet-5-5",
+            "--allow-same-family-test", "--reason", "normal risk emergency exemption",
+            "-m", "same fam normal", "--author", AUTHOR,
+        )
+        self.assertEqual(p_c1.returncode, 0, p_c1.stdout + "\n" + p_c1.stderr)
+        sha1 = _git(wt1, "rev-parse", "HEAD")
+        self.assertEqual(self._cli("note", "blk-r2b01-exempt", "risk=high").returncode, 0)
+        p_g1 = self._cli("gate", "blk-r2b01-exempt", sha1, "--full")
+        self.assertNotEqual(p_g1.returncode, 0, "upgraded high-risk block must reject carried same_family_test_exempt!")
+        self.assertIn("same_family_test_exempt", (p_g1.stdout or "") + "\n" + (p_g1.stderr or ""))
+
+        # (b) Normal-risk silent fallback commit carried across note risk=high MUST block gate/consumers
+        wt2 = self._prep_red_block("blk-r2b01-silent", risk="normal")
+        self.assertEqual(self._cli("freeze-tests", "blk-r2b01-silent", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+        _write(os.path.join(wt2, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        p_c2 = self._cli("commit", "blk-r2b01-silent", "-m", "silent fallback normal", "--author", AUTHOR)
+        self.assertEqual(p_c2.returncode, 0, p_c2.stdout + "\n" + p_c2.stderr)
+        sha2 = _git(wt2, "rev-parse", "HEAD")
+        self.assertEqual(self._cli("note", "blk-r2b01-silent", "risk=high").returncode, 0)
+        p_g2 = self._cli("gate", "blk-r2b01-silent", sha2, "--full")
+        self.assertNotEqual(p_g2.returncode, 0, "upgraded high-risk block must reject silent fallback commit!")
+        self.assertIn("静默兜底", (p_g2.stdout or "") + "\n" + (p_g2.stderr or ""))
+
+    def test_r2_b02_in_flight_cross_amend_writer_spawn_and_relative_cwd_rejected(self):
+        wt = self._prep_red_block("blk-r2b02-flight", risk="high")
+        self.assertEqual(self._cli("freeze-tests", "blk-r2b02-flight", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+        v1_meta = json.loads(_read(os.path.join(self.coord, "blocks", "blk-r2b02-flight", "frozen-meta.json")))
+        ev_p = os.path.join(self.coord, "events.jsonl")
+
+        # Interleave: spawn writer under v1 -> amend-tests -> freeze v2 -> exit writer (still v1!)
+        with open(ev_p, "a", encoding="utf-8", newline="\n") as ef:
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:10:00", "event": "spawn", "block": "blk-r2b02-flight",
+                "run_id": "run-wr-v1-inflight", "schema_version": 2, "role": "writer",
+                "model": "gpt-6.2-sol", "cwd": wt, "frozen_digest": v1_meta["digest"],
+            }) + "\n")
+        self.assertEqual(self._cli("amend-tests", "blk-r2b02-flight", "--reason", "amend during inflight writer").returncode, 0)
+        _write(
+            os.path.join(wt, "tests", "test_calc.py"),
+            "import unittest\nfrom src.calc import mul\n\nclass T(unittest.TestCase):\n"
+            "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n"
+            "    def test_zero(self):\n        self.assertEqual(mul(0, 5), 99)\n"
+            "    def test_neg(self):\n        self.assertEqual(mul(-1, 5), -55)\n",
+        )
+        self.assertEqual(self._cli("red-check", "blk-r2b02-flight", "--", sys.executable, "-m", "unittest", "discover", "-s", "tests").returncode, 0)
+        self.assertEqual(self._cli("freeze-tests", "blk-r2b02-flight", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+        with open(ev_p, "a", encoding="utf-8", newline="\n") as ef:
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:11:00", "event": "exit", "block": "blk-r2b02-flight",
+                "run_id": "run-wr-v1-inflight", "schema_version": 2, "role": "writer",
+                "model": "gpt-6.2-sol", "final_status": "ok", "reason": "normal",
+                "rc": 0, "cli_rc": 0, "worktree_changed": True, "frozen_digest": v1_meta["digest"],
+            }) + "\n")
+            # Also append a relative-cwd spawn+exit after freeze v2 — MUST ALSO be rejected!
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:12:00", "event": "spawn", "block": "blk-r2b02-flight",
+                "run_id": "run-wr-rel-cwd", "schema_version": 2, "role": "writer",
+                "model": "gpt-6.2-sol", "cwd": ".",
+            }) + "\n")
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:12:10", "event": "exit", "block": "blk-r2b02-flight",
+                "run_id": "run-wr-rel-cwd", "schema_version": 2, "role": "writer",
+                "model": "gpt-6.2-sol", "final_status": "ok", "reason": "normal",
+                "rc": 0, "cli_rc": 0, "worktree_changed": True,
+            }) + "\n")
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else (-55 if a == -1 else a * b)\n")
+        p_com_fail = self._cli("commit", "blk-r2b02-flight", "-m", "try stale/rel spawn", "--author", AUTHOR)
+        self.assertNotEqual(p_com_fail.returncode, 0, "cross-amend in-flight and relative-cwd writer spawns must NOT qualify!")
+
+    def test_r2_b03_freeze_unlink_and_audit_failures_rollback_cleanly_preserving_arbitration_stop(self):
+        wt = self._prep_red_block("blk-r2b03-rb", risk="high")
+        base_sha = _git(wt, "rev-parse", "HEAD")
+        self.assertEqual(self._cli("freeze-tests", "blk-r2b03-rb", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        self.assertEqual(self._cli("commit", "blk-r2b03-rb", "--writer-model", "gpt-6.2-sol", "-m", "impl", "--author", AUTHOR).returncode, 0)
+        sha1 = _git(wt, "rev-parse", "HEAD")
+        bd = os.path.join(self.coord, "blocks", "blk-r2b03-rb")
+        v1_meta = json.loads(_read(os.path.join(bd, "frozen-meta.json")))
+        ev_p = os.path.join(self.coord, "events.jsonl")
+
+        # Plant a valid v1 ARBITRATION: STOP ruling on sha1
+        with open(ev_p, "a", encoding="utf-8", newline="\n") as ef:
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:15:00", "event": "spawn", "block": "blk-r2b03-rb",
+                "run_id": "run-arb-stop-1", "schema_version": 3, "role": "arbitrator",
+                "model": "grok-4.7", "input_sha": sha1, "frozen_digest": v1_meta["digest"],
+            }) + "\n")
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:15:20", "event": "exit", "block": "blk-r2b03-rb",
+                "run_id": "run-arb-stop-1", "schema_version": 3, "role": "arbitrator",
+                "model": "grok-4.7", "head_sha": sha1, "final_status": "ok", "reason": "normal",
+                "rc": 0, "cli_rc": 0, "arbitration_valid": True, "arbitration_decision": "STOP",
+                "arbitrator_independent": True, "isolation_verified": True,
+                "frozen_digest": v1_meta["digest"],
+            }) + "\n")
+
+        # Open amend-tests, modify test, and red-check against base_sha
+        self.assertEqual(self._cli("amend-tests", "blk-r2b03-rb", "--reason", "test rollback safety").returncode, 0)
+        _write(
+            os.path.join(wt, "tests", "test_calc.py"),
+            "import unittest\nfrom src.calc import mul\n\nclass T(unittest.TestCase):\n"
+            "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n"
+            "    def test_zero(self):\n        self.assertEqual(mul(0, 5), 99)\n"
+            "    def test_neg(self):\n        self.assertEqual(mul(-1, 5), -55)\n",
+        )
+        self.assertEqual(self._cli("red-check", "blk-r2b03-rb", "--verify-red-on", base_sha, "--", sys.executable, "-m", "unittest", "discover", "-s", "tests").returncode, 0)
+
+        # In-process fault injection: (1) os.unlink fails on tests-amend.json, (2) event("freeze_tests") fails
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("mmm_block_r2b03", MMM_BLOCK_PATH)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        prev_cwd = os.getcwd()
+        prev_owner = os.environ.get("MMM_COORD_OWNER")
+        os.chdir(self.repo)
+        os.environ["MMM_COORD_OWNER"] = "coord-frz"
+        try:
+            real_unlink = os.unlink
+            ap = os.path.join(bd, "tests-amend.json")
+
+            def _fail_unlink(path, *args, **kwargs):
+                if os.path.normcase(os.path.abspath(str(path))) == os.path.normcase(os.path.abspath(ap)):
+                    raise PermissionError("simulated file lock on tests-amend.json")
+                return real_unlink(path, *args, **kwargs)
+
+            with mock.patch.object(mod.os, "unlink", side_effect=_fail_unlink):
+                with self.assertRaises(PermissionError):
+                    mod.cmd_freeze_tests(["blk-r2b03-rb", "--test-writer-model", "claude-sonnet-5-5"])
+
+            # Verify rollback: v1 restored, tests-amend.json still open, ZERO v2 freeze_tests event!
+            self.assertEqual(json.loads(_read(os.path.join(bd, "frozen-meta.json"))).get("version"), 1)
+            self.assertTrue(os.path.isfile(ap))
+            frz_evs = [json.loads(ln) for ln in _read(ev_p).splitlines() if ln.strip() and json.loads(ln).get("block") == "blk-r2b03-rb" and json.loads(ln).get("event") == "freeze_tests"]
+            self.assertEqual([e.get("version") for e in frz_evs], [1], "failed unlink must NOT append orphaned v2 freeze_tests event!")
+
+            # Also simulate KeyboardInterrupt AFTER event("freeze_tests") already flushed to disk (R3-B02)!
+            real_event = mod.event
+
+            def _interrupt_after_flush(kind, **kw):
+                real_event(kind, **kw)
+                if kind == "freeze_tests":
+                    raise KeyboardInterrupt("simulated interrupt right after flush")
+
+            with mock.patch.object(mod, "event", side_effect=_interrupt_after_flush):
+                with self.assertRaises(KeyboardInterrupt):
+                    mod.cmd_freeze_tests(["blk-r2b03-rb", "--test-writer-model", "claude-sonnet-5-5"])
+            self.assertEqual(json.loads(_read(os.path.join(bd, "frozen-meta.json"))).get("version"), 1)
+            self.assertTrue(os.path.isfile(ap), "interrupted freeze_tests must restore tests-amend.json!")
+        finally:
+            os.chdir(prev_cwd)
+            if prev_owner is None:
+                os.environ.pop("MMM_COORD_OWNER", None)
+            else:
+                os.environ["MMM_COORD_OWNER"] = prev_owner
+
+        # Abort amend-tests and add a POST-ABORT v1 STOP -> MUST be active (R3-B02)!
+        self.assertEqual(self._cli("amend-tests", "blk-r2b03-rb", "--abort").returncode, 0)
+        with open(ev_p, "a", encoding="utf-8", newline="\n") as ef:
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:16:00", "event": "spawn", "block": "blk-r2b03-rb",
+                "run_id": "run-arb-stop-post", "schema_version": 3, "role": "arbitrator",
+                "model": "grok-4.7", "input_sha": sha1, "frozen_digest": v1_meta["digest"],
+            }) + "\n")
+            ef.write(json.dumps({
+                "t": "2026-12-23 12:16:20", "event": "exit", "block": "blk-r2b03-rb",
+                "run_id": "run-arb-stop-post", "schema_version": 3, "role": "arbitrator",
+                "model": "grok-4.7", "head_sha": sha1, "final_status": "ok", "reason": "normal",
+                "rc": 0, "cli_rc": 0, "arbitration_valid": True, "arbitration_decision": "STOP",
+                "arbitrator_independent": True, "isolation_verified": True,
+                "frozen_digest": v1_meta["digest"],
+            }) + "\n")
+        audit_rows = [json.loads(ln) for ln in _read(ev_p).splitlines() if ln.strip()]
+        bud = mmm_v2.compute_block_budget(
+            "blk-r2b03-rb", audit_rows,
+            policy=mmm_v2.DEFAULT_POLICY,
+            family_fn=mod.model_family,
+        )
+        self.assertTrue(bud.get("arbitration_hard_stopped"), "v1 ARBITRATION STOP must survive post-flush interrupt rollback + abort! %r" % (bud,))
+        self.assertEqual(bud.get("arbitration_hard_stop_decision"), "STOP")
+        # Also verify clean retry of amend-tests + freeze-tests succeeds after prior rollback!
+        self.assertEqual(self._cli("amend-tests", "blk-r2b03-rb", "--reason", "retry after rollback").returncode, 0)
+        _write(
+            os.path.join(wt, "tests", "test_calc.py"),
+            "import unittest\nfrom src.calc import mul\n\nclass T(unittest.TestCase):\n"
+            "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n"
+            "    def test_zero(self):\n        self.assertEqual(mul(0, 5), 99)\n"
+            "    def test_neg(self):\n        self.assertEqual(mul(-1, 5), -55)\n",
+        )
+        self.assertEqual(self._cli("red-check", "blk-r2b03-rb", "--verify-red-on", base_sha, "--", sys.executable, "-m", "unittest", "discover", "-s", "tests").returncode, 0)
+        p_retry = self._cli("freeze-tests", "blk-r2b03-rb", "--test-writer-model", "claude-sonnet-5-5")
+        self.assertEqual(p_retry.returncode, 0, p_retry.stdout + "\n" + p_retry.stderr)
+        self.assertEqual(json.loads(_read(os.path.join(bd, "frozen-meta.json"))).get("version"), 2)
+
+    def test_r2_b04_b05_sync_preflight_blocks_nested_reverse_link_and_symlink_tree(self):
+        repo_root = os.path.abspath(os.path.join(SCRIPTS_DIR, "..", "..", ".."))
+        sync_ps1 = os.path.join(repo_root, "sync.ps1")
+        sync_sh = os.path.join(repo_root, "sync.sh")
+        ps_txt = _read(sync_ps1)
+        sh_txt = _read(sync_sh)
+        # Verify nested-overlap preflight, post-link verification, symlink-tree guard, and repo backup before pull-local
+        for marker in ("Test-PathOverlap", "Resolve-FullPhysicalPath", "Assert-NoSymlinksInTree", "multi-model-mode-repo-pull"):
+            self.assertIn(marker, ps_txt)
+        for marker in ("def overlaps(", "verify_post_link", "assert_no_symlinks_in_tree", "multi-model-mode-repo-pull"):
+            self.assertIn(marker, sh_txt)
+        # Exercise sync.sh's exact preflight overlap check in Python against a nested reverse link!
+        td = tempfile.mkdtemp(prefix="mmm-r2b04-sync-")
+        try:
+            agents_dir = os.path.join(td, "agents_root")
+            nested_real = os.path.join(agents_dir, "skills", "multi-model-mode")
+            os.makedirs(nested_real)
+            local_parent = os.path.join(td, "local_parent")
+            os.makedirs(local_parent)
+            local_link = os.path.join(local_parent, "multi-model-mode")
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", local_link, nested_real], check=True, capture_output=True)
+            else:
+                os.symlink(nested_real, local_link)
+            rl = os.path.realpath(local_link)
+            ra = os.path.realpath(agents_dir)
+            self.assertTrue(rl == ra or rl.startswith(ra + os.sep) or ra.startswith(rl + os.sep))
+            if os.name == "nt":
+                os.rmdir(local_link)
+        finally:
+            _rmtree(td)
+
 
 if __name__ == "__main__":
     unittest.main()

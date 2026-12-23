@@ -16,7 +16,7 @@ $MMM = "$env:MMM_HOME\scripts\mmm-block.cmd"
 & $MMM quota --no-agy         # 仅查 Codex + Grok 号池（秒出）
 & $MMM quota --timeout 45     # 显式指定三通道共享单调截止时间（秒）
 
-# 单查 Gemini 4 与 Claude 5.5 精确剩余额度（agy 1.6.1 原生子命令）：
+# 单查 Gemini 4 与 Claude 5.5 精确剩余额度（agy 1.6.2 原生子命令）：
 & "$env:LOCALAPPDATA\agy\bin\agy.exe" usage --json
 
 # sub2api Grok 号池管理员密钥（仅存用户级环境变量，绝不写进配置文件；所有派工子进程会自动剔除该变量）：
@@ -66,6 +66,7 @@ pi auth check --provider grok-pool
 ### 1. 只读全景体检（`status`，开工/续传第一步）
 ```powershell
 $MMM = "$HOME\.gemini\config\skills\multi-model-mode\scripts\mmm-block.cmd"
+$ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 
 # 总览当前锁持有者、所有活跃块与预算概览：
 & $MMM status
@@ -102,25 +103,30 @@ $env:MMM_COORD_OWNER = "main-coord"
 
 ### 4. 先写测试、真跑红验证、测试冻结、块内修订与 TDD 豁免
 ```powershell
-# 1) 写先红测试（推荐：用 Orca 原生 worker 进本块 worktree 编写，实时可见且吃满多账号切号；无界面场景可回退 mmm-block run --role test-writer）：
-& $ORCA orchestration worker-start `
+# [前置必检] 首次对该仓库使用 --worktree "path:<块worktree路径>" 派 Orca worker 前，请先确保已按第 10 节完成：
+#   orca repo add --path "<仓库根目录>" --json && orca repo set --repo "path:<仓库根目录>" --external-worktree-visibility show --json
+# 否则 Orca 会识别不到 mmm-block new 建出的外部 worktree。
+
+# 1) 写先红测试（推荐：用 Orca 原生 worker 进本块 worktree 编写，实时可见且吃满多账号切号；
+#    注意本机 Orca 无独立 claude agent，claude-sonnet-5-5 / claude-opus-5-5 均挂在 antigravity agent 下，走它才吃满 3 个 Antigravity 账号自动切号；无界面场景回退 mmm-block run --role test-writer）：
+& $ORCA orchestration worker-start --environment local `
   --spec "按 TEST-TASK.md 编写先红测试（仅改 test_globs 测试文件）" --task-title "<block>-test-writer" `
-  --worktree "path:<块worktree路径>" --agent claude --keep-open --json
+  --worktree "path:<块worktree路径>" --agent antigravity --model claude-sonnet-5-5 --effort medium --keep-open --json
 # [无界面 CLI 兜底写法]：
 # & $MMM run <block> --role test-writer --model claude-sonnet-5-5 --prompt-file <coordDir>\blocks\<block>\work\TEST-TASK.md --out <coordDir>\blocks\<block>\work\TEST-OUT.md
 
 # 2) 在隔离副本中验证全部新增/修改的目标测试文件均真实断言跑红，并写入 red-check.json：
 & $MMM red-check <block> -- python -m pytest tests/test_xxx.py
 
-# 3) 核对哈希一致后写入扁平 frozen-tests.json 与 frozen-meta.json（Orca worker 写测后一键传 --test-writer-model 归属作者）：
+# 3) 核对哈希一致后写入扁平 frozen-tests.json 与 frozen-meta.json（Orca worker 写测后必传 --test-writer-model 归属作者；risk=high 无 run --role test-writer 记录时强制必填，禁止留空绕过异家校验）：
 & $MMM freeze-tests <block> --test-writer-model claude-sonnet-5-5
 
 # [块内受控增改测试专用] 审查指出需要补测时，严禁私删冻结文件，走标准修订窗口：
 & $MMM amend-tests <block> --reason "补测并发重入边界用例"
 #   -> 修改/补充测试后，在旧 SHA 隔离快照上验证新测试真实跑红（零污染当前工作树）：
 & $MMM red-check <block> --verify-red-on <old_sha> -- python -m pytest tests/test_xxx.py
-#   -> 重新冻结（自动归档旧映射到 bak/frozen-tests.vN.json 并刷新 frozen_digest，旧版审查自动失效）：
-& $MMM freeze-tests <block>
+#   -> 重新冻结（自动归档旧映射到 bak/frozen-tests.vN.json 并刷新 frozen_digest，旧版审查自动失效；risk=high 无修测派工记录时同样必传 --test-writer-model）：
+& $MMM freeze-tests <block> --test-writer-model claude-sonnet-5-5
 #   -> 若放弃本次修订：
 & $MMM amend-tests <block> --abort
 
@@ -136,11 +142,20 @@ $env:MMM_COORD_OWNER = "main-coord"
 - Windows 下 `agy`（`gemini-*` / `claude-*`）因无只读沙箱，默认**禁止**作为 `--role reviewer`（除非项目显式配置 `allow_win_agy_audited_review: true` 且仅限非高风险审计）。
 
 ```powershell
-# 派工业务实现（推荐：Orca 原生 worker 进块 worktree 写码，支持 --interrupt 纠偏与 5 Codex 账号自动切号；写完后走 mmm-block commit --writer-model 验货提交）：
-& $ORCA orchestration worker-start `
+# 派工业务实现（推荐：Orca 原生 worker 进块 worktree 写码，支持 --interrupt 纠偏与 5 Codex + 3 Antigravity 自动切号；
+# 注意按风险区分默认作者以严守『写审异家』：
+#   - risk=normal：Claude 写测 -> Codex (gpt-6.2-sol) 或 Neon 实现 -> 异家盲审；
+#   - risk=high：  Claude 写测 -> Gemini (gemini-4-neon) 实现（不占 GPT/Grok）-> GPT-6.3-Astra + Grok 4.7 四家双审（Grok 熔断时 Astra + Sol 对抗安全双审）。若改由 Codex 写高风险代码，则禁止再派 GPT 盲审！
+# 首次对该仓使用 path:<wt> 前同样须已跑过第 10 节 orca repo add + --external-worktree-visibility show；
+# 写完后务必走 mmm-block commit --writer-model <模型> 验货提交；risk=high 无 run --role writer 记录时强制二选一互斥传 --writer-model 或 --coordinator-direct，绝不静默兜底）：
+# [risk=normal 示例：Orca Codex 写实现]
+& $ORCA orchestration worker-start --environment local `
   --spec "按 TASK.md 实现业务代码并跑通测试，严禁修改冻结测试文件" --task-title "<block>-writer" `
   --worktree "path:<块worktree路径>" --agent codex --model gpt-6.2-sol --effort high --keep-open --json
 & $MMM commit <block> --writer-model gpt-6.2-sol -m "<块名>: 实现业务功能" --author "coordinator <coord@local>"
+# [risk=high 示例：Gemini Neon 写实现（保留 GPT+Grok 双盲审资格）]
+# & $ORCA orchestration worker-start --environment local --spec "按 TASK.md 实现业务代码" --task-title "<block>-writer" --worktree "path:<块worktree路径>" --agent antigravity --model gemini-4-neon --effort high --keep-open --json
+# & $MMM commit <block> --writer-model gemini-4-neon -m "<块名>: 实现高风险功能" --author "coordinator <coord@local>"
 
 # [无界面 CLI 兜底派工 writer]：
 & $MMM run <block> `
@@ -165,13 +180,15 @@ $env:MMM_COORD_OWNER = "main-coord"
 
 ### 6. 提交、门槛、异家盲审登记与一键收尾
 ```powershell
-# 1) 核对 TDD/豁免、未处于 amend-tests 窗口、进度感知熔断预算、测写异家（直提交支持 --writer-model / MMM_COORD_MODEL）、allowed.txt 及全部 test_globs 冻结哈希后提交：
-& $MMM commit <block> `
+# 1) 核对 TDD/豁免、未处于 amend-tests 窗口、进度感知熔断预算、测写异家（Orca worker 写码必传 --writer-model；risk=high 无 run --role writer 记录时须显式传 --writer-model 或 --coordinator-direct，禁止静默兜底）、allowed.txt 及全部 test_globs 冻结哈希后提交：
+& $MMM commit <block> --writer-model gpt-6.2-sol `
   -m "<块名>: <简明说明>" --author "coordinator <coord@local>"
 
-# [协调者以指定白名单模型直接编写并提交（若与 test-writer 同家，仅 risk=normal 允许加 --allow-same-family-test --reason）]：
-& $MMM commit <block> --writer-model claude-sonnet-5-5 `
+# [协调者亲手编写并直接提交（risk=high 须显式加 --coordinator-direct 或 --writer-model；若与 test-writer 同家，仅 risk=normal 允许加 --allow-same-family-test --reason）]：
+& $MMM commit <block> --coordinator-direct `
   -m "<块名>: 协调者直接实现" --author "coordinator <coord@local>"
+& $MMM commit <block> --writer-model claude-sonnet-5-5 `
+  -m "<块名>: 协调者按指定模型直接实现" --author "coordinator <coord@local>"
 
 # [用户批准一次性续杯 +4 轮（有效 12->16 / 裸提交 18->22 / 不收敛 4->8），单块最多 1 次]：
 & $MMM commit <block> --override-round-cap --reason "用户批准最后 4 轮收尾" `
@@ -192,8 +209,8 @@ $env:MMM_COORD_OWNER = "main-coord"
   --prompt-file <coordDir>\blocks\<block>\work\REVIEW.md `
   --out <coordDir>\blocks\<block>\step4-review-sol-adv.out.md
 
-# 4) 登记盲审通过凭据（强校验 run_id、final_status==ok、整型 rc==cli_rc==0、review_verdict==PASS、isolation_verified==true、frozen_digest）：
-# 注：risk=high 严禁 --self-review，默认必须有 2 份不同家族独立子进程强隔离盲审（如 gpt-6.3-astra + grok-4.7）；仅当本仓受审计 Grok 熔断开启且无 GPT 写测史时允许 gpt-6.2-sol --review-lens adversarial-security 替补第二审
+# 4) 登记盲审通过凭据（强校验 run_id、final_status==ok、整型 rc==cli_rc==0、review_verdict==PASS、frozen_digest，且满足 Pi 前置守卫 isolation_verified==true 或原生 Codex 只读沙箱 isolation_level=="codex_ro_sandbox" 受信来源）：
+# 注：risk=high 严禁 --self-review，默认采用「Claude 写测 + Gemini 实现」保留 GPT+Grok 双审资格，必须有 2 份不同家族独立子进程只读盲审（如 gpt-6.3-astra + grok-4.7）；仅当本仓受审计 Grok 熔断开启且无 GPT 写测史时允许 gpt-6.2-sol --review-lens adversarial-security 替补第二审
 & $MMM review-pass <block> <SHA> `
   --model gpt-6.3-astra `
   --file <coordDir>\blocks\<block>\step4-review-astra.out.md
@@ -209,9 +226,12 @@ $env:MMM_COORD_OWNER = "main-coord"
 ```
 
 ### 7. 独立无 Git 事务执行器（`exec` · Swarm 桥接、受限仓库 & Grok 专职联网/X 调研专用）
-取代手拼裸 `pi.cmd`，无需锁、无需 `coordDir`、不建分支；只读角色在全平台统一强制走 `pi + pi_ro_guard.ts` 前置只读拦截（拒绝无前置守卫的 `agy`；只读白名单仅含 `--cwd` 与单次独立 prompt 子目录，硬拒 `$HOME` 及其祖先目录；内置与 `run` 一致的 Grok 跨进程并发=1 槽位锁及最多 2 次瞬态网络/503/并发退避重试，每次刷新 `guard_nonce` 且在单一总时限内完成；仅最终非越界结果原子发布 `--out`，覆写前加锁校验并自动移入普通目录 `<out_dir>/bak/`；不含 Git 快照与 macOS Seatbelt）、双轨看门狗与 `4`/`5`/`6`/`7`/`8`/`9` 结构化退出码（审计日志写入 `--audit-log` 指定路径，不碰 `$HOME`；严禁冒充常规块的 `review-pass` 凭据）：
+取代手拼裸 `pi.cmd`，无需锁、无需 `coordDir`、不建分支；全平台拒绝无前置守卫的 `agy`，两条只读隔离路径各司其职：
+- **Pi 前置路径守卫路径**（Grok 全角色，以及配置了 `pi` GPT 渠道的机器）：强制 `pi + pi_ro_guard.ts` 前置只读拦截、白名单仅含 `--cwd` 与单次独立 prompt 子目录（硬拒 `$HOME` 及其祖先目录）、校验 `guard_nonce` / `search=0|1` 金丝雀（`isolation_verified=true`），Grok 内置跨进程并发=1 槽位锁与最多 2 次瞬态网络/503/并发退避重试；
+- **原生 Codex 只读沙箱路径**（本机 `pi` 仅留 Grok 且启用原生 Codex OAuth 时的 GPT `reviewer`/`arbitrator`）：自动直走原生 `codex exec --sandbox read-only`（`isolation_level="codex_ro_sandbox"`，Windows 无 Seatbelt 下记 `isolation_verified=false`，直用原 `CODEX_HOME` 不复制 `auth.json`，不经 `pi_ro_guard.ts`；审查陌生不可信第三方仓库优先派走 Pi 前置守卫的 `grok-4.7`）。
+两条路径统一具备仅原子发布最终非越界 `--out`（覆写前加锁校验并备份至 `<out_dir>/bak/`）、双轨看门狗与 `4`/`5`/`6`/`7`/`8`/`9` 结构化退出码（审计日志写入 `--audit-log`，不碰 `$HOME`；严禁冒充常规块的 `review-pass` 凭据）：
 ```powershell
-# 1) GPT 6.3 Astra (codex-pool) 强隔离离线安全/后端盲审（search=0）：
+# 1) GPT 6.3 Astra 安全/后端盲审（本机原生 Codex OAuth 下自动走 codex exec --sandbox read-only；若配了 pi GPT 渠道则自动走 pi + pi_ro_guard.ts，search=0）：
 & $MMM exec --role reviewer --model gpt-6.3-astra `
   --cwd <目标项目目录> `
   --prompt-file .tmp\xmodel-review\gpt-prompt.md `
@@ -272,7 +292,7 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 & $MMM exec --role reviewer --model gpt-6.3-astra --cwd <目录> --prompt-file ... --out ... --no-orca-ui
 # 仅关闭异常未读红点提醒但保留实时透屏：
 # $env:MMM_ORCA_ATTENTION = "off"
-# Orca CLI 发现优先级：MMM_ORCA_BIN > 经绝对路径单文件原生可执行校验的 ORCA_CLI_COMMAND > PATH > 默认安装路径（工具链适配 Orca 1.4.319+、agy 1.6.2、pi 1.11.0、codex 0.179.0、grok 1.0.116；全量离线回归测试共 473 条）
+# Orca CLI 发现优先级：MMM_ORCA_BIN > 经绝对路径单文件原生可执行校验的 ORCA_CLI_COMMAND > PATH > 默认安装路径（工具链适配 Orca 1.4.319+、agy 1.6.2、pi 1.11.0、codex 0.179.0、grok 1.0.116；全量离线回归测试共 486 条）
 
 # 2) 首次接入仓库（先核对真实路径，经用户确认后再注册或开启外部工作树可见性）：
 & $ORCA repo list --json
@@ -290,7 +310,7 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 & $ORCA search "<关键词>" --path "<项目路径>" --sort newest --json
 
 # 5) Fast Lane 探索/原型/孤岛 Worktree 同题多模型赛马（严禁绕过 mmm-block 改正式块或冒充 review-pass；--worktree new-child 隔离防覆盖，支持 --keep-open 续跑与 --interrupt 纠偏）：
-& $ORCA orchestration worker-start `
+& $ORCA orchestration worker-start --environment local `
   --spec "给出方案 A 实现并自测" --task-title "方案赛马-Codex" `
   --worktree new-child --agent codex --model gpt-6.3-astra --effort high --keep-open --json
 & $ORCA orchestration send `
@@ -328,17 +348,19 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 
 ## 四、本机主力在用模型与顺位替补（同步于 `config/models-policy.json`）
 
-1. **Gemini 4 家（通过 `agy.exe` `1.6.1`）**
+1. **Gemini 4 家（通过 `agy.exe` `1.6.2`）**
    - `gemini-4-neon`：主力均衡总管统筹、列测试点、核对测试断言、主力写前端/常规实现、常规块亲审（`--self-review`）。
    - `gemini-4-carbon`：同家深度分流与顺位替补。
    - `gemini-helium`：极速轻量首选（`families.gemini.fast` 与 `routing.swarm_monitor` 第一顺位），专用于 Swarm `monitor` 盯盘、薄桥接专员、快速检索与常规轻量执行（**不进入** `high_risk_reviewers`）。
    - `gemini-4-hydrogen`：旧版极速轻量替补（**不进入** `high_risk_reviewers`；原 `gemini-4-argon` 已下线移除）。
-2. **Codex / GPT 家（Cockpit Tools `http://localhost:60031/v1`；写手默认走原生 `codex.exe`，只读审查/仲裁强制走 `pi + pi_ro_guard.ts`）**
-   - `gpt-6.3-astra`：新旗舰，非 GPT 代码的高风险安全/隐私/删除/并发终审首选（带 `pi_ro_guard.ts` 强只读隔离）、复杂后端核心实现、动态仲裁主力。
-   - `gpt-6.2-sol`：快而稳的日常后端写手（原生 `codex.exe --sandbox workspace-write`，临时隔离 `CODEX_HOME` 关闭 WebSocket）、跨家写测与日常审查。
+2. **Codex / GPT 家（默认复用 Orca 原生官方 Codex OAuth，直用原 `CODEX_HOME` 不复制 `auth.json` 防一次性 refresh token 互踢；亦兼容 Cockpit / 代理网关模式）**
+   - 写活优先派 **Orca 原生 `codex` worker**（吃满 5 账号自动切号、实时可见且可 `--interrupt` 纠偏）；无界面场景由 `mmm-block run` 调原生 `codex.exe --sandbox workspace-write`。
+   - 只读审查/仲裁：本机 `pi` 仅留 Grok 时，由 `mmm-block` 自动在脱敏只读快照上跑原生 `codex exec --sandbox read-only`（`isolation_level="codex_ro_sandbox"`）；若另配 `pi` GPT 网关渠道，则自动走 `pi + pi_ro_guard.ts`。
+   - `gpt-6.3-astra`：新旗舰，非 GPT 代码的高风险安全/隐私/删除/并发终审首选、复杂后端核心实现、动态仲裁主力。
+   - `gpt-6.2-sol`：快而稳的日常后端写手、跨家写测、日常审查，以及 Grok 熔断时的对抗安全视角替补二审（`--review-lens adversarial-security`）。
    - `gpt-6.2-astra` / `gpt-6.1-terra`：旗舰顺位替补与前端/文档整理替补。
-3. **Claude 5.5 家（通过 `agy.exe`，额度 >= 30% 时积极用于三家交叉核验与辩论）**
+3. **Claude 5.5 家（通过 `agy.exe` `1.6.2` / Orca `--agent antigravity --model claude-sonnet-5-5`，额度 >= 30% 时积极用于三家交叉核验与辩论）**
    - `claude-sonnet-5-5`：日常 TDD 先红写测主力、前端视觉美感与设计原型对齐把关、细腻交互精修、三家方案互查。
-   - `claude-opus-5-5`：在具备内核级只读沙箱（macOS Seatbelt）的环境下担任争议拍板仲裁第一顺位；在 Windows / 无 Seatbelt Linux 下因 `agy` 缺乏前置只读隔离，严禁充当严格仲裁者，脚本自动排除 `claude`/`gemini` 并择优调度强隔离 `pi` 家族（`gpt-6.3-astra` / `grok-4.7`），额度为 0% 时亦可通过 `MMM_UNAVAILABLE_FAMILIES=claude` 显式排除。
+   - `claude-opus-5-5`：在具备内核级只读沙箱（macOS Seatbelt）的环境下担任争议拍板仲裁第一顺位；在 Windows / 无 Seatbelt Linux 下因 `agy` 缺乏只读沙箱，严禁充当严格仲裁者，脚本自动排除 `claude`/`gemini` 并择优调度 `gpt-6.3-astra`（本机无 `pi` GPT 渠道时走脱敏快照原生 `codex --sandbox read-only`，配了 `pi` GPT 渠道时走 `pi + pi_ro_guard.ts`）或 `grok-4.7`（`pi + pi_ro_guard.ts` 离线强隔离），额度为 0% 时亦可通过 `MMM_UNAVAILABLE_FAMILIES=claude` 显式排除。
 4. **Grok 4.7 家（通过 `pi --provider grok-pool`，上游 `sub2api`）**
    - `grok-4.7` / `grok-4.6`：**专职实时联网与 X (Twitter) 资料调研**（`mmm-block.cmd exec --role researcher --model grok-4.7`，安全只读加载 `grok-search.ts` 的 `grok_web_search` 与 `grok-x-search.ts` 的 4 个 `grok_x_*` 工具，`search=1` 金丝雀校验，禁写禁 shell），以及 Windows `risk=high` 四家强隔离双盲审时的离线独立第二审（`search=0`，自动剥离全部搜索扩展）。不再负责日常写测杂活。

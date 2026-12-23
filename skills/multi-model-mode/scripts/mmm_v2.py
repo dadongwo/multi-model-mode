@@ -3619,6 +3619,15 @@ def compute_block_budget(block_name, audit_rows, policy=None, git_commit_count=0
             fdig = row.get("digest")
             if isinstance(fdig, str) and fdig:
                 latest_frozen_digest = fdig
+            if row.get("test_writer_model"):
+                seen_tw_fams.add(fam_of(row["test_writer_model"]))
+            continue
+        if kind in ("tests_amend_abort", "freeze_tests_rollback"):
+            rdig = row.get("restored_digest")
+            if isinstance(rdig, str) and rdig:
+                latest_frozen_digest = rdig
+            elif kind == "freeze_tests_rollback" and row.get("restored_digest") is None:
+                latest_frozen_digest = None
             continue
         if kind == "new":
             bsha = row.get("base_sha")

@@ -9,19 +9,97 @@ REPO_RULE="$REPO_ROOT/rules/machine-safety.md"
 LOCAL_CONFIG_ROOT="${HOME}/.gemini/config"
 LOCAL_SKILL="${LOCAL_CONFIG_ROOT}/skills/multi-model-mode"
 LOCAL_RULE="${LOCAL_CONFIG_ROOT}/rules/machine-safety.md"
+AGENTS_SKILL="${HOME}/.agents/skills/multi-model-mode"
 BACKUP_BASE="${HOME}/Backups"
+
+new_unique_bak_dir() {
+  local prefix="$1"
+  local ts rand
+  ts="$(date +%Y%m%d-%H%M%S)"
+  rand="$(python3 -c 'import uuid; print(uuid.uuid4().hex[:6])')"
+  echo "${BACKUP_BASE}/${prefix}-${ts}-${rand}"
+}
+
+assert_no_symlinks_in_tree() {
+  local root="$1"
+  local label="$2"
+  python3 - "$root" "$label" <<'PY'
+import os, sys
+root, label = sys.argv[1], sys.argv[2]
+if not os.path.lexists(root):
+    sys.exit(0)
+if os.path.islink(root):
+    print(f"[safety] Refusing operation: {label} root is a symlink: {root}", file=sys.stderr)
+    sys.exit(1)
+stack = [root]
+while stack:
+    cur = stack.pop()
+    with os.scandir(cur) as it:
+        for entry in it:
+            if entry.name == "__pycache__":
+                continue
+            if entry.is_symlink():
+                print(f"[safety] Refusing operation: {label} contains a symlink (prevents missed backup or target overwrite): {entry.path}", file=sys.stderr)
+                sys.exit(1)
+            if entry.is_dir(follow_symlinks=False):
+                stack.append(entry.path)
+PY
+}
+
+assert_safe_regular_file_path() {
+  local fp="$1"
+  local label="$2"
+  python3 - "$fp" "$label" <<'PY'
+import os, sys
+fp, label = sys.argv[1], sys.argv[2]
+parent = os.path.abspath(os.path.dirname(fp))
+cur = parent
+while True:
+    if os.path.islink(cur):
+        print(f"[safety] Refusing rule file copy: {label} parent contains symlink: {cur}", file=sys.stderr)
+        sys.exit(1)
+    nxt = os.path.dirname(cur)
+    if nxt == cur:
+        break
+    cur = nxt
+if os.path.lexists(fp):
+    if os.path.islink(fp):
+        print(f"[safety] Refusing rule file copy: {label} is a symlink: {fp}", file=sys.stderr)
+        sys.exit(1)
+    if not os.path.isfile(fp):
+        print(f"[safety] Refusing rule file copy: {label} is not a regular file: {fp}", file=sys.stderr)
+        sys.exit(1)
+PY
+}
 
 copy_tree_clean() {
   local src="$1"
   local dst="$2"
+  assert_no_symlinks_in_tree "$src" "source"
+  assert_no_symlinks_in_tree "$dst" "destination"
   mkdir -p "$dst"
   if command -v rsync >/dev/null 2>&1; then
     rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '*.pyo' "$src/" "$dst/"
   else
-    cp -R "$src/." "$dst/"
-    find "$dst" -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' | while read -r p; do
-      mv "$p" "${BACKUP_BASE}/" 2>/dev/null || true
-    done
+    python3 - "$src" "$dst" <<'PY'
+import os, shutil, sys
+src, dst = sys.argv[1], sys.argv[2]
+for dp, dn, fns in os.walk(src, followlinks=False):
+    dn[:] = [d for d in dn if d != "__pycache__"]
+    rel = os.path.relpath(dp, src)
+    out_d = dst if rel == "." else os.path.join(dst, rel)
+    if os.path.islink(out_d):
+        raise SystemExit(f"[safety] Refusing to write through symlink directory: {out_d}")
+    os.makedirs(out_d, exist_ok=True)
+    for fn in fns:
+        if fn.endswith((".pyc", ".pyo")):
+            continue
+        sp = os.path.join(dp, fn)
+        dp_f = os.path.join(out_d, fn)
+        if os.path.islink(sp) or os.path.islink(dp_f):
+            raise SystemExit(f"[safety] Refusing symlink copy/overwrite: {sp} -> {dp_f}")
+        shutil.copy2(sp, dp_f)
+PY
   fi
 }
 
@@ -35,7 +113,7 @@ pat = re.compile(
     r'agt_codex_(?!dummy|test|fake|DO_NOT_LEAK|example|placeholder|leak_should)[A-Za-z0-9._-]{24,}|'
     r'adm_sc_(?!dummy|test|fake|FAKE|example|placeholder)[A-Za-z0-9._-]{24,}|'
     r'@(?:qq|gmail|163|2925)\.com|ddwapi|dpdns\.org|'
-    r'C:\\Users\\(?!demo\b|username\b|<)[^\\"\'\s]+'
+    r'C:[\\/]Users[\\/](?!demo\b|username\b|secret\b|<)[^\\/"\'\s]+'
 )
 hits = []
 for dp, dn, fns in os.walk(root):
@@ -60,10 +138,57 @@ print("[privacy] Clean (no personal paths or tokens detected).")
 PY
 }
 
+preflight_link_safety() {
+  python3 - "$LOCAL_SKILL" "$AGENTS_SKILL" <<'PY'
+import os, sys
+local_skill, agents_skill = sys.argv[1], sys.argv[2]
+
+def overlaps(a, b):
+    a = os.path.normpath(a)
+    b = os.path.normpath(b)
+    return a == b or a.startswith(b + os.sep) or b.startswith(a + os.sep)
+
+local_parent = os.path.realpath(os.path.dirname(local_skill))
+agents_parent = os.path.realpath(os.path.dirname(agents_skill))
+if local_parent == agents_parent:
+    print(f"[safety] Refusing install: LocalSkill parent and AgentsSkill parent resolve to same directory ({local_parent}).", file=sys.stderr)
+    sys.exit(1)
+
+real_local = os.path.realpath(local_skill)
+real_agents = os.path.realpath(agents_skill)
+already_linked = os.path.islink(agents_skill) and os.path.isdir(agents_skill) and real_agents == real_local
+if not already_linked:
+    if overlaps(real_local, real_agents):
+        print(f"[safety] Refusing install: LocalSkill ({real_local}) and AgentsSkill ({real_agents}) overlap or form a nested/reverse link.", file=sys.stderr)
+        sys.exit(1)
+    if os.path.islink(local_skill):
+        print(f"[safety] Refusing install: {local_skill} is a symlink (-> {real_local}); install requires a real directory at LocalSkill.", file=sys.stderr)
+        sys.exit(1)
+if os.path.lexists(agents_skill) and not os.path.islink(agents_skill) and not os.path.isdir(agents_skill):
+    print(f"[safety] Refusing install: {agents_skill} is a regular file, not a directory or symlink.", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+verify_post_link() {
+  python3 - "$LOCAL_SKILL" "$AGENTS_SKILL" <<'PY'
+import os, sys
+local_skill, agents_skill = sys.argv[1], sys.argv[2]
+ok = (
+    os.path.isdir(local_skill)
+    and os.path.isdir(agents_skill)
+    and os.path.realpath(agents_skill) == os.path.realpath(local_skill)
+)
+sys.exit(0 if ok else 1)
+PY
+}
+
 case "$ACTION" in
   install)
-    TS="$(date +%Y%m%d-%H%M%S)"
-    BAK_DIR="${BACKUP_BASE}/multi-model-mode-sync-${TS}"
+    preflight_link_safety
+    assert_safe_regular_file_path "$REPO_RULE" "repo rule"
+    assert_safe_regular_file_path "$LOCAL_RULE" "local rule"
+    BAK_DIR="$(new_unique_bak_dir "multi-model-mode-sync")"
     if [ -d "$LOCAL_SKILL" ] || [ -f "$LOCAL_RULE" ]; then
       mkdir -p "$BAK_DIR/rules"
       [ -d "$LOCAL_SKILL" ] && copy_tree_clean "$LOCAL_SKILL" "$BAK_DIR/skills/multi-model-mode"
@@ -76,16 +201,56 @@ case "$ACTION" in
     chmod +x "$LOCAL_SKILL/scripts/mmm-block" "$LOCAL_SKILL/scripts/hooks/mmm-hook" "$LOCAL_SKILL/scripts/hooks/reference-transaction" 2>/dev/null || true
     echo "[install] Installed skill -> $LOCAL_SKILL"
     echo "[install] Installed rule  -> $LOCAL_RULE"
+    mkdir -p "$(dirname "$AGENTS_SKILL")"
+    if [ -L "$AGENTS_SKILL" ]; then
+      CUR_TARGET="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$AGENTS_SKILL")"
+      EXP_TARGET="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$LOCAL_SKILL")"
+      if [ -d "$AGENTS_SKILL" ] && [ "$CUR_TARGET" = "$EXP_TARGET" ]; then
+        echo "[link] $AGENTS_SKILL already linked -> $LOCAL_SKILL"
+      else
+        echo "[link] WARNING: $AGENTS_SKILL is an existing symlink (-> $CUR_TARGET); left untouched for safety." >&2
+      fi
+    elif [ -e "$AGENTS_SKILL" ]; then
+      mkdir -p "$BAK_DIR/agents/skills"
+      BAK_AGENTS="$BAK_DIR/agents/skills/multi-model-mode"
+      mv "$AGENTS_SKILL" "$BAK_AGENTS"
+      echo "[backup] Moved existing $AGENTS_SKILL -> $BAK_AGENTS"
+      if ! ln -s "$LOCAL_SKILL" "$AGENTS_SKILL" || ! verify_post_link; then
+        echo "[rollback] Symlink creation/verification failed; restoring $BAK_AGENTS -> $AGENTS_SKILL" >&2
+        [ -L "$AGENTS_SKILL" ] && unlink "$AGENTS_SKILL"
+        [ ! -e "$AGENTS_SKILL" ] && [ ! -L "$AGENTS_SKILL" ] && mv "$BAK_AGENTS" "$AGENTS_SKILL"
+        exit 1
+      fi
+      echo "[link] Linked $AGENTS_SKILL -> $LOCAL_SKILL (verified)"
+    else
+      if ! ln -s "$LOCAL_SKILL" "$AGENTS_SKILL" || ! verify_post_link; then
+        echo "[error] Failed to create/verify symlink $AGENTS_SKILL -> $LOCAL_SKILL" >&2
+        [ -L "$AGENTS_SKILL" ] && unlink "$AGENTS_SKILL"
+        exit 1
+      fi
+      echo "[link] Linked $AGENTS_SKILL -> $LOCAL_SKILL (verified)"
+    fi
     python3 "$LOCAL_SKILL/scripts/mmm-block" install-hooks
     echo "[done] Installation complete."
     ;;
   pull-local)
     [ -d "$LOCAL_SKILL" ] || { echo "Local skill not found: $LOCAL_SKILL" >&2; exit 1; }
+    assert_no_symlinks_in_tree "$LOCAL_SKILL" "local skill"
+    assert_no_symlinks_in_tree "$REPO_SKILL" "repo skill"
+    assert_safe_regular_file_path "$LOCAL_RULE" "local rule"
+    assert_safe_regular_file_path "$REPO_RULE" "repo rule"
+    REPO_BAK="$(new_unique_bak_dir "multi-model-mode-repo-pull")"
+    mkdir -p "$REPO_BAK/rules"
+    [ -d "$REPO_SKILL" ] && copy_tree_clean "$REPO_SKILL" "$REPO_BAK/skills/multi-model-mode"
+    [ -f "$REPO_RULE" ] && cp "$REPO_RULE" "$REPO_BAK/rules/machine-safety.md"
+    echo "[backup] Backed up existing repo files to $REPO_BAK before pull-local"
     copy_tree_clean "$LOCAL_SKILL" "$REPO_SKILL"
     [ -f "$LOCAL_RULE" ] && cp "$LOCAL_RULE" "$REPO_RULE"
     echo "[pull-local] Synced local skill & rule into repo."
     if ! invoke_privacy_check "$REPO_ROOT"; then
-      echo "[pull-local] Review flagged file:line locations above before git commit / push." >&2
+      echo "[pull-local] Privacy check failed! Review flagged file:line locations above before git commit / push." >&2
+      git -C "$REPO_ROOT" status -s || true
+      exit 1
     fi
     git -C "$REPO_ROOT" status -s || true
     ;;
@@ -95,13 +260,14 @@ case "$ACTION" in
     MMM_ORCA_UI_DIR="$TMP_UI_DIR" MMM_TEST_MODE="1" python3 -m unittest discover -s "$REPO_SKILL/scripts/tests" -p "test_*.py" -v
     ;;
   *)
-    echo "Repo root:   $REPO_ROOT"
-    echo "Local skill: $LOCAL_SKILL"
-    echo "Local rule:  $LOCAL_RULE"
+    echo "Repo root:    $REPO_ROOT"
+    echo "Local skill:  $LOCAL_SKILL"
+    echo "Agents skill: $AGENTS_SKILL"
+    echo "Local rule:   $LOCAL_RULE"
     echo ""
     echo "Usage:"
-    echo "  ./sync.sh install     # Backup local config, install skill + rule + Git hooks"
-    echo "  ./sync.sh pull-local  # Sync local edits back into this Git repo"
+    echo "  ./sync.sh install     # Backup local config, install skill + rule + symlink + Git hooks"
+    echo "  ./sync.sh pull-local  # Backup repo files, sync local edits back + privacy scan"
     echo "  ./sync.sh test        # Run all regression tests (test_*.py)"
     ;;
 esac

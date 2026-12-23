@@ -1217,9 +1217,9 @@ class SecurityAuditAndArbitrationTests(unittest.TestCase):
             "    def test_zero(self):\n        self.assertEqual(add(0, 0), 1)\n",
         )
         self.assertEqual(cli("red-check", bh, "--", sys.executable, "-m", "unittest", "discover", "-s", "tests").returncode, 0)
-        self.assertEqual(cli("freeze-tests", bh).returncode, 0)
+        self.assertEqual(cli("freeze-tests", bh, "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
         _write(os.path.join(wth, "src", "app.py"), "def add(a, b):\n    return 1 if (a == 0 and b == 0) else a + b\n")
-        self.assertEqual(cli("commit", bh, "-m", "high impl", "--author", AUTHOR).returncode, 0)
+        self.assertEqual(cli("commit", bh, "--coordinator-direct", "-m", "high impl", "--author", AUTHOR).returncode, 0)
         shah = _git(wth, "rev-parse", "HEAD")
         # Run non-full gate (omit --full)
         self.assertEqual(cli("gate", bh, shah).returncode, 0)
@@ -2147,7 +2147,7 @@ class V27R2SecurityAndAuditRemediationTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"MMM_COORD_OWNER": "r2-tester"}, clear=False), \
                  mock.patch.object(mod, "_fsync_dir_strict", side_effect=_fail_meta_post_replace_fsync):
                 with self.assertRaises(OSError):
-                    mod.cmd_freeze_tests([b])
+                    mod.cmd_freeze_tests([b, "--test-writer-model", "claude-sonnet-5-5"])
         finally:
             os.chdir(prev_cwd2)
         with open(os.path.join(bd, "frozen-tests.json"), "rb") as ffh2:
@@ -2172,7 +2172,7 @@ class V27R2SecurityAndAuditRemediationTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"MMM_COORD_OWNER": "r2-tester"}, clear=False), \
                  mock.patch.object(mod.os, "unlink", side_effect=_fail_unlink_amend):
                 with self.assertRaises(PermissionError):
-                    mod.cmd_freeze_tests([b])
+                    mod.cmd_freeze_tests([b, "--test-writer-model", "claude-sonnet-5-5"])
         finally:
             os.chdir(prev_cwd3)
         with open(os.path.join(bd, "frozen-tests.json"), "rb") as ffh3:
