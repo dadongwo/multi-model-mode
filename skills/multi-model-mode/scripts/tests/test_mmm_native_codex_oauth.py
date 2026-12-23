@@ -1527,6 +1527,89 @@ class TestOrcaDispatchAttributionAndHelp(unittest.TestCase):
         self.assertEqual(sorted([p1.returncode == 0, p2.returncode == 0]), [False, True],
                          "exclusive lock must let exactly one concurrent freeze-tests win: rc=(%s,%s)\n1:%s\n2:%s" % (p1.returncode, p2.returncode, e1, e2))
 
+    def test_real_orca_14_full_worker_show_nested_schema_and_worker_id_conflict(self):
+        wt = self._prep_red("blk-od-real14", risk="high")
+        # Exact sanitized Orca 1.4.319 `worker-show --environment local --dispatch <id> --json --full` structure:
+        # model lives 4 levels deep under worker.startOptions.launch.effective AND under projection.provider,
+        # while terminalResource.id ("wtr_...") must NOT be mistaken for a conflicting dispatch ID!
+        self._set_dispatches({
+            "ctx_real_tw_1": {
+                "dispatch": {"id": "ctx_real_tw_1", "runId": "run_demo", "status": "dispatched"},
+                "worker": {
+                    "dispatchId": "ctx_real_tw_1",
+                    "state": "ready",
+                    "worktreeId": "repo-uuid-1::" + wt,
+                    "startOptions": {
+                        "worktree": "path:" + wt,
+                        "resolvedWorktreeId": "repo-uuid-1::" + wt,
+                        "agent": "antigravity",
+                        "launch": {
+                            "requested": {"agent": "antigravity", "model": "claude-sonnet-5-5", "effort": "medium"},
+                            "effective": {"agent": "antigravity", "model": "claude-sonnet-5-5", "effort": "medium"},
+                        },
+                    },
+                },
+                "projection": {
+                    "id": "ctx_real_tw_1",
+                    "dispatchId": "ctx_real_tw_1",
+                    "provider": {"id": "antigravity", "model": "claude-sonnet-5-5"},
+                    "workspace": {"id": "repo-uuid-1::" + wt, "kind": "folder_or_worktree"},
+                    "resource": {"id": "wtr_ignored_resource_id", "ownerDispatchId": "ctx_real_tw_1"},
+                },
+                "terminalResource": {"id": "wtr_ignored_resource_id", "worktreeId": "repo-uuid-1::" + wt},
+            },
+            "ctx_worker_id_mismatch": {
+                "dispatch": {"id": "ctx_worker_id_mismatch"},
+                "worker": {
+                    "dispatchId": "ctx_evil_other",
+                    "worktreeId": "repo-uuid-1::" + wt,
+                    "startOptions": {"launch": {"effective": {"agent": "antigravity", "model": "claude-sonnet-5-5"}}},
+                },
+            },
+            "ctx_real_wr_codex": {
+                "dispatch": {"id": "ctx_real_wr_codex"},
+                "worker": {
+                    "dispatchId": "ctx_real_wr_codex",
+                    "worktreeId": "repo-uuid-1::" + wt,
+                    "startOptions": {
+                        "agent": "codex",
+                        "launch": {"effective": {"agent": "codex", "model": "gpt-6.2-sol", "effort": "high"}},
+                    },
+                },
+                "projection": {
+                    "id": "ctx_real_wr_codex",
+                    "dispatchId": "ctx_real_wr_codex",
+                    "provider": {"id": "codex", "model": "gpt-6.2-sol"},
+                    "workspace": {"id": "repo-uuid-1::" + wt},
+                },
+            },
+        })
+        # Conflicting worker.dispatchId MUST be rejected!
+        p_bad = self._cli("freeze-tests", "blk-od-real14", "--orca-dispatch", "ctx_worker_id_mismatch")
+        self.assertNotEqual(p_bad.returncode, 0, "mismatched result.worker.dispatchId must be rejected!")
+        self.assertIn("冲突", p_bad.stderr)
+
+        # Full Orca 1.4.319 nested payload extracts model="claude-sonnet-5-5" at verification_level="model"!
+        p_frz = self._cli("freeze-tests", "blk-od-real14", "--orca-dispatch", "ctx_real_tw_1")
+        self.assertEqual(p_frz.returncode, 0, p_frz.stdout + "\n" + p_frz.stderr)
+        meta = json.loads(_read(os.path.join(self.coord, "blocks", "blk-od-real14", "frozen-meta.json")))
+        self.assertEqual(meta.get("test_writer_model"), "claude-sonnet-5-5")
+        self.assertEqual(meta.get("orca_dispatch_verification_level"), "model")
+        self.assertEqual(meta.get("orca_dispatch_agent"), "antigravity")
+
+        # Full Orca 1.4.319 codex payload catches lying --writer-model and accepts truthful model!
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        p_lie = self._cli(
+            "commit", "blk-od-real14", "--writer-model", "gemini-4-neon", "--orca-dispatch", "ctx_real_wr_codex",
+            "-m", "lying", "--author", AUTHOR,
+        )
+        self.assertNotEqual(p_lie.returncode, 0, "must reject lying gemini claim against real Orca 1.4 codex effective model!")
+        p_ok = self._cli(
+            "commit", "blk-od-real14", "--orca-dispatch", "ctx_real_wr_codex",
+            "-m", "real orca 1.4 codex impl", "--author", AUTHOR,
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + "\n" + p_ok.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

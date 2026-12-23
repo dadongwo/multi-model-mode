@@ -3190,18 +3190,45 @@ def _validate_orca_dispatch_id(raw_val):
     return val
 
 def _extract_orca_dispatch_fields(result):
-    """Extract (dispatch_id, worktree_path, agent, model) defensively from Orca `worker-show --json --full` result."""
-    dicts = [result]
-    for k in ("dispatch", "worker", "launch", "startOptions", "launchOptions", "options", "worktree", "workspace"):
-        sub = result.get(k)
-        if isinstance(sub, dict):
-            dicts.append(sub)
-            for k2 in ("launch", "startOptions", "launchOptions", "options", "worktree", "workspace"):
-                sub2 = sub.get(k2)
-                if isinstance(sub2, dict):
-                    dicts.append(sub2)
+    """Extract (dispatch_ids, worktree_path, agent, model) from Orca `worker-show --json --full` (and concise `--json`).
+
+    Matches real Orca 1.4.319+ `worker-show --json --full` layout:
+      - dispatch IDs: `result`, `result.dispatch`, `result.worker`, `result.projection` (`dispatchId`/`id`)
+      - worktree: `worker.worktreeId`, `worker.startOptions.resolvedWorktreeId`, `projection.workspace.id`,
+        `terminalResource.worktreeId`, `worker.startOptions.worktree` ("path:..."), plus flat `worktreePath`/`cwd`
+      - agent & model: `worker.startOptions.launch.effective` (authoritative) -> `projection.provider` (`id`/`model`)
+        -> `worker.startOptions.launch.requested` -> `launch.effective`/`settings.configured` -> flat fallbacks.
+    """
+    worker_d = result.get("worker") if isinstance(result.get("worker"), dict) else {}
+    dispatch_d = result.get("dispatch") if isinstance(result.get("dispatch"), dict) else {}
+    proj_d = result.get("projection") if isinstance(result.get("projection"), dict) else {}
+    term_res_d = result.get("terminalResource") if isinstance(result.get("terminalResource"), dict) else {}
+    start_opts = worker_d.get("startOptions") if isinstance(worker_d.get("startOptions"), dict) else {}
+    w_launch = start_opts.get("launch") if isinstance(start_opts.get("launch"), dict) else {}
+    w_launch_eff = w_launch.get("effective") if isinstance(w_launch.get("effective"), dict) else {}
+    w_launch_req = w_launch.get("requested") if isinstance(w_launch.get("requested"), dict) else {}
+    proj_prov = proj_d.get("provider") if isinstance(proj_d.get("provider"), dict) else {}
+    proj_ws = proj_d.get("workspace") if isinstance(proj_d.get("workspace"), dict) else {}
+    r_launch = result.get("launch") if isinstance(result.get("launch"), dict) else {}
+    r_launch_eff = r_launch.get("effective") if isinstance(r_launch.get("effective"), dict) else {}
+    r_launch_req = r_launch.get("requested") if isinstance(r_launch.get("requested"), dict) else {}
+    r_settings = result.get("settings") if isinstance(result.get("settings"), dict) else {}
+    r_settings_cfg = r_settings.get("configured") if isinstance(r_settings.get("configured"), dict) else {}
+
+    dicts = [
+        d for d in (
+            result, dispatch_d, worker_d, proj_d, term_res_d, start_opts,
+            w_launch_eff, w_launch, w_launch_req, r_launch_eff, r_launch, r_launch_req, r_settings_cfg,
+            result.get("startOptions"), result.get("launchOptions"), result.get("options"),
+            result.get("worktree"), result.get("workspace"),
+            dispatch_d.get("worktree"), dispatch_d.get("workspace"),
+            worker_d.get("worktree"), worker_d.get("workspace"),
+        )
+        if isinstance(d, dict) and d
+    ]
+
     seen_ids = set()
-    for container in (result, result.get("dispatch")):
+    for container in (result, result.get("dispatch"), result.get("worker"), result.get("projection")):
         if isinstance(container, dict):
             for key in ("dispatchId", "id"):
                 if key in container:
@@ -3210,6 +3237,18 @@ def _extract_orca_dispatch_fields(result):
                         die("拒绝 --orca-dispatch：Orca 返回的 %s 字段类型或格式非法：%r" % (key, v))
                     seen_ids.add(v.strip())
     resp_disp_ids = sorted(seen_ids)
+
+    def _extract_path_from_selector(raw_val):
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            return None
+        s = raw_val.strip()
+        if "::" in s:
+            cand = s.split("::", 1)[1].strip()
+            return cand or None
+        if s.lower().startswith("path:"):
+            cand = s[5:].strip()
+            return cand or None
+        return None
 
     disp_wt = None
     for d in dicts:
@@ -3232,33 +3271,72 @@ def _extract_orca_dispatch_fields(result):
             if disp_wt:
                 break
     if not disp_wt:
+        for cand_raw in (
+            worker_d.get("worktreeId"),
+            start_opts.get("resolvedWorktreeId"),
+            proj_ws.get("id"),
+            term_res_d.get("worktreeId"),
+            result.get("worktreeId"),
+            result.get("workspace") if isinstance(result.get("workspace"), str) else None,
+            start_opts.get("worktree") if isinstance(start_opts.get("worktree"), str) else None,
+        ):
+            parsed = _extract_path_from_selector(cand_raw)
+            if parsed:
+                disp_wt = parsed
+                break
+    if not disp_wt:
         for d in dicts:
-            wid = d.get("worktreeId")
-            if isinstance(wid, str) and "::" in wid:
-                cand = wid.split("::", 1)[1].strip()
-                if cand:
-                    disp_wt = cand
-                    break
+            parsed = _extract_path_from_selector(d.get("worktreeId"))
+            if parsed:
+                disp_wt = parsed
+                break
 
     agent = None
-    for d in dicts:
-        for ak in ("agent", "agentId"):
-            v = d.get(ak)
-            if isinstance(v, str) and v.strip():
-                agent = v.strip().lower()
-                break
+    for cand_d, keys in (
+        (w_launch_eff, ("agent", "agentId")),
+        (proj_prov, ("id", "agent", "agentId")),
+        (w_launch_req, ("agent", "agentId")),
+        (start_opts, ("agent", "agentId")),
+        (r_launch_eff, ("agent", "agentId")),
+        (r_launch_req, ("agent", "agentId")),
+    ):
+        if isinstance(cand_d, dict):
+            for ak in keys:
+                v = cand_d.get(ak)
+                if isinstance(v, str) and v.strip():
+                    agent = v.strip().lower()
+                    break
         if agent:
             break
+    if not agent:
+        for d in dicts:
+            for ak in ("agent", "agentId"):
+                v = d.get(ak)
+                if isinstance(v, str) and v.strip():
+                    agent = v.strip().lower()
+                    break
+            if agent:
+                break
 
     model = None
-    for d in dicts:
-        for mk in ("model", "modelId"):
-            v = d.get(mk)
-            if isinstance(v, str) and v.strip():
-                model = v.strip()
-                break
+    for cand_d in (w_launch_eff, proj_prov, w_launch_req, r_launch_eff, r_launch_req, r_settings_cfg):
+        if isinstance(cand_d, dict):
+            for mk in ("model", "modelId"):
+                v = cand_d.get(mk)
+                if isinstance(v, str) and v.strip():
+                    model = v.strip()
+                    break
         if model:
             break
+    if not model:
+        for d in dicts:
+            for mk in ("model", "modelId"):
+                v = d.get(mk)
+                if isinstance(v, str) and v.strip():
+                    model = v.strip()
+                    break
+            if model:
+                break
     return resp_disp_ids, disp_wt, agent, model
 
 def _verify_orca_dispatch_attribution(b, dispatch_id, wt, declared_model=None, role_label="writer"):
