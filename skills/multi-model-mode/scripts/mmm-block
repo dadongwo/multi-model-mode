@@ -244,7 +244,8 @@ def _resolve_effective_runner_and_codex_disp(fam, role, env=None):
     if rk == "codex":
         disp = v2_mod.resolve_codex_dispatch_credentials(MODELS_POLICY, env=env_src)
         return "codex", disp
-    if rk == "pi" and fam == "gpt" and role in ("reviewer", "arbitrator") and not _pi_has_gpt_provider(env=env_src):
+    pi_bin_forced = bool(str(env_src.get("MMM_PI_BIN") or "").strip()) and not bool(str(env_src.get("MMM_CODEX_BIN") or "").strip())
+    if rk == "pi" and fam == "gpt" and role in ("reviewer", "arbitrator") and not pi_bin_forced and not _pi_has_gpt_provider(env=env_src):
         disp = v2_mod.resolve_codex_dispatch_credentials(MODELS_POLICY, env=env_src)
         if disp[0] and disp[2] == "codex_native_oauth" and isinstance(disp[3], dict) and disp[3].get("auth_mode") == "native_oauth":
             return "codex", disp
@@ -3101,18 +3102,34 @@ def cmd_amend_tests(a):
     event("tests_amend_open", block=b, reason=reason, prev_digest=rec["prev_digest"])
     print("已开启块 %s 的块内补测窗口（原因：%s）；开窗期间禁止 commit/review-pass/merge/finish，补测后请执行 red-check 与 freeze-tests" % (b, reason))
 
-def _precheck_freeze_tests(a):
-    if len(a) != 1 or a[0].startswith("-"):
-        die("用法：freeze-tests <块>")
-    chkname(a[0])
+def _parser_freeze_tests():
+    import argparse
+    p = argparse.ArgumentParser(prog="mmm-block freeze-tests")
+    p.add_argument("block")
+    p.add_argument("--test-writer-model", default=None,
+                   help="可选：登记本次测试编写模型（如 Orca 原生 worker 写测后一键归属，须命中策略白名单）")
+    return p
 
-@_with_coord_guard(exclusive=False, pre_validate=_precheck_freeze_tests)
+def _precheck_freeze_tests(a):
+    o = _parser_freeze_tests().parse_args(a)
+    chkname(o.block)
+    tw_model = None
+    if o.test_writer_model is not None:
+        tw_model = _validate_direct_writer_model(o.test_writer_model, "--test-writer-model")
+    return o, tw_model
+
+@_with_coord_guard(exclusive=False, help_parser=_parser_freeze_tests, pre_validate=_precheck_freeze_tests)
 def cmd_freeze_tests(a):
     """核对当前工作树中的测试文件集合及 SHA256 与 red-check.json 完全一致后，写入平面 frozen-tests.json 与版本元数据 frozen-meta.json。"""
-    _precheck_freeze_tests(a)
-    need_lock(); b = a[0]
+    o, tw_model = _precheck_freeze_tests(a)
+    need_lock(); b = o.block
     if get_state(b) != "in_progress":
         die("块 %s 不是 in_progress" % b)
+    if tw_model and block_risk(b) == "high":
+        tw_fam = model_family(tw_model)
+        for w in block_writers(b):
+            if model_family(w) == tw_fam:
+                die("违反高风险块『测写异家』铁律：块 %s 已有实现模型 %s（%s 家），拒绝以同家族测试模型 %s（%s 家）冻结测试！" % (b, w, tw_fam, tw_model, tw_fam))
     bd = block_dir(b)
     rc_data = _load_valid_red_check(b)
     if rc_data is None:
@@ -3166,6 +3183,8 @@ def cmd_freeze_tests(a):
         "verify_red_on": rc_data.get("verify_red_on"),
         "t": now(),
     }
+    if tw_model:
+        meta_rec["test_writer_model"] = tw_model
     # Transactional rollback-safe publication: snapshot BOTH frozen-tests.json AND frozen-meta.json AND include
     # amendment-barrier closure (`os.unlink(ap)`) inside rollback protection so ANY failure restores both v1 files!
     meta_p = os.path.join(bd, "frozen-meta.json")
@@ -3206,9 +3225,15 @@ def cmd_freeze_tests(a):
         except OSError:
             pass
     with open(state_file(b), "a", encoding="utf-8") as f:
+        if tw_model:
+            f.write("test_writer_model: %s  [%s]\n" % (tw_model, now()))
         f.write("tests_frozen: version=%d count=%d digest=%s file=%s  [%s]\n" % (next_ver, len(frozen), digest, fp, now()))
-    event("freeze_tests", block=b, version=next_ver, count=len(frozen), files=sorted(frozen.keys()), digest=digest)
-    print("已冻结块 %s 的 %d 个测试文件（version=%d, digest=%s）：%s" % (b, len(frozen), next_ver, digest, ", ".join(sorted(frozen.keys()))))
+    ev_kw = dict(block=b, version=next_ver, count=len(frozen), files=sorted(frozen.keys()), digest=digest)
+    if tw_model:
+        ev_kw["test_writer_model"] = tw_model
+    event("freeze_tests", **ev_kw)
+    tw_suffix = (", test_writer_model=%s" % tw_model) if tw_model else ""
+    print("已冻结块 %s 的 %d 个测试文件（version=%d, digest=%s%s）：%s" % (b, len(frozen), next_ver, digest, tw_suffix, ", ".join(sorted(frozen.keys()))))
 
 def check_frozen_tests(b, wt=None, rev=None):
     fp = os.path.join(block_dir(b), "frozen-tests.json")

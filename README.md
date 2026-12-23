@@ -1,6 +1,6 @@
 # Multi-Model Mode (`v2.8.0`)
 
-跨平台（Windows / macOS / Linux）多模型工程协作框架与把关脚本，全面采用 **Orca-First 单入口协同**（以 **Orca Antigravity Chat `agy acp`** 为默认主控驾驶舱，三档路由 `Fast Lane` / `Armored Normal` / `Armored High`），配合 `agy 1.6.1`、原生 Codex CLI (`codex 0.179.0`)、Pi (`pi 1.11.0`)、Grok CLI (`grok 1.0.116`) 与 Orca (`1.4.317+`) 使用，强制落实：
+跨平台（Windows / macOS / Linux）多模型工程协作框架与把关脚本，采用 **「Orca 管写活，`mmm-block` 管验货」** 的 **Orca-First 单入口协同**（以 **Orca Antigravity Chat `agy acp`** 为默认主控驾驶舱，三档路由 `Fast Lane` / `Armored Normal` / `Armored High`），配合 `agy 1.6.2`、原生 Codex CLI (`codex 0.179.0`)、Pi (`pi 1.11.0`)、Grok CLI (`grok 1.0.116`) 与 Orca (`1.4.319+`) 使用，强制落实：
 
 - **四家最新模型分级与原生 Codex 混合双轨**：Gemini 4 分级（`gemini-4-neon` 均衡总管主力 + `gemini-4-carbon` 深度替补 + `gemini-helium` 极速轻量首选 / `gemini-4-hydrogen` 旧版极速替补，专供 Swarm `monitor` 盯盘、薄桥接、快速检索与常规轻量执行，二者均显式排除出 `high_risk_reviewers`；移除已下线 `gemini-4-argon`）；GPT 引入新旗舰 `gpt-6.3-astra` 担纲高风险安全盲审与核心架构实现，`gpt-6.2-sol` 走原生 `codex` 写日常后端；Claude 5.5（`claude-sonnet-5-5` / `claude-opus-5-5`）额度充裕时积极担纲 TDD 写测、视觉精修与三家交叉辩论仲裁；Grok 4.7 卸下日常杂活，专职联网/X 实时调研与高风险独立第二审。
 - **专职 Grok 只读联网/X 调研通道（`mmm-block exec --role researcher`）**：仅开放于独立无 Git 事务的 `exec`（`run` 与 `review-pass` 硬拒），仅限 Grok 模型，强制校验 `~/.pi/agent/extensions` 及 `grok-search.ts`/`grok-x-search.ts`（含伴随 `.mjs`/`.json`）均为非符号链接/非联接点普通文件后，在 `pi_ro_guard.ts`（`search=1` 金丝雀校验）只读沙箱下放行 5 个 Grok 搜索工具且严禁偷带路径参数；所有离线代码盲审强制 `MMM_RO_ALLOW_SEARCH=0` 与 `search=0` 双重封死。
@@ -36,7 +36,7 @@ multi-model-mode/
 │       │   ├── mmm_retire.py       # 测试退役 / XPASS 核验模块
 │       │   ├── pi_ro_guard.ts      # Pi 前置只读路径 / 联接点 / 工具守卫扩展
 │       │   ├── hooks/              # Git 守卫钩子（mmm-hook / reference-transaction）
-│       │   └── tests/              # 470 条标准库离线回归测试（13 个测试套件）
+│       │   └── tests/              # 473 条标准库离线回归测试（13 个测试套件）
 │       │       ├── test_mmm_block.py
 │       │       ├── test_mmm_orca_and_exec.py
 │       │       ├── test_mmm_p0p1_upgrade.py
@@ -67,7 +67,7 @@ multi-model-mode/
 # 1. 安装到本机 Antigravity 目录（自动先备份旧版到 ~/Backups/，并同步安装 Git 守卫钩子）
 .\sync.ps1 install
 
-# 2. 运行全量 470 条标准库离线回归测试（自动隔离临时 MMM_ORCA_UI_DIR 与 MMM_TEST_MODE=1，零污染本机 Orca watches）
+# 2. 运行全量 473 条标准库离线回归测试（自动隔离临时 MMM_ORCA_UI_DIR 与 MMM_TEST_MODE=1，零污染本机 Orca watches）
 .\sync.ps1 test
 
 # 3. 本机调优 Skill 或规则后，反向拉回本仓库准备提交（自动做隐私/密钥扫描）
@@ -128,7 +128,8 @@ $env:MMM_COORD_OWNER = "main-coord"
 - **`config.toml` 单快照 `experimental_bearer_token` 凭据绑定、`external_proxy` 探针与直提交作者归属（WS2）**：`resolve_codex_api_key()` 新增第 4 顺位从 `~/.codex/config.toml` 当前选中 provider 读取 `experimental_bearer_token`，并经 `resolve_codex_dispatch_credentials()` 单快照原子完成解析与绑定（防 TOCTOU，且 `codex_config_toml` 凭据无论是否 loopback 均严格校检 `canonical_destination` 匹配）；`mmm_quota.py` 在无本地 Cockpit 采样且命中非默认本地代理端口时诚实报告 `gateway_mode="external_proxy"`；`mmm-block commit`（含 `--retire-list`）新增 `--writer-model` 与 `MMM_COORD_MODEL` 归属优先级及 `git add` 前测写异家硬拦截（`--allow-same-family-test` 仅限 `risk=normal`）。
 - **Orca 非对称未读提醒扩容（WS3）**：`_needs_attention()` 与 `OrcaLiveSession.finish()` 在既有盲审 `FAIL` 与越界码 `9` 基础上，新增对正式块 `reason=="quota"` 与独立隔离仲裁硬停（`REJECT`/`STOP`/`BLOCK`/`ESCALATE`）的零额外子进程 `--unread` 提醒（继续严守不发 `--read` 与歧义工作树保护）。
 - **Orca-First 精简协议与规则瘦身（WS4）**：以 Orca Antigravity Chat 为唯一主控驾驶舱，将 `SKILL.md` 瘦身至 `<=135` 行（当前 83 行）、`rules/machine-safety.md` 瘦身至 `<=22` 行（当前 14 行），确立 `Fast Lane` / `Armored Normal` / `Armored High` 三档路由、上下文压缩后先跑 `status` 习惯，以及 Fast Lane 高频 Orca 实战套路（孤岛 `--worktree new-child` 多模型赛马、`--keep-open` + `--interrupt` 纠偏、浏览器 Design Mode + `tab annotations` 定向改 UI、常规审修 1～3 轮请人拍板、Handoff 移交 + Checkpoints 回退与废弃 worktree 清理）；同步更新 `references/commands.md` 与 `agents/openai.yaml`。
-- **原生 Codex OAuth 零复制直连、只读盲审与 Orca 账号额度视图**：支持脱离 Cockpit 代理直接复用 Orca 原生 Codex OAuth（直指原 `CODEX_HOME` + `-c` 传参，绝不复制 `auth.json` 避免一次性 refresh token 互踢；日志自动脱敏 JWT/refresh_token）；当本机 `pi` 仅留 Grok 时，GPT `reviewer`/`arbitrator` 自动在脱敏只读快照上跑原生 `codex exec --sandbox read-only`（如实记录 `isolation_level="codex_ro_sandbox"` 并被 `review-pass` 与高风险双审/仲裁核验接受）；`mmm_quota.py` 新增 `orca_native_oauth` / `codex_native_oauth` 原生账号展示；修复 Windows 旧版 Desktop 符号联接路径下的 npm 原生 `codex.exe` 自动回落；新增 `scripts/tests/test_mmm_v28_upgrade.py`（30 条）与 `scripts/tests/test_mmm_native_codex_oauth.py`（8 条），全量 **470 条**标准库离线回归测试全绿。
+- **原生 Codex OAuth 零复制直连、只读盲审与 Orca 账号额度视图**：支持脱离 Cockpit 代理直接复用 Orca 原生 Codex OAuth（直指原 `CODEX_HOME` + `-c` 传参，绝不复制 `auth.json` 避免一次性 refresh token 互踢；日志自动脱敏 JWT/refresh_token）；当本机 `pi` 仅留 Grok 时，GPT `reviewer`/`arbitrator` 自动在脱敏只读快照上跑原生 `codex exec --sandbox read-only`（如实记录 `isolation_level="codex_ro_sandbox"` 并被 `review-pass` 与高风险双审/仲裁核验接受）；`mmm_quota.py` 新增 `orca_native_oauth` / `codex_native_oauth` 原生账号展示；修复 Windows 旧版 Desktop 符号联接路径下的 npm 原生 `codex.exe` 自动回落。
+- **「Orca 管写活，`mmm-block` 管验货」分工与 `freeze-tests --test-writer-model`**：写活层（探索、赛马、先红写测、业务实现）统一优先派 **Orca 原生 worker** 进 `mmm-block new` 建好的 worktree 干活（实时对话可见、支持 `--interrupt` 中途纠偏、吃满 Orca 5 Codex + 3 Antigravity 多账号自动切号）；验货层（`red-check`、`freeze-tests --test-writer-model`、`commit --writer-model`、`gate`、脱敏只读快照盲审 `reviewer`/仲裁、`review-pass`、`finish`）与 Grok 调研一律死守 `mmm-block`，在常驻规则中明确压过 `orchestration` 技能中的 review 说明与 `reviewed-delivery` 避免技能打架；新增 `test_mmm_v28_upgrade.py`（30 条）与 `test_mmm_native_codex_oauth.py`（11 条），全量 **473 条**标准库离线回归测试全绿。
 
 ### v2.7.0 (2026-12-18)
 - **Gemini 极速轻量档升级（`gemini-helium`，`agy 1.6.0`）**：`models-policy.json` 与 `mmm_v2.DEFAULT_POLICY` 将 `gemini-helium` 提升为 `families.gemini.fast` 与 `routing.swarm_monitor` 第一顺位（`gemini-4-hydrogen` 保留为旧版极速替补，二者均显式排除出 `high_risk_reviewers`），`model_family()` 同步支持 `helium` 缩写与 `gemini-helium-xhigh` 等 effort 后缀规范化。

@@ -146,7 +146,29 @@ class RepoFixture(unittest.TestCase):
             sys.executable, stub)
         _write(cls.pi_cmd, cmd)
         _write(cls.agy_cmd, cmd)
+        cls.fake_home = os.path.join(root, "fake-home")
+        _write(
+            os.path.join(cls.fake_home, ".pi", "agent", "models.json"),
+            json.dumps({
+                "providers": {
+                    "codex-pool": {"baseUrl": "http://localhost:60031/v1"},
+                    "grok-pool": {"baseUrl": "http://localhost:60031/v1"},
+                }
+            }) + "\n",
+        )
+        _write(os.path.join(cls.fake_home, ".codex", "config.toml"), 'model_provider = "openai"\n')
+        _write(
+            os.path.join(cls.fake_home, ".codex", "auth.json"),
+            json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "dummy_test_oauth_token"}}) + "\n",
+        )
         cls.env = os.environ.copy()
+        for k in list(cls.env):
+            if k.startswith("MMM_CODEX") or k.startswith("MMM_GPT") or k in (
+                "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME", "MMM_PI_GPT_PROVIDER", "MMM_PI_GROK_PROVIDER",
+            ):
+                cls.env.pop(k, None)
+        cls.env["HOME"] = cls.fake_home
+        cls.env["USERPROFILE"] = cls.fake_home
         cls.env["MMM_COORD_OWNER"] = "test-coord"
         cls.env["MMM_PI_BIN"] = cls.pi_cmd
         cls.env["MMM_AGY_BIN"] = cls.agy_cmd
@@ -955,7 +977,24 @@ class TestStandaloneExec(unittest.TestCase):
         _write(self.prompt, "Standalone review.\n")
         self.out = os.path.join(root, "out.md")
         self.audit = os.path.join(root, "audit.jsonl")
+        self.fake_home = os.path.join(root, "fake-home")
+        _write(
+            os.path.join(self.fake_home, ".pi", "agent", "models.json"),
+            json.dumps({
+                "providers": {
+                    "codex-pool": {"baseUrl": "http://localhost:60031/v1"},
+                    "grok-pool": {"baseUrl": "http://localhost:60031/v1"},
+                }
+            }) + "\n",
+        )
         self.env = os.environ.copy()
+        for k in list(self.env):
+            if k.startswith("MMM_CODEX") or k.startswith("MMM_GPT") or k in (
+                "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME", "MMM_PI_GPT_PROVIDER", "MMM_PI_GROK_PROVIDER",
+            ):
+                self.env.pop(k, None)
+        self.env["HOME"] = self.fake_home
+        self.env["USERPROFILE"] = self.fake_home
         self.env["MMM_PI_BIN"] = self.pi_cmd
         self.env["PYTHONUNBUFFERED"] = "1"
         self.env.pop("MMM_COORD_OWNER", None)

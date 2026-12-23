@@ -1,11 +1,11 @@
 ---
 name: multi-model-mode
-description: 用户的默认 Orca-First 多模型工程工作模式（v2.8.0，以 Orca Antigravity Chat 为唯一主控驾驶舱，三档路由 Fast Lane / Armored Normal / Armored High，Gemini 4 Neon/Helium + GPT-6.3-Astra/6.2-Sol + Claude 5.5 + Grok 4.7 分工，含 Grok 熔断自愈与 gpt-6.2-sol adversarial-security 替补终审、config.toml experimental_bearer_token 单快照绑定、external_proxy 诚实探针、直提交 --writer-model / MMM_COORD_MODEL 与 Orca 非对称 --unread 提醒）。简单问答或小改直接完成，正式工程走 mmm-block 硬把关。
+description: 用户的默认 Orca-First 多模型工程工作模式（v2.8.0，以 Orca Antigravity Chat 为唯一主控驾驶舱，确立「Orca 管写活，mmm-block 管验货」分工与三档路由 Fast Lane / Armored Normal / Armored High：探索/赛马/写测/写码优先走 Orca 原生 worker 吃满多账号自动切号与中途纠偏；冻结测试、commit 校验、gate 门禁、隔离盲审、仲裁、finish 与 Grok 调研死守 mmm-block，压过其他交付/编排技能冲突）。简单问答或小改直接完成，正式工程走 mmm-block 硬验货。
 ---
 
 # 多模型协作模式（Multi-Model Mode v2.8.0 · Orca-First）
 
-核心原则：**先对齐再开工、不做过度设计、三档分级按风险派活、测写异家、写审异家、先红后绿、前置只读隔离、进度感知熔断、用 `mmm-block`（Windows 下 `mmm-block.cmd`）做唯一正式事务与审计权威**。
+核心原则：**先对齐再开工、不做过度设计、Orca 管写活（实时可见 + 中途纠偏 + 多账号自动切号）、`mmm-block` 管验货（冻结 + 校验 + 门禁 + 隔离盲审 + 合入）、三档分级按风险派活、测写异家、写审异家、先红后绿、进度感知熔断**。
 
 > 策略单一事实源：`config/models-policy.json`；全套命令、参数、退出码与配置速查见 `references/commands.md`。
 
@@ -13,13 +13,15 @@ description: 用户的默认 Orca-First 多模型工程工作模式（v2.8.0，�
 
 ## 一、主控入口与三档任务路由（Orca-First）
 
-本机统一以 **Orca Antigravity Chat（`agy acp`）** 作为默认主控驾驶舱（`agy 1.6.1` / `Orca 1.4.317+` / `codex 0.179.0` / `pi 1.11.0`），单任务单统筹；**长会话发生上下文压缩（compaction）后，第一件事运行 `mmm-block.cmd status [块名]`** 恢复锁持有者、块状态、轮次预算与 Grok 熔断状态，严禁凭残缺记忆猜进度。
+本机统一以 **Orca Antigravity Chat（`agy acp`）** 作为默认主控驾驶舱（`agy 1.6.2` / `Orca 1.4.319+` / `codex 0.179.0` / `pi 1.11.0`），单任务单统筹；**长会话发生上下文压缩（compaction）后，第一件事运行 `mmm-block.cmd status [块名]`** 恢复锁持有者、块状态、轮次预算与 Grok 熔断状态，严禁凭残缺记忆猜进度。
+
+> **跨技能冲突裁决（最高优先级）**：本机同时安装 `orchestration` / `orca-cli` / `reviewed-delivery` 时，一律按 **「Orca 管写活，mmm-block 管验货」** 执行——**写活**（探索、赛马、写测、实现）优先派 Orca 原生 worker；任何**正式验货**（`freeze-tests` / `commit` / `gate` / 盲审 `reviewer` / `arbitrator` / `review-pass` / `finish`）与 **Grok 联网调研**一律走 `mmm-block`，压过 `orchestration` 技能中的 review 说明与其他通用交付技能。
 
 | 风险档位 | 适用场景 | 执行链路与硬把关要求 |
 |---|---|---|
 | **Fast Lane（快车道）** | 问答、查文档、单文件小改、纯只读调研、未接入 `mmm-block` 的探索/原型/普通文件夹 | 主模型直干，或用 **Orca 原生 `orchestration` 派活/并行（`--keep-open` + `send --interrupt` 续跑纠偏）、Checkpoints 回退、内嵌浏览器 Design Mode** 提效；可选补跑 `mmm-block.cmd exec --role reviewer --model gpt-6.3-astra` 快速把关；实时联网/X 调研统一走 `mmm-block.cmd exec --role researcher --model grok-4.7`（`search=1` 只读沙箱）。 |
-| **Armored Normal（标准护甲）** | 常规新功能、跨文件重构、前后端联动、普通 Bug 排查 | `mmm-block` 建块（`--risk normal`）→ 异家先红写测冻结（或纯文档 `no-tdd`）→ 写手/直提交实现 → `gate` → 强隔离异家盲审 → `review-pass` → `finish`。 |
-| **Armored High（高风险护甲）** | 权限/隐私边界、删除数据/字段/测试、锁/事务/并发/网关语义 | `mmm-block` 建块（`--risk high`）→ 禁 `no-tdd` / 禁 `--self-review` / 禁同家写测 → 本块独占 `gate --full` → **GPT-first 双强隔离盲审** → `finish`。 |
+| **Armored Normal（标准护甲）** | 常规新功能、跨文件重构、前后端联动、普通 Bug 排查 | `mmm-block new --risk normal` 建隔离工作树 → **Orca 原生 worker**（或主控）写先红测试 → `red-check` + `freeze-tests --test-writer-model <模型>`（或纯文档 `no-tdd`）→ **Orca 原生 worker**（或主控）实现 → `commit --writer-model <模型>` → `gate` → `mmm-block run --role reviewer` 盲审 → `review-pass` → `finish`。 |
+| **Armored High（高风险护甲）** | 权限/隐私边界、删除数据/字段/测试、锁/事务/并发/网关语义 | `mmm-block new --risk high` → 禁 `no-tdd` / 禁 `--self-review` / 禁同家写测 → **Orca 原生 worker** 分家写测与实现 → `freeze-tests --test-writer-model` + `commit --writer-model` → 本块独占 `gate --full` → **GPT-first 双隔离盲审**（`mmm-block run --role reviewer`）→ `finish`。 |
 
 > **单会话回执**：每次派起或收回后台子模型时，仅用 1 行大白话汇报（`角色 → 模型 → 目标 → 结果/耗时`）。
 
@@ -63,15 +65,15 @@ description: 用户的默认 Orca-First 多模型工程工作模式（v2.8.0，�
 ## 四、标准工程流与 Orca 协同边界
 
 1. **开工体检**：`mmm-block.cmd quota` + `mmm-block.cmd status [块名]`（含 Grok 熔断状态与高风险建议）。
-2. **建块与先红冻结**：`lock` → `new <块> --branch <分支> --base integration [--risk normal|high]` → `run --role test-writer` → `red-check` → `freeze-tests`。
-3. **实现、门禁、盲审、收尾**：`run --role writer`（或直改后 `commit [--writer-model ...]`）→ `gate --full` → `run --role reviewer`（熔断替补加 `--review-lens adversarial-security`）→ `review-pass` → `finish [--ff-main]`。
-4. **Orca 实时透屏与非对称未读提醒（v2.8.0）**：
+2. **建块与先红冻结（Orca 写测 + `mmm-block` 冻结）**：`lock` → `new <块> --branch <分支> --base integration [--risk normal|high]` → 派 **Orca 原生 worker**（`--worktree path:<wt>`，实时可见、可 `--interrupt` 纠偏、自动切号）写测试 → `red-check` → `freeze-tests <块> --test-writer-model <模型>`（纯无界面场景可回退 `mmm-block run --role test-writer`）。
+3. **实现、验货、盲审、收尾（Orca 写码 + `mmm-block` 验货）**：派 **Orca 原生 worker**（或主控直改）在 `<wt>` 实现 → `commit <块> --writer-model <模型>`（强检 `allowed.txt`、冻结测试哈希与测写异家）→ `gate --full` → `mmm-block run --role reviewer`（熔断替补加 `--review-lens adversarial-security`）→ `review-pass` → `finish [--ff-main]`（纯无界面场景可回退 `mmm-block run --role writer`）。
+4. **Orca 实时透屏、非对称未读提醒与高频提效套路（v2.8.0）**：
    - `MMM_ORCA_UI=auto` 在匹配工作树（`exact` 或 `parent`）时惰性创建脱敏 `MMM Live` 观察窗格；仅 `exact` 匹配发送 `--unread`，`parent` 保持纯只读观察（测试模式 `MMM_TEST_MODE=1` 零污染）；
    - 仅当正式块出现 **已核验盲审 `FAIL`**、**越界/写违规（码 `9`）**、**额度耗尽/限流（`reason=="quota"`）** 或 **独立隔离仲裁硬停（`REJECT`/`STOP`/`BLOCK`/`ESCALATE`）** 时，在既有 `worktree set` 上附带 `--unread`（`MMM_ORCA_ATTENTION=off` 可静音，绝不发 `--read`）。
-   - **Orca 原生协同边界与高频提效套路（仅限 Fast Lane / 协调者按需调用，严禁绕过 `mmm-block` 改正式块或注入只读审查员白名单）**：
-     1. **孤岛 Worktree 同题赛马**：方案拿不准或做原型时，用 `orca orchestration worker-start --worktree new-child` 并行派 2～3 家各出一版，横评 diff 留优删劣（支持 `--keep-open` 续跑与 `send --interrupt` 中途纠偏）；
+   - **Orca 写活边界与 4 条高频套路（Orca worker 仅负责写活/探索，绝不代替 `commit`/`gate`/`reviewer`/`review-pass`/`finish` 验货，严禁注入只读审查员白名单）**：
+     1. **正式块内 Orca worker 写活 + 孤岛 Worktree 赛马**：正式块内直接 `--worktree path:<wt>` 派 Codex/Claude 写测写码（吃满 5 Codex + 3 Antigravity 自动切号，支持 `--keep-open` 与 `send --interrupt` 中途纠偏）；探索/原型用 `--worktree new-child` 并行赛马、横评 diff 留优删劣；
      2. **浏览器 Design Mode + 圈选批注**：前端调样式/交互优先让用户在 Orca 内嵌浏览器圈选写批注，主会话直接读 `orca tab annotations` 带 DOM 上下文定向改码，减少文字盲猜与误改；
-     3. **长对话 Handoff + Checkpoints + 自动切号**：长会话快满或切思路前主动用 Orca **Handoff（移交活动任务）** 开新会话接力（正式块新会话首步跑 `mmm-block.cmd status` 秒接盘），探索改歪直接点 **Checkpoints** 回退，依赖 Orca 多账号自动切换（5 Codex + 3 Antigravity）零手动切号；
+     3. **长对话 Handoff + Checkpoints + 自动切号**：长会话快满或切思路前主动用 Orca **Handoff（移交活动任务）** 开新会话接力（正式块新会话首步跑 `mmm-block.cmd status` 秒接盘），探索改歪直接点 **Checkpoints** 回退；
      4. **定期清理旧 Worktree**：原型赛马挑出胜者或正式块合入收尾后，提醒并协助清理废弃孤岛 worktree，防止 Windows 磁盘膨胀（删前遵循安全禁令先确认无未合入改动）。
 
 ---

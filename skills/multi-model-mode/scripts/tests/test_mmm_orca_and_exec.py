@@ -340,6 +340,32 @@ def _file_count(root):
     return n
 
 
+def _apply_fake_home(env, root):
+    fake_home = os.path.join(root, "fake-home")
+    _write(
+        os.path.join(fake_home, ".pi", "agent", "models.json"),
+        json.dumps({
+            "providers": {
+                "codex-pool": {"baseUrl": "http://localhost:60031/v1"},
+                "grok-pool": {"baseUrl": "http://localhost:60031/v1"},
+            }
+        }) + "\n",
+    )
+    _write(os.path.join(fake_home, ".codex", "config.toml"), 'model_provider = "openai"\n')
+    _write(
+        os.path.join(fake_home, ".codex", "auth.json"),
+        json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "dummy_test_oauth_token"}}) + "\n",
+    )
+    for k in list(env):
+        if k.startswith("MMM_CODEX") or k.startswith("MMM_GPT") or k in (
+            "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME", "MMM_PI_GPT_PROVIDER", "MMM_PI_GROK_PROVIDER",
+        ):
+            env.pop(k, None)
+    env["HOME"] = fake_home
+    env["USERPROFILE"] = fake_home
+    return fake_home
+
+
 class TestExecNoGitTermination(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="mmm-exec-nogit-")
@@ -349,6 +375,7 @@ class TestExecNoGitTermination(unittest.TestCase):
         self.prompt = os.path.join(self.root, "PROMPT.md")
         _write(self.prompt, "Standalone review.\n")
         self.env = os.environ.copy()
+        _apply_fake_home(self.env, self.root)
         self.env["PYTHONUNBUFFERED"] = "1"
         self.env.pop("MMM_COORD_OWNER", None)
         self.env.pop("MMM_ORCA_BIN", None)
@@ -644,6 +671,7 @@ class TestEndToEndOrcaIntegration(unittest.TestCase):
 
     def _base_env(self, pi_cmd):
         env = os.environ.copy()
+        _apply_fake_home(env, self.root)
         env["MMM_PI_BIN"] = pi_cmd
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
@@ -948,6 +976,7 @@ class TestArbitrationF1ToF7(unittest.TestCase):
                 raise SystemExit(1)
         ''').lstrip())
         env = os.environ.copy()
+        _apply_fake_home(env, self.root)
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["MMM_BLOCK_PATH"] = MMM_BLOCK_PATH

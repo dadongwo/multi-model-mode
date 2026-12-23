@@ -587,5 +587,115 @@ class TestOrcaNativeCodexQuota(unittest.TestCase):
         self.assertIs(res_explicit["ok"], False)
 
 
+class TestFreezeTestsAttributionOrcaWriteFlow(unittest.TestCase):
+    """Regression tests for Orca-Write + MMM-Verify flow via `freeze-tests --test-writer-model`."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mmm-frz-tw-", ignore_cleanup_errors=True)
+        self.root = self.tmp.name
+        self.home = os.path.join(self.root, "home")
+        self.ui = os.path.join(self.root, "ui")
+        self.repo = os.path.join(self.root, "repo")
+        self.coord = os.path.join(self.root, "coord")
+        self.wt_root = os.path.join(self.root, "wt")
+        self.hooks = os.path.join(self.root, "hooks")
+        for d in (self.home, self.ui, self.repo, self.coord, self.wt_root, self.hooks):
+            os.makedirs(d, exist_ok=True)
+        _git(self.repo, "init", "-b", "main")
+        _git(self.repo, "config", "user.name", "mmm-test")
+        _git(self.repo, "config", "user.email", "mmm-test@example.test")
+        _git(self.repo, "config", "core.hooksPath", self.hooks)
+        _write(os.path.join(self.repo, "src", "calc.py"), "def mul(a, b):\n    return a * b\n")
+        _write(
+            os.path.join(self.repo, "tests", "test_calc.py"),
+            "import unittest\nfrom src.calc import mul\n\nclass T(unittest.TestCase):\n    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n",
+        )
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "init")
+        init_sha = _git(self.repo, "rev-parse", "HEAD")
+        _git(self.repo, "branch", "integration")
+        _git(self.repo, "config", "mmm.coordDir", self.coord.replace("\\", "/"))
+        _write(os.path.join(self.coord, "project.json"), json.dumps({
+            "gate_commands": [[sys.executable, "-m", "unittest", "discover", "-s", "tests"]],
+            "test_globs": ["tests/**/*.py"],
+            "clone_dirs": [],
+            "wt_root": self.wt_root,
+        }) + "\n")
+        _write(os.path.join(self.coord, "baseline.json"), json.dumps({
+            "sha": init_sha, "collected": 0, "xfail_max": 0, "skipped_max": 0,
+            "vitest_files_min": 0, "vitest_tests_min": 0,
+        }) + "\n")
+        self.env = _isolated_env(self.home, self.ui, extra={
+            "MMM_COORD": self.coord,
+            "MMM_COORD_OWNER": "coord-frz",
+        })
+        self.assertEqual(self._cli("lock", "coord-frz").returncode, 0)
+
+    def tearDown(self):
+        _rmtree(self.root)
+        self.tmp.cleanup()
+
+    def _cli(self, *args):
+        return _run([sys.executable, "-X", "utf8", "-I", MMM_BLOCK_PATH, *args], cwd=self.repo, env=self.env)
+
+    def _prep_red_block(self, blk, risk="high"):
+        self.assertEqual(self._cli("new", blk, "--branch", "feat/" + blk, "--base", "integration", "--risk", risk).returncode, 0)
+        wt = os.path.join(self.wt_root, "feat", blk)
+        _write(os.path.join(self.coord, "blocks", blk, "allowed.txt"), "src/calc.py\ntests/test_calc.py\n")
+        _write(
+            os.path.join(wt, "tests", "test_calc.py"),
+            "import unittest\nfrom src.calc import mul\n\nclass T(unittest.TestCase):\n"
+            "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n"
+            "    def test_zero(self):\n        self.assertEqual(mul(0, 5), 99)\n",
+        )
+        p_red = self._cli("red-check", blk, "--", sys.executable, "-m", "unittest", "discover", "-s", "tests")
+        self.assertEqual(p_red.returncode, 0, p_red.stdout + "\n" + p_red.stderr)
+        return wt
+
+    def test_freeze_tests_test_writer_model_enforces_cross_family_commit_on_high_risk(self):
+        wt = self._prep_red_block("blk-orca-write", risk="high")
+        p_frz = self._cli("freeze-tests", "blk-orca-write", "--test-writer-model", "claude-sonnet-5-5")
+        self.assertEqual(p_frz.returncode, 0, p_frz.stdout + "\n" + p_frz.stderr)
+
+        bd = os.path.join(self.coord, "blocks", "blk-orca-write")
+        meta = json.loads(_read(os.path.join(bd, "frozen-meta.json")))
+        self.assertEqual(meta.get("test_writer_model"), "claude-sonnet-5-5")
+        p_show = self._cli("show", "blk-orca-write")
+        self.assertEqual(p_show.returncode, 0, p_show.stdout + "\n" + p_show.stderr)
+        self.assertIn("test_writer_model: claude-sonnet-5-5", p_show.stdout)
+
+        # Orca worker writes implementation
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+
+        # Same-family commit on risk=high MUST be blocked!
+        p_bad = self._cli("commit", "blk-orca-write", "--writer-model", "claude-sonnet-5-5", "-m", "same fam", "--author", AUTHOR)
+        self.assertNotEqual(p_bad.returncode, 0)
+
+        # Cross-family commit (Codex GPT writer) succeeds and passes gate!
+        p_ok = self._cli("commit", "blk-orca-write", "--writer-model", "gpt-6.2-sol", "-m", "cross fam impl", "--author", AUTHOR)
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + "\n" + p_ok.stderr)
+        sha = _git(wt, "rev-parse", "HEAD")
+        self.assertEqual(self._cli("gate", "blk-orca-write", sha, "--full").returncode, 0)
+
+    def test_freeze_tests_rejects_unapproved_or_malformed_test_writer_model_without_mutation(self):
+        self._prep_red_block("blk-bad-tw", risk="normal")
+        bd = os.path.join(self.coord, "blocks", "blk-bad-tw")
+        for bad in ("", "   ", "gpt-99-unapproved", "-flag"):
+            p = self._cli("freeze-tests", "blk-bad-tw", "--test-writer-model", bad)
+            self.assertNotEqual(p.returncode, 0, "must reject %r" % (bad,))
+            self.assertNotIn("Traceback", p.stderr, "must fail cleanly without Traceback: %s" % p.stderr)
+            self.assertFalse(os.path.exists(os.path.join(bd, "frozen-tests.json")))
+
+    def test_freeze_tests_rejects_same_family_as_existing_writer_on_high_risk(self):
+        self._prep_red_block("blk-rev-tw", risk="high")
+        self.assertEqual(self._cli("note", "blk-rev-tw", "writer_model=gpt-6.2-sol").returncode, 0)
+        p_same = self._cli("freeze-tests", "blk-rev-tw", "--test-writer-model", "gpt-6.3-astra")
+        self.assertNotEqual(p_same.returncode, 0)
+        self.assertIn("测写异家", p_same.stderr)
+        self.assertNotIn("Traceback", p_same.stderr)
+        bd = os.path.join(self.coord, "blocks", "blk-rev-tw")
+        self.assertFalse(os.path.exists(os.path.join(bd, "frozen-tests.json")))
+
+
 if __name__ == "__main__":
     unittest.main()

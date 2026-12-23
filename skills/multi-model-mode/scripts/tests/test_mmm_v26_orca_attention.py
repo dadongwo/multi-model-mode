@@ -667,9 +667,30 @@ class TestMmmBlockOrcaAttentionE2E(OrcaSurfaceMixin, unittest.TestCase):
         _write(stub, _PI_STUB.replace("__SCEN__", repr(cls.scenario)).replace("__MAL__", MALICIOUS_REF))
         cls.pi_bin = _launcher(os.path.join(root, "pi-stub"), stub)
         cls.orca = FakeOrca(root, name="orca-e2e", coord_events=os.path.join(cls.coord, "events.jsonl"))
+        cls.fake_home = os.path.join(root, "fake-home")
+        _write(
+            os.path.join(cls.fake_home, ".pi", "agent", "models.json"),
+            json.dumps({
+                "providers": {
+                    "codex-pool": {"baseUrl": "http://localhost:60031/v1"},
+                    "grok-pool": {"baseUrl": "http://localhost:60031/v1"},
+                }
+            }) + "\n",
+        )
+        _write(os.path.join(cls.fake_home, ".codex", "config.toml"), 'model_provider = "openai"\n')
+        _write(
+            os.path.join(cls.fake_home, ".codex", "auth.json"),
+            json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "dummy_test_oauth_token"}}) + "\n",
+        )
         env = os.environ.copy()
+        for k in list(env):
+            if k.startswith("MMM_CODEX") or k.startswith("MMM_GPT") or k in (
+                "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME", "MMM_PI_GPT_PROVIDER", "MMM_PI_GROK_PROVIDER",
+            ):
+                env.pop(k, None)
         env.pop("MMM_ORCA_ATTENTION", None)
         env.update({
+            "HOME": cls.fake_home, "USERPROFILE": cls.fake_home,
             "MMM_COORD_OWNER": "test-coord", "MMM_PI_BIN": cls.pi_bin,
             "MMM_ORCA_BIN": cls.orca.bin, "MMM_ORCA_UI_DIR": cls.ui_dir, "MMM_ORCA_UI": "on",
             "GIT_TERMINAL_PROMPT": "0", "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8",

@@ -87,6 +87,32 @@ def _read(path):
         return fh.read()
 
 
+def _apply_fake_home(env, root):
+    fake_home = os.path.join(root, "fake-home")
+    _write(
+        os.path.join(fake_home, ".pi", "agent", "models.json"),
+        json.dumps({
+            "providers": {
+                "codex-pool": {"baseUrl": "http://localhost:60031/v1"},
+                "grok-pool": {"baseUrl": "http://localhost:60031/v1"},
+            }
+        }) + "\n",
+    )
+    _write(os.path.join(fake_home, ".codex", "config.toml"), 'model_provider = "openai"\n')
+    _write(
+        os.path.join(fake_home, ".codex", "auth.json"),
+        json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "dummy_test_oauth_token"}}) + "\n",
+    )
+    for k in list(env):
+        if k.startswith("MMM_CODEX") or k.startswith("MMM_GPT") or k in (
+            "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME", "MMM_PI_GPT_PROVIDER", "MMM_PI_GROK_PROVIDER",
+        ):
+            env.pop(k, None)
+    env["HOME"] = fake_home
+    env["USERPROFILE"] = fake_home
+    return fake_home
+
+
 def _read_events(coord):
     path = os.path.join(coord, "events.jsonl")
     rows = []
@@ -276,6 +302,7 @@ class P01Fixture(unittest.TestCase):
         _write(cls.scenario, "pass\n")
         cls.pi_cmd = _make_stub(root, cls.scenario, cls.capture_dir)
         cls.env = os.environ.copy()
+        _apply_fake_home(cls.env, root)
         cls.env["MMM_COORD_OWNER"] = "test-coord"
         cls.env["MMM_PI_BIN"] = cls.pi_cmd
         cls.env["GIT_TERMINAL_PROMPT"] = "0"
@@ -1327,6 +1354,7 @@ class TestExecSandboxHint(unittest.TestCase):
         self.out = os.path.join(root, "out.md")
         self.audit = os.path.join(root, "audit.jsonl")
         self.env = os.environ.copy()
+        _apply_fake_home(self.env, root)
         self.env["MMM_PI_BIN"] = self.pi_cmd
         self.env["PYTHONUNBUFFERED"] = "1"
         self.env.pop("MMM_COORD_OWNER", None)

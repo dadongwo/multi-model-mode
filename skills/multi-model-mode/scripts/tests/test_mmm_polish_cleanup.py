@@ -159,7 +159,24 @@ class _ExecBase(unittest.TestCase):
             os.makedirs(d)
         self.prompt = os.path.join(self.prompt_parent, "prompt.md")
         _write(self.prompt, "Standalone review.\n")
+        self.fake_home = os.path.join(self.root, "fake-home")
+        _write(
+            os.path.join(self.fake_home, ".pi", "agent", "models.json"),
+            json.dumps({
+                "providers": {
+                    "codex-pool": {"baseUrl": "http://localhost:60031/v1"},
+                    "grok-pool": {"baseUrl": "http://localhost:60031/v1"},
+                }
+            }) + "\n",
+        )
         self.env = os.environ.copy()
+        for k in list(self.env):
+            if k.startswith("MMM_CODEX") or k.startswith("MMM_GPT") or k in (
+                "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME", "MMM_PI_GPT_PROVIDER", "MMM_PI_GROK_PROVIDER",
+            ):
+                self.env.pop(k, None)
+        self.env["HOME"] = self.fake_home
+        self.env["USERPROFILE"] = self.fake_home
         self.env["PYTHONUNBUFFERED"] = "1"
         self.env.pop("MMM_COORD_OWNER", None)
         self.env.pop("MMM_ORCA_BIN", None)

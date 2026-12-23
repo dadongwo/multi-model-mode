@@ -102,17 +102,18 @@ $env:MMM_COORD_OWNER = "main-coord"
 
 ### 4. 先写测试、真跑红验证、测试冻结、块内修订与 TDD 豁免
 ```powershell
-# 1) 派异家写先红测试（优先 claude-sonnet-5-5，避免让 Grok 干日常写测杂活；默认 --thinking medium，只准改 test_globs 测试文件）：
-& $MMM run <block> `
-  --role test-writer --model claude-sonnet-5-5 `
-  --prompt-file <coordDir>\blocks\<block>\work\TEST-TASK.md `
-  --out <coordDir>\blocks\<block>\work\TEST-OUT.md
+# 1) 写先红测试（推荐：用 Orca 原生 worker 进本块 worktree 编写，实时可见且吃满多账号切号；无界面场景可回退 mmm-block run --role test-writer）：
+& $ORCA orchestration worker-start `
+  --spec "按 TEST-TASK.md 编写先红测试（仅改 test_globs 测试文件）" --task-title "<block>-test-writer" `
+  --worktree "path:<块worktree路径>" --agent claude --keep-open --json
+# [无界面 CLI 兜底写法]：
+# & $MMM run <block> --role test-writer --model claude-sonnet-5-5 --prompt-file <coordDir>\blocks\<block>\work\TEST-TASK.md --out <coordDir>\blocks\<block>\work\TEST-OUT.md
 
 # 2) 在隔离副本中验证全部新增/修改的目标测试文件均真实断言跑红，并写入 red-check.json：
 & $MMM red-check <block> -- python -m pytest tests/test_xxx.py
 
-# 3) 核对哈希一致后写入扁平 frozen-tests.json 与 frozen-meta.json（version + frozen_digest）：
-& $MMM freeze-tests <block>
+# 3) 核对哈希一致后写入扁平 frozen-tests.json 与 frozen-meta.json（Orca worker 写测后一键传 --test-writer-model 归属作者）：
+& $MMM freeze-tests <block> --test-writer-model claude-sonnet-5-5
 
 # [块内受控增改测试专用] 审查指出需要补测时，严禁私删冻结文件，走标准修订窗口：
 & $MMM amend-tests <block> --reason "补测并发重入边界用例"
@@ -135,7 +136,13 @@ $env:MMM_COORD_OWNER = "main-coord"
 - Windows 下 `agy`（`gemini-*` / `claude-*`）因无只读沙箱，默认**禁止**作为 `--role reviewer`（除非项目显式配置 `allow_win_agy_audited_review: true` 且仅限非高风险审计）。
 
 ```powershell
-# 派工业务实现（writer）：
+# 派工业务实现（推荐：Orca 原生 worker 进块 worktree 写码，支持 --interrupt 纠偏与 5 Codex 账号自动切号；写完后走 mmm-block commit --writer-model 验货提交）：
+& $ORCA orchestration worker-start `
+  --spec "按 TASK.md 实现业务代码并跑通测试，严禁修改冻结测试文件" --task-title "<block>-writer" `
+  --worktree "path:<块worktree路径>" --agent codex --model gpt-6.2-sol --effort high --keep-open --json
+& $MMM commit <block> --writer-model gpt-6.2-sol -m "<块名>: 实现业务功能" --author "coordinator <coord@local>"
+
+# [无界面 CLI 兜底派工 writer]：
 & $MMM run <block> `
   --role writer --model gpt-6.2-sol `
   --prompt-file <coordDir>\blocks\<block>\work\TASK.md `
@@ -265,7 +272,7 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 & $MMM exec --role reviewer --model gpt-6.3-astra --cwd <目录> --prompt-file ... --out ... --no-orca-ui
 # 仅关闭异常未读红点提醒但保留实时透屏：
 # $env:MMM_ORCA_ATTENTION = "off"
-# Orca CLI 发现优先级：MMM_ORCA_BIN > 经绝对路径单文件原生可执行校验的 ORCA_CLI_COMMAND > PATH > 默认安装路径（工具链适配 Orca 1.4.317/318、agy 1.6.1、pi 1.11.0、codex 0.179.0、grok 1.0.116；全量离线回归测试共 470 条）
+# Orca CLI 发现优先级：MMM_ORCA_BIN > 经绝对路径单文件原生可执行校验的 ORCA_CLI_COMMAND > PATH > 默认安装路径（工具链适配 Orca 1.4.319+、agy 1.6.2、pi 1.11.0、codex 0.179.0、grok 1.0.116；全量离线回归测试共 473 条）
 
 # 2) 首次接入仓库（先核对真实路径，经用户确认后再注册或开启外部工作树可见性）：
 & $ORCA repo list --json
