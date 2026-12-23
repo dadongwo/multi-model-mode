@@ -990,7 +990,7 @@ class SecurityAuditAndArbitrationTests(unittest.TestCase):
         self.assertEqual(cli("no-tdd", b, "--reason", "behavior check").returncode, 0)
         _write(os.path.join(coord, "blocks", b, "allowed.txt"), "src/app.py\n")
         _write(os.path.join(wt, "src", "app.py"), "def add(a, b):\n    return a + b + 0\n")
-        self.assertEqual(cli("commit", b, "-m", "impl", "--author", AUTHOR).returncode, 0)
+        self.assertEqual(cli("commit", b, "--coordinator-direct", "-m", "impl", "--author", AUTHOR).returncode, 0)
         sha = _git(wt, "rev-parse", "HEAD")
         self.assertEqual(cli("gate", b, sha).returncode, 0)
 
@@ -1140,7 +1140,7 @@ class SecurityAuditAndArbitrationTests(unittest.TestCase):
         self.assertEqual(cli("no-tdd", b, "--reason", "latch test").returncode, 0)
         _write(os.path.join(coord, "blocks", b, "allowed.txt"), "src/app.py\n")
         _write(os.path.join(wt, "src", "app.py"), "def add(a, b):\n    return a + b + 0\n")
-        self.assertEqual(cli("commit", b, "-m", "candidate", "--author", AUTHOR).returncode, 0)
+        self.assertEqual(cli("commit", b, "--coordinator-direct", "-m", "candidate", "--author", AUTHOR).returncode, 0)
         sha = _git(wt, "rev-parse", "HEAD")
 
         # Two consecutive gate failures -> latches gate_arbitration_latched=True
@@ -1176,7 +1176,7 @@ class SecurityAuditAndArbitrationTests(unittest.TestCase):
         self.assertEqual(cli("no-tdd", b, "--reason", "ownership test").returncode, 0)
         _write(os.path.join(coord, "blocks", b, "allowed.txt"), "src/app.py\n")
         _write(os.path.join(wt, "src", "app.py"), "def add(a, b):\n    return a + b + 0\n")
-        self.assertEqual(cli("commit", b, "-m", "ok", "--author", AUTHOR).returncode, 0)
+        self.assertEqual(cli("commit", b, "--coordinator-direct", "-m", "ok", "--author", AUTHOR).returncode, 0)
         sha = _git(wt, "rev-parse", "HEAD")
 
         # Plant ONLY an "integration" gate JSON + event for sha (NOT owned by block b)

@@ -19,19 +19,21 @@
 测试跑红、冻结、修订、TDD 豁免与沙箱派工
   red-check <块> [--verify-red-on <旧SHA>] [--] <测试命令...>
     在只读隔离副本中验证全部目标测试文件真实断言失败（绑定文件哈希到 red-check.json）
-  freeze-tests <块>                                核对与 red-check.json 哈希一致后冻结测试文件 SHA256 与 digest
+  freeze-tests <块> [--test-writer-model <模型> | --coordinator-direct] [--orca-dispatch <dispatch_id>]
+    核对与 red-check.json 哈希一致后冻结测试文件 SHA256 与 digest（无合格 run --role test-writer 记录时，normal/high 均须显式声明或核验测试作者）
   amend-tests <块> (--reason "<原因>" | --abort)   受控打开/撤销块内测试修订窗口（窗口打开期间禁止提交/审/合）
   no-tdd <块> --reason "<原因>"                    针对纯文档/纯重构/纯样式普通块登记受审计的 TDD 豁免（高风险块禁止豁免）
-  run <块> --role test-writer|writer|reviewer|arbitrator --model <id> --prompt-file <f> [--out <f>] [--minutes 30] [--idle 10] [--max-think-min N] [--override-round-cap --reason "..."]
-    Windows 下 pi 盲审启用前置拦截钩子 pi_ro_guard.ts + 无符号链接只读快照 + nonce 金丝雀；强制测写/写审异家与进度感知熔断（5 轮软提醒 / 同点停滞 2 轮交仲裁 / 不收敛 4 轮硬停 / 12 轮安全硬顶）
+  run <块> --role test-writer|writer|reviewer|arbitrator --model <id> --prompt-file <f> [--out <f>] [--review-lens standard|adversarial-security] [--minutes 30] [--idle 10] [--max-think-min N] [--override-round-cap --reason "..."]
+    Grok 及配了 Pi GPT 渠道时启用 pi_ro_guard.ts 前置拦截 + 脱敏只读快照 + nonce 金丝雀；Pi 仅留 Grok 时 GPT 盲审自动走脱敏快照原生 codex --sandbox read-only；强制测写/写审异家与进度感知熔断（5 轮软提醒 / 同点停滞 2 轮交仲裁 / 不收敛 4 轮硬停 / 12 轮安全硬顶）
   exec --role ... --model <id> --cwd <目录> --prompt-file <f> --out <f> [--audit-log <f>] [--minutes 30] [--idle 10] [--max-think-min N]
     无 Git 事务独立执行器（供 Swarm 桥接、受限仓库与 Grok 只读联网/X 调研 `--role researcher` 使用，自带错误码分类与只读守卫，严禁充当块 review-pass 凭据）
   quota [--json] [--no-agy] [--timeout 45]
-    只读查看四家模型额度与号池明细（Gemini/Claude `agy usage --json` + Codex Cockpit 号池 + Grok `sub2api` 管理员号池，无需锁与 coordDir）
+    只读查看四家模型额度与号池明细（Gemini/Claude `agy usage --json` + Codex 账号 [Orca 原生 OAuth / Cockpit 代理网关] + Grok `sub2api` 管理员号池，无需锁与 coordDir）
   stop <块> [原因]                                 叫停进程组、写 cancelled 并锁工作树
   resume <块> [备注]                               解锁工作树并恢复为 in_progress
 提交 / 门槛 / 盲审登记 / 合并 / 一键收尾
-  commit <块> -m <说明> --author "名字 <邮箱>" [--approved-direction] [--override-round-cap --reason "..."] [--release-xpass <测试ID> ...] [--retire-list <路径>]
+  commit <块> -m <说明> --author "名字 <邮箱>" [--writer-model <模型> | --coordinator-direct] [--orca-dispatch <dispatch_id>] [--allow-same-family-test --reason "..."] [--approved-direction] [--override-round-cap --reason "..."] [--release-xpass <测试ID> ...] [--retire-list <路径>]
+    无合格 run --role writer 记录时，normal/high 均须显式声明写手模型、通过 --orca-dispatch 反查核验或传 --coordinator-direct（禁止静默兜底）
   gate <块> <SHA> [--full] [--timeout 900] [--approved-direction] [--release-xpass <测试ID> ...] [--retire-list <路径>]
   review-pass <块> <SHA> --model <模型ID> --file <报告路径> [--self-review]
     核验异家身份、spawn/exit 审计记录与报告中的 VERDICT: PASS 标记（high 风险块强制要求 2 份不同家族异家盲审含安全终审）
@@ -2283,16 +2285,13 @@ def cmd_status(a):
                 bud.get("arbitration_hard_stop_decision") or "STOP"
             )
         elif amend_open:
-            if risk == "high":
-                nxt = "mmm-block red-check %s -- <测试命令> && mmm-block freeze-tests %s --test-writer-model <模型>" % (b, b)
-            else:
-                nxt = "mmm-block red-check %s -- <测试命令> && mmm-block freeze-tests %s" % (b, b)
+            nxt = "mmm-block red-check %s -- <测试命令> && mmm-block freeze-tests %s --test-writer-model <模型>" % (b, b)
         elif tprob:
             print("TDD/归属阻塞原因：%s" % tprob)
             if risk == "high":
                 nxt = "mmm-block red-check %s -- <测试命令> && mmm-block freeze-tests %s --test-writer-model <模型> （高风险块禁止 no-tdd）" % (b, b)
             else:
-                nxt = "mmm-block red-check %s -- <测试命令> （或 mmm-block no-tdd %s --reason \"...\"）" % (b, b)
+                nxt = "mmm-block red-check %s -- <测试命令> && mmm-block freeze-tests %s --test-writer-model <模型> （或 mmm-block no-tdd %s --reason \"...\"）" % (b, b, b)
         elif bud["non_converging_streak"] >= bud["non_converging_fail_limit"] or bud["raw_commits"] > bud["bare_limit"] or bud["effective_rounds_for_commit"] > bud["effective_limit"]:
             nxt = "已触及不收敛/安全硬顶，请先向用户汇报拆块，或经批准后一次性加 --override-round-cap --reason \"...\""
         elif bud["stagnation_repeat_count"] >= bud["stagnation_repeat_arbitrate"] or bud["consec_gate_fails"] >= bud["consec_gate_fail_arbitrate"]:
@@ -2309,10 +2308,7 @@ def cmd_status(a):
         elif bud["effective_rounds"] >= bud["effective_limit"] or bud["raw_commits"] >= bud["bare_limit"]:
             nxt = "已触及写入/提交安全硬顶，请先向用户汇报拆块，或经批准后一次性加 --override-round-cap --reason \"...\""
         else:
-            if risk == "high":
-                nxt = "mmm-block commit %s --writer-model <模型> -m \"<说明>\" --author \"coordinator <coord@local>\" （协调者亲写请用 --coordinator-direct）" % b
-            else:
-                nxt = "mmm-block commit %s -m \"<说明>\" --author \"coordinator <coord@local>\"" % b
+            nxt = "mmm-block commit %s --writer-model <模型> -m \"<说明>\" --author \"coordinator <coord@local>\" （协调者亲写请用 --coordinator-direct；Orca worker 可附 --orca-dispatch <id> 反查核验）" % b
         print("下一步建议：%s" % nxt)
 
 def _precheck_bind(a):
@@ -3046,7 +3042,7 @@ def _high_risk_freeze_attribution_problem(b):
         if ev_k == "same_family_test_exempt":
             return "高风险块（risk=high）禁止延续普通块阶段的测写同家豁免记录（same_family_test_exempt），请新建合规高风险块！"
         if ev_k == "commit" and row.get("writer_mode") == "coordinator_direct":
-            if row.get("coordinator_model_source") != "explicit_flag" and not row.get("coordinator_direct_confirmed"):
+            if row.get("coordinator_model_source") not in ("explicit_flag", "orca_dispatch_verified") and not row.get("coordinator_direct_confirmed"):
                 return "高风险块（risk=high）包含未显式确认写手归属的普通块静默兜底提交（SHA=%s，来源=%s），禁止直接升级为高风险放行！" % (
                     str(row.get("sha") or "?")[:12], row.get("coordinator_model_source") or "legacy",
                 )
@@ -3176,20 +3172,192 @@ def cmd_amend_tests(a):
     event("tests_amend_open", block=b, reason=reason, prev_digest=rec["prev_digest"])
     print("已开启块 %s 的块内补测窗口（原因：%s）；开窗期间禁止 commit/review-pass/merge/finish，补测后请执行 red-check 与 freeze-tests" % (b, reason))
 
+_ORCA_DISPATCH_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{4,128}$")
+_ORCA_AGENT_ALLOWED_FAMILIES = {
+    "codex": frozenset({"gpt"}),
+    "claude": frozenset({"claude"}),
+    "grok": frozenset({"grok"}),
+    "antigravity": frozenset({"gemini", "claude"}),
+    "pi": frozenset({"grok", "gpt"}),
+}
+
+def _validate_orca_dispatch_id(raw_val):
+    if not isinstance(raw_val, str):
+        die("--orca-dispatch 参数非法（非字符串）：%r" % (raw_val,))
+    val = raw_val.strip()
+    if not val or val.startswith("-") or _has_ctl_char(val) or not _ORCA_DISPATCH_ID_RE.match(val):
+        die("--orca-dispatch 参数格式非法（仅允许 4-128 位字母/数字/._:- 且不可以 - 开头）：%r" % (raw_val,))
+    return val
+
+def _extract_orca_dispatch_fields(result):
+    """Extract (dispatch_id, worktree_path, agent, model) defensively from Orca `worker-show --json --full` result."""
+    dicts = [result]
+    for k in ("dispatch", "worker", "launch", "startOptions", "launchOptions", "options", "worktree", "workspace"):
+        sub = result.get(k)
+        if isinstance(sub, dict):
+            dicts.append(sub)
+            for k2 in ("launch", "startOptions", "launchOptions", "options", "worktree", "workspace"):
+                sub2 = sub.get(k2)
+                if isinstance(sub2, dict):
+                    dicts.append(sub2)
+    seen_ids = set()
+    for container in (result, result.get("dispatch")):
+        if isinstance(container, dict):
+            for key in ("dispatchId", "id"):
+                if key in container:
+                    v = container.get(key)
+                    if not isinstance(v, str) or not v.strip():
+                        die("拒绝 --orca-dispatch：Orca 返回的 %s 字段类型或格式非法：%r" % (key, v))
+                    seen_ids.add(v.strip())
+    resp_disp_ids = sorted(seen_ids)
+
+    disp_wt = None
+    for d in dicts:
+        for wk in ("worktreePath", "workspacePath", "cwd"):
+            v = d.get(wk)
+            if isinstance(v, str) and v.strip():
+                disp_wt = v.strip()
+                break
+        if disp_wt:
+            break
+    if not disp_wt:
+        for sub_k in ("worktree", "workspace"):
+            for d in dicts:
+                sub = d.get(sub_k)
+                if isinstance(sub, dict):
+                    v = sub.get("path")
+                    if isinstance(v, str) and v.strip():
+                        disp_wt = v.strip()
+                        break
+            if disp_wt:
+                break
+    if not disp_wt:
+        for d in dicts:
+            wid = d.get("worktreeId")
+            if isinstance(wid, str) and "::" in wid:
+                cand = wid.split("::", 1)[1].strip()
+                if cand:
+                    disp_wt = cand
+                    break
+
+    agent = None
+    for d in dicts:
+        for ak in ("agent", "agentId"):
+            v = d.get(ak)
+            if isinstance(v, str) and v.strip():
+                agent = v.strip().lower()
+                break
+        if agent:
+            break
+
+    model = None
+    for d in dicts:
+        for mk in ("model", "modelId"):
+            v = d.get(mk)
+            if isinstance(v, str) and v.strip():
+                model = v.strip()
+                break
+        if model:
+            break
+    return resp_disp_ids, disp_wt, agent, model
+
+def _verify_orca_dispatch_attribution(b, dispatch_id, wt, declared_model=None, role_label="writer"):
+    """Cross-verify an Orca worker dispatch via `orca orchestration worker-show` against worktree, agent, and model.
+
+    Fail-closed on unavailable Orca CLI, missing/conflicting dispatch ID, mismatched worktree, cross-block replay,
+    same-dispatch model drift, unknown agent, or agent/model mismatch.
+    """
+    disp_id = _validate_orca_dispatch_id(dispatch_id)
+    prior_disp_models = set()
+    for _ev, _ln, row in _read_audit_events():
+        if row.get("orca_dispatch_id") != disp_id:
+            continue
+        if row.get("block") != b:
+            die("拒绝复用 --orca-dispatch %s：该 dispatch 已在审计日志中绑定至其他块 %s！" % (disp_id, row.get("block")))
+        for mk in ("test_writer_model", "coordinator_model", "writer_model"):
+            mv = row.get(mk)
+            if isinstance(mv, str) and mv.strip():
+                prior_disp_models.add(canonical_model_id(mv))
+    orca_bin = orca_mod.find_orca_bin(env=os.environ)
+    if not orca_bin:
+        die("无法核验 --orca-dispatch %s：未找到可用的 Orca CLI（请确认 Orca 已安装或设置 MMM_ORCA_BIN）！" % disp_id)
+    payload = orca_mod._run_orca_json(
+        orca_bin,
+        ["orchestration", "worker-show", "--environment", "local", "--dispatch", disp_id, "--json", "--full"],
+        env=os.environ,
+        timeout=10.0,
+    )
+    if not isinstance(payload, dict) or payload.get("ok") is not True or not isinstance(payload.get("result"), dict):
+        die("无法核验 --orca-dispatch %s：Orca CLI worker-show 返回失败或无有效结果，拒绝放行！" % disp_id)
+    resp_ids, disp_wt, orca_agent, orca_model = _extract_orca_dispatch_fields(payload["result"])
+    if not resp_ids:
+        die("拒绝 --orca-dispatch %s：Orca 返回结果缺少明确的 dispatchId/id 字段，无法核验身份！" % disp_id)
+    if len(resp_ids) > 1 or resp_ids[0] != disp_id:
+        die("拒绝 --orca-dispatch %s：Orca 返回的 dispatch ID 存在冲突或不一致（%s）！" % (disp_id, resp_ids))
+    if not disp_wt or not os.path.isabs(disp_wt) or _norm_path_cmp(disp_wt) != _norm_path_cmp(wt):
+        die("拒绝 --orca-dispatch %s：该 Orca worker 工作树（%r）与块 %s 绑定工作树（%s）不一致！" % (disp_id, disp_wt, b, wt))
+    if orca_agent and orca_agent not in _ORCA_AGENT_ALLOWED_FAMILIES:
+        die("拒绝 --orca-dispatch %s：无法识别或不支持的 Orca agent %r！" % (disp_id, orca_agent))
+
+    if orca_model:
+        checked_orca = _validate_direct_writer_model(orca_model, "--orca-dispatch (%s)" % disp_id)
+        if declared_model is not None and canonical_model_id(declared_model) != canonical_model_id(checked_orca):
+            die("拒绝 --orca-dispatch %s（%s）：Orca 记录的实际模型为 %s，与显式声明的 %s 不一致！" % (
+                disp_id, role_label, checked_orca, declared_model))
+        resolved_model = checked_orca
+        verify_level = "model"
+    else:
+        if declared_model is None:
+            die("拒绝 --orca-dispatch %s：Orca 记录未返回具体 model 字段（agent=%r），请同时显式传 --%s-model <模型> 以交叉校验！" % (
+                disp_id, orca_agent, "test-writer" if role_label == "test-writer" else "writer"))
+        if not orca_agent:
+            die("拒绝 --orca-dispatch %s：Orca 记录既无 model 也无 agent 字段，无法核验真实写手！" % disp_id)
+        resolved_model = declared_model
+        verify_level = "agent_family"
+
+    if orca_agent:
+        allowed_fams = _ORCA_AGENT_ALLOWED_FAMILIES[orca_agent]
+        res_fam = model_family(resolved_model)
+        if res_fam not in allowed_fams:
+            die("拒绝 --orca-dispatch %s：Orca agent=%s 仅允许家族 %s，与声明/解析的模型 %s（%s 家）矛盾！" % (
+                disp_id, orca_agent, sorted(allowed_fams), resolved_model, res_fam))
+
+    res_canon = canonical_model_id(resolved_model)
+    if prior_disp_models and any(pm != res_canon for pm in prior_disp_models):
+        die("拒绝复用 --orca-dispatch %s：该 dispatch 在本块先前已归属为模型 %s，禁止改标为 %s！" % (
+            disp_id, sorted(prior_disp_models), resolved_model))
+
+    return {
+        "model": resolved_model,
+        "orca_dispatch_id": disp_id,
+        "orca_dispatch_verified": True,
+        "orca_dispatch_verification_level": verify_level,
+        "orca_dispatch_agent": orca_agent,
+        "orca_dispatch_model": orca_model,
+    }
+
 def _parser_freeze_tests():
     import argparse
     p = argparse.ArgumentParser(prog="mmm-block freeze-tests")
     p.add_argument("block")
     p.add_argument("--test-writer-model", default=None,
-                   help="可选：登记本次测试编写模型（如 Orca 原生 worker 写测后一键归属，须命中策略白名单）")
+                   help="显式登记本次测试编写模型（如 Orca 原生 worker 写测后归属，须命中策略白名单；与 --coordinator-direct 互斥）")
+    p.add_argument("--coordinator-direct", action="store_true",
+                   help="显式确认本次测试由协调者亲手编写（与 --test-writer-model / --orca-dispatch 互斥）")
+    p.add_argument("--orca-dispatch", default=None,
+                   help="可选：传入 Orca worker dispatch ID，自动调 Orca CLI 反查核验工作树与真实写测 agent/model（与 --coordinator-direct 互斥）")
     return p
 
 def _precheck_freeze_tests(a):
     o = _parser_freeze_tests().parse_args(a)
     chkname(o.block)
+    if o.coordinator_direct and (o.test_writer_model is not None or o.orca_dispatch is not None):
+        die("freeze-tests 参数 --coordinator-direct 与 --test-writer-model / --orca-dispatch 互斥，请仅选其一！")
     tw_model = None
     if o.test_writer_model is not None:
         tw_model = _validate_direct_writer_model(o.test_writer_model, "--test-writer-model")
+    if o.orca_dispatch is not None:
+        _validate_orca_dispatch_id(o.orca_dispatch)
     return o, tw_model
 
 def _block_events_after_boundary(rows, b, stop_events):
@@ -3260,7 +3428,7 @@ def _last_spawned_test_writer_since(b, since_amend=False, wt=None, require_v2=Fa
                     return True, row.get("model"), row.get("run_id")
     return False, None, None
 
-@_with_coord_guard(exclusive=False, help_parser=_parser_freeze_tests, pre_validate=_precheck_freeze_tests)
+@_with_coord_guard(exclusive=True, help_parser=_parser_freeze_tests, pre_validate=_precheck_freeze_tests)
 def cmd_freeze_tests(a):
     """核对当前工作树中的测试文件集合及 SHA256 与 red-check.json 完全一致后，写入平面 frozen-tests.json 与版本元数据 frozen-meta.json。"""
     o, tw_model = _precheck_freeze_tests(a)
@@ -3295,19 +3463,35 @@ def cmd_freeze_tests(a):
             _validate_verify_red_on_sha(wt, base_sha, vro_full)
     risk = block_risk(b)
     saw_tw, spawned_tw_model, spawned_tw_run_id = _last_spawned_test_writer_since(
-        b, since_amend=already_frozen, wt=wt, require_v2=(risk == "high"),
+        b, since_amend=already_frozen, wt=wt, require_v2=True,
     )
-    if saw_tw and tw_model and canonical_model_id(tw_model) != canonical_model_id(spawned_tw_model):
-        die("拒绝冻结：本次测试改动来自已派工 test-writer %s，与显式声明的 --test-writer-model %s 不一致（禁止覆盖实际测试作者归属）！" % (
-            spawned_tw_model, tw_model))
-    if not saw_tw and not tw_model:
-        if risk == "high":
-            if already_frozen:
-                die("拒绝重新冻结：高风险块（risk=high）修订测试后缺少绑工作树的合格 mmm-block run --role test-writer 派工记录，必须显式传 --test-writer-model <模型> 登记本次修测作者！")
-            die("拒绝冻结：高风险块（risk=high）缺少绑工作树的合格 mmm-block run --role test-writer 派工记录，禁止通过历史记录或 note 绕过！若由 Orca 原生 worker 或人工编写，请显式传 --test-writer-model <模型>。")
-        if already_frozen or not block_test_writers(b):
-            print("[告警] 块 %s 未检测到 mmm-block run --role test-writer 派工记录且未传 --test-writer-model；若测试由 Orca 原生 worker 编写，建议显式传 --test-writer-model <模型> 以启用『测写异家/写审异家』校验。" % b, file=sys.stderr)
-    eff_tw_model = tw_model or (spawned_tw_model if saw_tw else None)
+    orca_tw_meta = None
+    if saw_tw:
+        if tw_model and canonical_model_id(tw_model) != canonical_model_id(spawned_tw_model):
+            die("拒绝冻结：本次测试改动来自已派工 test-writer %s，与显式声明的 --test-writer-model %s 不一致（禁止覆盖实际测试作者归属）！" % (
+                spawned_tw_model, tw_model))
+        if o.coordinator_direct:
+            die("拒绝冻结：本次测试改动来自已派工 test-writer %s，禁止传 --coordinator-direct 覆盖实际测试作者归属！" % spawned_tw_model)
+        if o.orca_dispatch:
+            die("拒绝冻结：本次测试改动来自已派工 test-writer %s，禁止传 --orca-dispatch 覆盖实际测试作者归属！" % spawned_tw_model)
+        eff_tw_model = spawned_tw_model
+        tw_source = "spawned_test_writer"
+    elif o.orca_dispatch:
+        orca_tw_meta = _verify_orca_dispatch_attribution(
+            b, o.orca_dispatch, wt, declared_model=tw_model, role_label="test-writer",
+        )
+        eff_tw_model = orca_tw_meta["model"]
+        tw_source = "orca_dispatch_verified"
+    elif o.coordinator_direct:
+        eff_tw_model, coord_tw_src = _resolve_coordinator_writer_model_with_source(explicit_writer_model=None, env=os.environ)
+        tw_source = "coordinator_direct:" + coord_tw_src
+    elif tw_model:
+        eff_tw_model = tw_model
+        tw_source = "explicit_flag"
+    else:
+        if already_frozen:
+            die("拒绝重新冻结：块 %s（risk=%s）修订测试后缺少绑工作树的合格 mmm-block run --role test-writer 派工记录，必须显式传 --test-writer-model <模型>、--orca-dispatch <id> 或 --coordinator-direct！" % (b, risk))
+        die("拒绝冻结：块 %s（risk=%s）缺少绑工作树的合格 mmm-block run --role test-writer 派工记录，禁止静默留空或通过 note 绕过！若由 Orca 原生 worker 编写请传 --test-writer-model <模型>（建议附 --orca-dispatch <id> 反查核验）；若由协调者亲手编写请传 --coordinator-direct。" % (b, risk))
     if eff_tw_model and risk == "high":
         tw_fam = model_family(eff_tw_model)
         for w in block_writers(b):
@@ -3342,9 +3526,17 @@ def cmd_freeze_tests(a):
     }
     if eff_tw_model:
         meta_rec["test_writer_model"] = eff_tw_model
-        meta_rec["test_writer_source"] = "spawned_test_writer" if (saw_tw and not tw_model) else "explicit_flag"
+        meta_rec["test_writer_source"] = tw_source
         if saw_tw and spawned_tw_run_id:
             meta_rec["test_writer_run_id"] = spawned_tw_run_id
+        if orca_tw_meta:
+            meta_rec["orca_dispatch_id"] = orca_tw_meta["orca_dispatch_id"]
+            meta_rec["orca_dispatch_verified"] = True
+            meta_rec["orca_dispatch_verification_level"] = orca_tw_meta["orca_dispatch_verification_level"]
+            if orca_tw_meta.get("orca_dispatch_agent"):
+                meta_rec["orca_dispatch_agent"] = orca_tw_meta["orca_dispatch_agent"]
+            if orca_tw_meta.get("orca_dispatch_model"):
+                meta_rec["orca_dispatch_model"] = orca_tw_meta["orca_dispatch_model"]
     # Transactional rollback-safe publication (R1-B05 + R2-B03):
     # 1) Write frozen-tests.json + frozen-meta.json and verify consistency.
     # 2) Close tests-amend.json FIRST (before mutating state_file or events.jsonl!), snapshotting prev_ap_bytes.
@@ -3370,6 +3562,14 @@ def cmd_freeze_tests(a):
         ev_kw["test_writer_source"] = meta_rec["test_writer_source"]
         if saw_tw and spawned_tw_run_id:
             ev_kw["test_writer_run_id"] = spawned_tw_run_id
+        if orca_tw_meta:
+            ev_kw["orca_dispatch_id"] = orca_tw_meta["orca_dispatch_id"]
+            ev_kw["orca_dispatch_verified"] = True
+            ev_kw["orca_dispatch_verification_level"] = orca_tw_meta["orca_dispatch_verification_level"]
+            if orca_tw_meta.get("orca_dispatch_agent"):
+                ev_kw["orca_dispatch_agent"] = orca_tw_meta["orca_dispatch_agent"]
+            if orca_tw_meta.get("orca_dispatch_model"):
+                ev_kw["orca_dispatch_model"] = orca_tw_meta["orca_dispatch_model"]
     freeze_event_attempted = False
     try:
         _atomic_write_no_symlink(fp, (json.dumps(frozen, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
@@ -7553,7 +7753,8 @@ def _parser_commit_help():
     p.add_argument("--author", required=True)
     wg = p.add_mutually_exclusive_group()
     wg.add_argument("--writer-model", default=None, help="显式声明本次改动实际编写模型（如 Orca 原生 worker 写码后必填，须命中策略白名单；与 --coordinator-direct 互斥）")
-    wg.add_argument("--coordinator-direct", action="store_true", help="显式确认本次改动由协调者亲手编写（risk=high 无 run --role writer 记录时须与 --writer-model 二选一且互斥）")
+    wg.add_argument("--coordinator-direct", action="store_true", help="显式确认本次改动由协调者亲手编写（与 --writer-model / --orca-dispatch 互斥）")
+    p.add_argument("--orca-dispatch", default=None, help="可选：传入 Orca worker dispatch ID，自动调 Orca CLI 反查核验工作树与真实写码 agent/model（与 --coordinator-direct 互斥）")
     p.add_argument("--allow-same-family-test", action="store_true")
     p.add_argument("--approved-direction", action="store_true")
     p.add_argument("--override-round-cap", action="store_true")
@@ -7571,6 +7772,7 @@ def _parser_commit_core():
     wg = p.add_mutually_exclusive_group()
     wg.add_argument("--writer-model", default=None)
     wg.add_argument("--coordinator-direct", action="store_true")
+    p.add_argument("--orca-dispatch", default=None)
     p.add_argument("--allow-same-family-test", action="store_true")
     p.add_argument("--approved-direction", action="store_true")
     p.add_argument("--override-round-cap", action="store_true")
@@ -7592,24 +7794,25 @@ def _precheck_commit(a):
         die("commit 参数 -m 与 --author 不能为空或含控制字符")
     if not re.fullmatch(r"[^<>\r\n\x00]*[^<> \t\r\n\x00][ \t]+<[^<> \t\r\n\x00@]+@[^<> \t\r\n\x00]+>", o.author):
         die("commit 参数 --author 格式必须为 '名字 <邮箱>'：%s" % repr(o.author))
-    if o.writer_model is not None and o.coordinator_direct:
-        die("commit 参数 --writer-model 与 --coordinator-direct 互斥，请仅二选一！")
+    if o.coordinator_direct and (o.writer_model is not None or o.orca_dispatch is not None):
+        die("commit 参数 --coordinator-direct 与 --writer-model / --orca-dispatch 互斥，请仅选其一！")
     if o.writer_model is not None:
         _validate_direct_writer_model(o.writer_model, "--writer-model")
+    if o.orca_dispatch is not None:
+        _validate_orca_dispatch_id(o.orca_dispatch)
     if o.allow_same_family_test and (not o.reason or len(_sanitize_single_line(o.reason)) < 6):
         die("使用 --allow-same-family-test 必须同时传 --reason \"<不少于6字的具体原因>\" 以留存审计记录！")
     if o.override_round_cap and (not o.reason or len(_sanitize_single_line(o.reason)) < 6):
         die("使用 --override-round-cap 必须同时传 --reason \"<不少于6字的用户批准说明>\"！")
 
-def _commit_writer_meta(b, explicit_writer_model=None, coordinator_direct=False, wt=None):
-    """Determine whether this commit came from a successful worktree-bound spawned writer, or coordinator/Orca direct edit.
+def _commit_writer_meta(b, explicit_writer_model=None, coordinator_direct=False, orca_dispatch=None, wt=None):
+    """Determine whether this commit came from a successful worktree-bound spawned writer, Orca dispatch, or coordinator direct edit.
 
-    Preserves qualifying spawned_writer provenance; rejects conflicting explicit --writer-model or --coordinator-direct.
-    Enforces mutual exclusivity between --writer-model and --coordinator-direct (B03), invalidates pre-amend writer
-    spawns across tests_amend_open/freeze_tests (B04), and forbids silent fallback on risk=high.
+    Preserves qualifying spawned_writer provenance; rejects conflicting explicit --writer-model, --coordinator-direct, or --orca-dispatch.
+    Forbids silent fallback on BOTH risk=normal and risk=high whenever no qualifying spawned writer exists.
     """
-    if explicit_writer_model is not None and coordinator_direct:
-        die("commit 参数 --writer-model 与 --coordinator-direct 互斥，请仅二选一！")
+    if coordinator_direct and (explicit_writer_model is not None or orca_dispatch is not None):
+        die("commit 参数 --coordinator-direct 与 --writer-model / --orca-dispatch 互斥，请仅选其一！")
     rows = _read_audit_events()
     risk = block_risk(b)
     cur_fdig = (read_frozen_meta(b) or {}).get("digest") or None
@@ -7625,7 +7828,7 @@ def _commit_writer_meta(b, explicit_writer_model=None, coordinator_direct=False,
             if ok and changed is not False:
                 paired_ok, _sp = _find_unique_paired_spawn(
                     window, b, "writer", row, exit_idx=idx, wt=wt,
-                    require_v2=(risk == "high"), expected_digest=cur_fdig,
+                    require_v2=True, expected_digest=cur_fdig,
                 )
                 if paired_ok:
                     saw_writer_since_commit = True
@@ -7639,13 +7842,29 @@ def _commit_writer_meta(b, explicit_writer_model=None, coordinator_direct=False,
                     last_writer_model, checked_exp))
         if coordinator_direct:
             die("拒绝提交：未提交的工作树改动来自已派工写手 %s，禁止传 --coordinator-direct 覆盖实际写手归属！" % last_writer_model)
+        if orca_dispatch:
+            die("拒绝提交：未提交的工作树改动来自已派工写手 %s，禁止传 --orca-dispatch 覆盖实际写手归属！" % last_writer_model)
         return {"writer_mode": "spawned_writer", "writer_model": last_writer_model}
+    if orca_dispatch:
+        checked_decl = _validate_direct_writer_model(explicit_writer_model, "--writer-model") if explicit_writer_model is not None else None
+        v_orca = _verify_orca_dispatch_attribution(
+            b, orca_dispatch, wt, declared_model=checked_decl, role_label="writer",
+        )
+        meta = {
+            "writer_mode": "coordinator_direct",
+            "coordinator_model": v_orca["model"],
+            "coordinator_model_source": "orca_dispatch_verified",
+            "orca_dispatch_id": v_orca["orca_dispatch_id"],
+            "orca_dispatch_verified": True,
+            "orca_dispatch_verification_level": v_orca["orca_dispatch_verification_level"],
+        }
+        if v_orca.get("orca_dispatch_agent"):
+            meta["orca_dispatch_agent"] = v_orca["orca_dispatch_agent"]
+        if v_orca.get("orca_dispatch_model"):
+            meta["orca_dispatch_model"] = v_orca["orca_dispatch_model"]
+        return meta
     if explicit_writer_model is None and not coordinator_direct:
-        if block_risk(b) == "high":
-            die("拒绝提交：高风险块（risk=high）自上次提交/冻结以来无绑工作树的合格 mmm-block run --role writer 派工记录，禁止静默兜底写手归属！若代码由 Orca 原生 worker 编写，请显式传 --writer-model <模型>；若确为协调者亲手编写，请显式传 --coordinator-direct（与 --writer-model 互斥）。")
-        coord_m, coord_src = _resolve_coordinator_writer_model_with_source(explicit_writer_model=None, env=os.environ)
-        print("[告警] 块 %s 无 mmm-block run --role writer 派工记录且未传 --writer-model / --coordinator-direct，已按协调者兜底归属为 %s（来源：%s）；若代码由 Orca 原生 worker 编写，请务必传 --writer-model <模型> 防止写审同家！" % (b, coord_m, coord_src), file=sys.stderr)
-        return {"writer_mode": "coordinator_direct", "coordinator_model": coord_m, "coordinator_model_source": coord_src}
+        die("拒绝提交：块 %s（risk=%s）自上次提交/冻结以来无绑工作树的合格 mmm-block run --role writer 派工记录，禁止静默兜底写手归属！若代码由 Orca 原生 worker 编写，请显式传 --writer-model <模型>（建议附 --orca-dispatch <id> 反查核验）；若确为协调者亲手编写，请显式传 --coordinator-direct（与 --writer-model 互斥）。" % (b, risk))
     coord_m, coord_src = _resolve_coordinator_writer_model_with_source(explicit_writer_model=explicit_writer_model, env=os.environ)
     meta = {"writer_mode": "coordinator_direct", "coordinator_model": coord_m, "coordinator_model_source": coord_src}
     if coordinator_direct:
@@ -7716,7 +7935,7 @@ def _cmd_commit_std(a):
     if tprob: die("拒绝提交：%s" % tprob)
     br = branches_of(o.block); wt = worktree_of(br[0]) if br else None
     if not wt: die("块没有工作树")
-    wmeta = _commit_writer_meta(o.block, explicit_writer_model=o.writer_model, coordinator_direct=o.coordinator_direct, wt=wt)
+    wmeta = _commit_writer_meta(o.block, explicit_writer_model=o.writer_model, coordinator_direct=o.coordinator_direct, orca_dispatch=o.orca_dispatch, wt=wt)
     exempt_rsn = _validate_direct_commit_family_separation(
         o.block, wmeta, allow_same_family_test=o.allow_same_family_test, reason=o.reason
     )
@@ -7780,7 +7999,7 @@ def cmd_commit(a):
     if tprob: die("拒绝提交：%s" % tprob)
     br = branches_of(o.block); wt = worktree_of(br[0]) if br else None
     if not wt: die("块没有工作树")
-    wmeta = _commit_writer_meta(o.block, explicit_writer_model=o.writer_model, coordinator_direct=o.coordinator_direct, wt=wt)
+    wmeta = _commit_writer_meta(o.block, explicit_writer_model=o.writer_model, coordinator_direct=o.coordinator_direct, orca_dispatch=o.orca_dispatch, wt=wt)
     exempt_rsn = _validate_direct_commit_family_separation(
         o.block, wmeta, allow_same_family_test=o.allow_same_family_test, reason=o.reason
     )

@@ -243,6 +243,8 @@ class RepoFixture(unittest.TestCase):
 
     def commit(self, block, msg="edit", extra=None):
         args = ["commit", block, "-m", msg, "--author", AUTHOR]
+        if not extra or not any(x in ("--writer-model", "--coordinator-direct", "--orca-dispatch") for x in extra):
+            args.append("--coordinator-direct")
         if extra:
             args.extend(extra)
         return self.mmm(args)
@@ -678,7 +680,7 @@ class TestFrozenTestsLoopholeAndAmendTests(RepoFixture):
                "assert add(1, 2) == 3, 'tests/test_a.py AssertionError add'\n")
         red = self.mmm(["red-check", block, "--", sys.executable, "-c", _RED_RUNNER])
         self.assertEqual(red.returncode, 0, _show(red))
-        frozen = self.mmm(["freeze-tests", block])
+        frozen = self.mmm(["freeze-tests", block, "--test-writer-model", "claude-sonnet-5-5"])
         self.assertEqual(frozen.returncode, 0, _show(frozen))
         committed = self.commit(block, "red tests")
         self.assertEqual(committed.returncode, 0, _show(committed))
@@ -750,7 +752,7 @@ class TestFrozenTestsLoopholeAndAmendTests(RepoFixture):
         after = (self.head(wt), open(test_path, encoding="utf-8").read(),
                  _git(wt, "status", "--porcelain"))
         self.assertEqual(before, after)
-        refrozen = self.mmm(["freeze-tests", block])
+        refrozen = self.mmm(["freeze-tests", block, "--test-writer-model", "claude-sonnet-5-5"])
         self.assertEqual(refrozen.returncode, 0, _show(refrozen))
         flat_path = os.path.join(self.coord, "blocks", block, "frozen-tests.json")
         flat = json.loads(open(flat_path, encoding="utf-8").read())
@@ -1068,7 +1070,7 @@ class TestStandaloneExec(unittest.TestCase):
             self.assertEqual(mmm(["no-tdd", block, "--reason", "exec provenance case"]).returncode, 0)
             self.assertEqual(mmm(["note", block, "writer_model=grok-4.7"]).returncode, 0)
             _write(os.path.join(wt, "README.md"), "changed\n")
-            self.assertEqual(mmm(["commit", block, "-m", "edit", "--author", AUTHOR]).returncode, 0)
+            self.assertEqual(mmm(["commit", block, "--writer-model", "grok-4.7", "-m", "edit", "--author", AUTHOR]).returncode, 0)
             sha = _git(wt, "rev-parse", "HEAD")
             self.assertEqual(mmm(["gate", block, sha, "--timeout", "120"], timeout=180).returncode, 0)
             signed = mmm(["review-pass", block, sha, "--model", "gpt-6.2-astra", "--file", self.out])

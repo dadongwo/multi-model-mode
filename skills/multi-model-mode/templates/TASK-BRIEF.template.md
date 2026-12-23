@@ -6,8 +6,8 @@
 - 块名：`<块>`        分支：`<分支>`        工作树：`<路径>`
 - 任务类别：`<后端修复 / 测试 / 前端 / 文档 / 删除>`
 - 风险等级：`normal` / `high`（涉及权限隐私边界、删除数据/字段/测试、或改动锁/事务/幂等并发语义一律标为 `high`）
-- 写入模型：`<模型 ID，如 gpt-6.2-sol / gpt-6.3-astra / gemini-4-neon / claude-sonnet-5-5>`（若由协调者直接改工作树并提交，脚本会自动绑定为 `<coordDir>/project.json` 中的 `coordinator_model`，默认 `gemini-4-neon`）
-- 异家把关审查：`<必须与写入模型及测试模型均不同家族！Windows 下强隔离只读盲审优先用 pi 下的 gpt-6.3-astra / grok-4.7；high 风险严禁 --self-review，强制至少 2 份不同家族独立子进程强隔离盲审，且含至少 1 位安全终审>`
+- 写入与测试作者归属：`<如 claude-sonnet-5-5 写测、gpt-6.2-sol 或 gemini-4-neon 实现；risk=high 默认 Claude 写测 + Gemini Neon 实现以保留 GPT+Grok 双审资格>`（正式块无论 `normal`/`high` 均禁止静默兜底：走 **Orca 原生 worker** 写活时，`freeze-tests` 须传 `--test-writer-model <模型>`，`commit` 须传 `--writer-model <模型>`，强烈建议同时附 `--orca-dispatch <dispatch_id>` 反查 Orca 核验工作树与真实 agent/model；协调者亲手编写须互斥传 `--coordinator-direct`；极高敏需进程级不可抵赖溯源时直接走 `mmm-block run --role test-writer/writer`）
+- 异家把关审查：`<必须与写入模型及测试模型均不同家族！本机 pi 仅留 Grok 时，GPT 盲审/仲裁自动在脱敏只读快照上跑原生 codex --sandbox read-only（codex_ro_sandbox，审查陌生不可信三方仓优先派 pi 下的 grok-4.7）；配了 pi GPT 渠道与 Grok 全只读角色走 pi + pi_ro_guard.ts（isolation_verified=true）；risk=high 严禁 --self-review，默认须 2 份不同家族独立只读盲审（GPT-6.3-Astra + Grok 4.7；Grok 受审计熔断开启且无 GPT 写测史时允许 gpt-6.2-sol --review-lens adversarial-security 替补）>`
 - 轮数与熔断上限：**进度感知熔断（5 轮软提醒不打断 / 12 轮有效修复安全硬顶）**（单块裸提交 10 次软提醒 / 18 次硬顶；连续 2 次 `gate` 失败或连续 2 个 SHA 在同一问题点停滞 `FAIL` → 自动路由独立可用仲裁者；连续 4 个 SHA 缺陷数不收敛或回潮 → 硬停机向用户汇报；正常收敛修复不误杀；用户明确批准后最多一次性 `--override-round-cap --reason` 续杯 `+4` 轮）
 - 时长与看门狗上限：**总时长 30 分钟**        无实质进展：**10 分钟**        纯思考零工具空转：**test-writer 6m / writer 8m / reviewer 10m**（额度耗尽 `4`、认证失败 `7`、网络抖动 `8`、`test-writer` 零写入拦截 `10` 及审查瞬态失败均不计入修复轮数）
 
@@ -15,7 +15,7 @@
 <用一两句大白话说清楚要解决什么问题>
 
 ## 完成标准（可执行，带期望数字）
-- 先跑红证据：`mmm-block.cmd red-check <块> -- <测试命令>` 确认未实现前新增测试按预期失败（块内补测须先 `amend-tests` 再 `red-check --verify-red-on <旧SHA>` 后重新 `freeze-tests`）
+- 先跑红证据：`mmm-block.cmd red-check <块> -- <测试命令>` 确认未实现前新增测试按预期失败，再 `mmm-block.cmd freeze-tests <块> --test-writer-model <模型> [--orca-dispatch <id>]` 冻结（块内补测须先 `amend-tests` 再 `red-check --verify-red-on <旧SHA>` 后重新带作者参数 `freeze-tests`）
 - 命令：`<验证命令>` → 期望：`<原始输出关键行>`
 - 门槛：`mmm-block.cmd gate <块> <SHA> --full` 通过（测试 0 失败、不删测试、不偷塞未冻结测试、不私加 skip/xfail、构建与类型检查通过）
 

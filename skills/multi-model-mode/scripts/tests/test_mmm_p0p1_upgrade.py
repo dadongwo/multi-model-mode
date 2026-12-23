@@ -369,7 +369,7 @@ class P01Fixture(unittest.TestCase):
         return path
 
     def commit(self, block, msg="edit"):
-        return self.mmm(["commit", block, "-m", msg, "--author", AUTHOR])
+        return self.mmm(["commit", block, "--coordinator-direct", "-m", msg, "--author", AUTHOR])
 
     def head(self, wt):
         return _git(wt, "rev-parse", "HEAD")

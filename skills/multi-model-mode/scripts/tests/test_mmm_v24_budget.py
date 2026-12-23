@@ -324,7 +324,7 @@ class TestBlockBudgetCLI(unittest.TestCase):
                 and all(row.get(key) == value for key, value in filters.items())]
 
     def commit(self, round_number):
-        return self.mmm("commit", BLOCK, "-m", f"repair {round_number}",
+        return self.mmm("commit", BLOCK, "--coordinator-direct", "-m", f"repair {round_number}",
                         "--author", "Budget Tester <budget@example.test>")
 
     def edit(self, round_number, refs=()):

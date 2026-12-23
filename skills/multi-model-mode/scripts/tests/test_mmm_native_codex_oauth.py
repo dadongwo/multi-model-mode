@@ -792,15 +792,29 @@ class TestFreezeTestsAttributionOrcaWriteFlow(unittest.TestCase):
         self.assertNotEqual(p_bad.returncode, 0)
         self.assertIn("--coordinator-direct", p_bad.stderr)
 
-    def test_normal_risk_warns_when_unattributed_freeze_and_commit_without_breaking_compat(self):
-        wt = self._prep_red_block("blk-norm-warn", risk="normal")
-        p_frz = self._cli("freeze-tests", "blk-norm-warn")
-        self.assertEqual(p_frz.returncode, 0, p_frz.stdout + "\n" + p_frz.stderr)
-        self.assertIn("[告警]", p_frz.stderr)
+    def test_normal_risk_requires_explicit_attribution_for_freeze_and_commit_no_silent_fallback(self):
+        wt = self._prep_red_block("blk-norm-strict", risk="normal")
+        # 1) Normal-risk freeze-tests WITHOUT explicit flag MUST hard-fail (no silent empty attribution!)
+        p_frz_miss = self._cli("freeze-tests", "blk-norm-strict")
+        self.assertNotEqual(p_frz_miss.returncode, 0, "normal-risk freeze-tests must require explicit attribution!")
+        self.assertIn("--test-writer-model", p_frz_miss.stderr)
+        self.assertNotIn("Traceback", p_frz_miss.stderr)
+        # Explicit --coordinator-direct on freeze-tests succeeds and records coordinator_direct source
+        p_frz_ok = self._cli("freeze-tests", "blk-norm-strict", "--coordinator-direct")
+        self.assertEqual(p_frz_ok.returncode, 0, p_frz_ok.stdout + "\n" + p_frz_ok.stderr)
+        meta = json.loads(_read(os.path.join(self.coord, "blocks", "blk-norm-strict", "frozen-meta.json")))
+        self.assertEqual(meta.get("test_writer_model"), "gemini-4-neon")
+        self.assertTrue(str(meta.get("test_writer_source") or "").startswith("coordinator_direct:"))
+
+        # 2) Normal-risk commit WITHOUT explicit flag MUST hard-fail (prevents silent GPT self-review!)
         _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
-        p_com = self._cli("commit", "blk-norm-warn", "-m", "normal compat impl", "--author", AUTHOR)
-        self.assertEqual(p_com.returncode, 0, p_com.stdout + "\n" + p_com.stderr)
-        self.assertIn("[告警]", p_com.stderr)
+        p_com_miss = self._cli("commit", "blk-norm-strict", "-m", "unattributed normal impl", "--author", AUTHOR)
+        self.assertNotEqual(p_com_miss.returncode, 0, "normal-risk commit must reject silent coordinator fallback!")
+        self.assertIn("--writer-model", p_com_miss.stderr)
+        self.assertNotIn("Traceback", p_com_miss.stderr)
+        # Explicit --writer-model succeeds cleanly
+        p_com_ok = self._cli("commit", "blk-norm-strict", "--writer-model", "gpt-6.2-sol", "-m", "explicit normal impl", "--author", AUTHOR)
+        self.assertEqual(p_com_ok.returncode, 0, p_com_ok.stdout + "\n" + p_com_ok.stderr)
 
     def test_b01_high_risk_initial_freeze_rejects_note_and_failed_spawn_bypass(self):
         self._prep_red_block("blk-b01-bypass", risk="high")
@@ -831,8 +845,12 @@ class TestFreezeTestsAttributionOrcaWriteFlow(unittest.TestCase):
 
     def test_b02_normal_to_high_risk_upgrade_blocks_unattributed_freeze_until_amended(self):
         wt = self._prep_red_block("blk-b02-upgrade", risk="normal")
-        # Freeze unattributed on normal risk (succeeds with warning)
-        self.assertEqual(self._cli("freeze-tests", "blk-b02-upgrade").returncode, 0)
+        # Simulate a legacy normal-risk block frozen without test_writer_model before strict enforcement
+        self.assertEqual(self._cli("freeze-tests", "blk-b02-upgrade", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+        meta_p = os.path.join(self.coord, "blocks", "blk-b02-upgrade", "frozen-meta.json")
+        meta = json.loads(_read(meta_p))
+        meta.pop("test_writer_model", None)
+        _write(meta_p, json.dumps(meta) + "\n")
         # Upgrade block risk to high!
         self.assertEqual(self._cli("note", "blk-b02-upgrade", "risk=high").returncode, 0)
         # Commit MUST now be blocked because frozen-meta lacks verified test_writer_model!
@@ -968,13 +986,25 @@ class TestFreezeTestsAttributionOrcaWriteFlow(unittest.TestCase):
         self.assertNotEqual(p_g1.returncode, 0, "upgraded high-risk block must reject carried same_family_test_exempt!")
         self.assertIn("same_family_test_exempt", (p_g1.stdout or "") + "\n" + (p_g1.stderr or ""))
 
-        # (b) Normal-risk silent fallback commit carried across note risk=high MUST block gate/consumers
+        # (b) Legacy unconfirmed silent-fallback commit carried across note risk=high MUST block gate/consumers
         wt2 = self._prep_red_block("blk-r2b01-silent", risk="normal")
         self.assertEqual(self._cli("freeze-tests", "blk-r2b01-silent", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
         _write(os.path.join(wt2, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
-        p_c2 = self._cli("commit", "blk-r2b01-silent", "-m", "silent fallback normal", "--author", AUTHOR)
+        p_c2 = self._cli("commit", "blk-r2b01-silent", "--coordinator-direct", "-m", "legacy silent fallback normal", "--author", AUTHOR)
         self.assertEqual(p_c2.returncode, 0, p_c2.stdout + "\n" + p_c2.stderr)
         sha2 = _git(wt2, "rev-parse", "HEAD")
+        # Rewrite the commit event to legacy unconfirmed fallback shape (no coordinator_direct_confirmed, source=default)
+        ev_p = os.path.join(self.coord, "events.jsonl")
+        rewritten = []
+        for ln in _read(ev_p).splitlines():
+            if not ln.strip():
+                continue
+            row = json.loads(ln)
+            if row.get("block") == "blk-r2b01-silent" and row.get("event") == "commit":
+                row.pop("coordinator_direct_confirmed", None)
+                row["coordinator_model_source"] = "default"
+            rewritten.append(json.dumps(row, ensure_ascii=False))
+        _write(ev_p, "\n".join(rewritten) + "\n")
         self.assertEqual(self._cli("note", "blk-r2b01-silent", "risk=high").returncode, 0)
         p_g2 = self._cli("gate", "blk-r2b01-silent", sha2, "--full")
         self.assertNotEqual(p_g2.returncode, 0, "upgraded high-risk block must reject silent fallback commit!")
@@ -1156,6 +1186,8 @@ class TestFreezeTestsAttributionOrcaWriteFlow(unittest.TestCase):
         repo_root = os.path.abspath(os.path.join(SCRIPTS_DIR, "..", "..", ".."))
         sync_ps1 = os.path.join(repo_root, "sync.ps1")
         sync_sh = os.path.join(repo_root, "sync.sh")
+        if not (os.path.isfile(sync_ps1) and os.path.isfile(sync_sh)):
+            self.skipTest("sync.ps1/sync.sh only exist in source repo checkout (not installed skill dir)")
         ps_txt = _read(sync_ps1)
         sh_txt = _read(sync_sh)
         # Verify nested-overlap preflight, post-link verification, symlink-tree guard, and repo backup before pull-local
@@ -1183,6 +1215,317 @@ class TestFreezeTestsAttributionOrcaWriteFlow(unittest.TestCase):
                 os.rmdir(local_link)
         finally:
             _rmtree(td)
+
+
+class TestOrcaDispatchAttributionAndHelp(unittest.TestCase):
+    """End-to-end tests for `--orca-dispatch` cross-verification and top-level `--help` accuracy."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mmm-orca-disp-")
+        self.root = self.tmp.name
+        self.repo = os.path.join(self.root, "repo")
+        self.coord = os.path.join(self.root, "coord")
+        self.wt_root = os.path.join(self.root, "wt")
+        self.home = os.path.join(self.root, "home")
+        self.ui = os.path.join(self.root, "ui")
+        self.disp_db = os.path.join(self.root, "dispatches.json")
+        for d in (self.repo, self.coord, self.wt_root, self.home, self.ui):
+            os.makedirs(d, exist_ok=True)
+        _git(self.repo, "init", "-b", "main")
+        _git(self.repo, "config", "user.name", "mmm-test")
+        _git(self.repo, "config", "user.email", "mmm-test@example.com")
+        hooks = os.path.join(self.root, "hooks")
+        os.makedirs(hooks, exist_ok=True)
+        _git(self.repo, "config", "core.hooksPath", hooks)
+        _write(os.path.join(self.repo, "src", "calc.py"), "def mul(a, b):\n    return a * b\n")
+        _write(os.path.join(self.repo, "tests", "test_calc.py"),
+               "import unittest\nfrom src.calc import mul\n\nclass T(unittest.TestCase):\n"
+               "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "init")
+        sha0 = _git(self.repo, "rev-parse", "HEAD")
+        _git(self.repo, "branch", "integration")
+        _git(self.repo, "config", "mmm.coordDir", self.coord.replace("\\", "/"))
+        _write(os.path.join(self.coord, "project.json"), json.dumps({
+            "gate_commands": [[sys.executable, "-m", "unittest", "discover", "-s", "tests"]],
+            "test_globs": ["tests/**/*.py"],
+            "clone_dirs": [],
+            "wt_root": self.wt_root,
+            "coordinator_model": "gemini-4-neon",
+        }, indent=2) + "\n")
+        _write(os.path.join(self.coord, "baseline.json"), json.dumps({
+            "sha": sha0, "collected": 1, "xfail_max": 0, "skipped_max": 0,
+            "vitest_files_min": 0, "vitest_tests_min": 0,
+        }) + "\n")
+        _write(self.disp_db, "{}\n")
+        orca_body = (
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "db_path = %r\n"
+            "if 'worker-show' in args and '--dispatch' in args:\n"
+            "    did = args[args.index('--dispatch') + 1]\n"
+            "    db = json.load(open(db_path, encoding='utf-8'))\n"
+            "    if did in db:\n"
+            "        print(json.dumps({'ok': True, 'result': db[did]}))\n"
+            "        sys.exit(0)\n"
+            "    print(json.dumps({'ok': False, 'error': {'code': 'not_found'}}))\n"
+            "    sys.exit(1)\n"
+            "print(json.dumps({'ok': False}))\n"
+            "sys.exit(1)\n"
+        ) % (self.disp_db,)
+        self.orca_bin = _make_cmd_shim(self.root, "fake-orca", orca_body)
+        self.env = _isolated_env(
+            self.home, self.ui,
+            extra={"MMM_COORD_OWNER": "coord-disp", "MMM_ORCA_BIN": self.orca_bin},
+        )
+        self.assertEqual(self._cli("lock", "coord-disp").returncode, 0)
+
+    def tearDown(self):
+        _rmtree(self.root)
+        self.tmp.cleanup()
+
+    def _cli(self, *args):
+        return _run([sys.executable, "-X", "utf8", "-I", MMM_BLOCK_PATH, *args], cwd=self.repo, env=self.env)
+
+    def _set_dispatches(self, mapping):
+        _write(self.disp_db, json.dumps(mapping, indent=2) + "\n")
+
+    def _prep_red(self, blk, risk="high"):
+        self.assertEqual(self._cli("new", blk, "--branch", "feat/" + blk, "--base", "integration", "--risk", risk).returncode, 0)
+        wt = os.path.join(self.wt_root, "feat", blk)
+        _write(os.path.join(self.coord, "blocks", blk, "allowed.txt"), "src/calc.py\ntests/test_calc.py\n")
+        _write(
+            os.path.join(wt, "tests", "test_calc.py"),
+            "import unittest\nfrom src.calc import mul\n\nclass T(unittest.TestCase):\n"
+            "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n"
+            "    def test_zero(self):\n        self.assertEqual(mul(0, 5), 99)\n",
+        )
+        p_red = self._cli("red-check", blk, "--", sys.executable, "-m", "unittest", "discover", "-s", "tests")
+        self.assertEqual(p_red.returncode, 0, p_red.stdout + "\n" + p_red.stderr)
+        return wt
+
+    def test_orca_dispatch_verifies_model_worktree_and_records_audit_for_freeze_and_commit(self):
+        wt = self._prep_red("blk-od-ok", risk="high")
+        self._set_dispatches({
+            "disp-tw-claude-1": {
+                "dispatch": {"id": "disp-tw-claude-1", "agent": "antigravity", "model": "claude-sonnet-5-5", "worktreePath": wt},
+            },
+            "disp-wr-codex-1": {
+                "dispatchId": "disp-wr-codex-1", "agent": "codex", "model": "gpt-6.2-sol", "worktree": {"path": wt},
+            },
+        })
+        # Dispatch-only freeze-tests auto-adopts verified Orca model!
+        p_frz = self._cli("freeze-tests", "blk-od-ok", "--orca-dispatch", "disp-tw-claude-1")
+        self.assertEqual(p_frz.returncode, 0, p_frz.stdout + "\n" + p_frz.stderr)
+        meta = json.loads(_read(os.path.join(self.coord, "blocks", "blk-od-ok", "frozen-meta.json")))
+        self.assertEqual(meta.get("test_writer_model"), "claude-sonnet-5-5")
+        self.assertEqual(meta.get("test_writer_source"), "orca_dispatch_verified")
+        self.assertEqual(meta.get("orca_dispatch_id"), "disp-tw-claude-1")
+        self.assertIs(meta.get("orca_dispatch_verified"), True)
+
+        # Commit with BOTH --writer-model AND matching --orca-dispatch succeeds and passes gate --full!
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        p_com = self._cli(
+            "commit", "blk-od-ok", "--writer-model", "gpt-6.2-sol", "--orca-dispatch", "disp-wr-codex-1",
+            "-m", "verified orca impl", "--author", AUTHOR,
+        )
+        self.assertEqual(p_com.returncode, 0, p_com.stdout + "\n" + p_com.stderr)
+        evs = [json.loads(ln) for ln in _read(os.path.join(self.coord, "events.jsonl")).splitlines() if ln.strip()]
+        com_ev = [e for e in evs if e.get("block") == "blk-od-ok" and e.get("event") == "commit"][-1]
+        self.assertEqual(com_ev.get("coordinator_model"), "gpt-6.2-sol")
+        self.assertEqual(com_ev.get("coordinator_model_source"), "orca_dispatch_verified")
+        self.assertEqual(com_ev.get("orca_dispatch_id"), "disp-wr-codex-1")
+        self.assertIs(com_ev.get("orca_dispatch_verified"), True)
+        sha = _git(wt, "rev-parse", "HEAD")
+        self.assertEqual(self._cli("gate", "blk-od-ok", sha, "--full").returncode, 0)
+
+    def test_orca_dispatch_rejects_model_mismatch_lying_claim(self):
+        wt = self._prep_red("blk-od-lie", risk="high")
+        self._set_dispatches({
+            "disp-codex-real": {
+                "dispatchId": "disp-codex-real", "agent": "codex", "model": "gpt-6.2-sol", "worktreePath": wt,
+            },
+        })
+        self.assertEqual(self._cli("freeze-tests", "blk-od-lie", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        # Caller lies that a codex/gpt-6.2-sol dispatch was gemini-4-neon -> MUST HARD REJECT!
+        p_lie = self._cli(
+            "commit", "blk-od-lie", "--writer-model", "gemini-4-neon", "--orca-dispatch", "disp-codex-real",
+            "-m", "lying model", "--author", AUTHOR,
+        )
+        self.assertNotEqual(p_lie.returncode, 0, "model mismatch against Orca dispatch must be rejected!")
+        self.assertIn("不一致", p_lie.stderr)
+        self.assertNotIn("Traceback", p_lie.stderr)
+
+    def test_orca_dispatch_rejects_agent_family_mismatch_when_model_absent(self):
+        wt = self._prep_red("blk-od-fam", risk="normal")
+        self._set_dispatches({
+            "disp-codex-nomodel": {
+                "dispatchId": "disp-codex-nomodel", "agent": "codex", "worktreeId": "repo1::" + wt,
+            },
+        })
+        self.assertEqual(self._cli("freeze-tests", "blk-od-fam", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        # Omitting --writer-model when Orca lacks model -> rejected
+        p_nom = self._cli("commit", "blk-od-fam", "--orca-dispatch", "disp-codex-nomodel", "-m", "no model", "--author", AUTHOR)
+        self.assertNotEqual(p_nom.returncode, 0)
+        # Claiming gemini-4-neon on a codex agent -> rejected by agent-family binding!
+        p_bad = self._cli(
+            "commit", "blk-od-fam", "--writer-model", "gemini-4-neon", "--orca-dispatch", "disp-codex-nomodel",
+            "-m", "wrong family", "--author", AUTHOR,
+        )
+        self.assertNotEqual(p_bad.returncode, 0, "claiming gemini for codex agent must be rejected!")
+        self.assertIn("矛盾", p_bad.stderr)
+        # Claiming gpt-6.2-sol on codex agent -> succeeds!
+        p_ok = self._cli(
+            "commit", "blk-od-fam", "--writer-model", "gpt-6.2-sol", "--orca-dispatch", "disp-codex-nomodel",
+            "-m", "matching family", "--author", AUTHOR,
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + "\n" + p_ok.stderr)
+
+    def test_orca_dispatch_rejects_worktree_mismatch(self):
+        wt = self._prep_red("blk-od-wt", risk="high")
+        other_wt = os.path.join(self.root, "other-wt")
+        os.makedirs(other_wt, exist_ok=True)
+        self._set_dispatches({
+            "disp-other-wt": {
+                "dispatchId": "disp-other-wt", "agent": "antigravity", "model": "claude-sonnet-5-5", "worktreePath": other_wt,
+            },
+        })
+        p_bad = self._cli("freeze-tests", "blk-od-wt", "--orca-dispatch", "disp-other-wt")
+        self.assertNotEqual(p_bad.returncode, 0, "worktree mismatch must be rejected!")
+        self.assertIn("工作树", p_bad.stderr)
+
+    def test_orca_dispatch_rejects_cross_block_replay(self):
+        wt1 = self._prep_red("blk-od-r1", risk="normal")
+        wt2 = self._prep_red("blk-od-r2", risk="normal")
+        self._set_dispatches({
+            "disp-shared-1": {
+                "dispatchId": "disp-shared-1", "agent": "antigravity", "model": "claude-sonnet-5-5", "worktreePath": wt1,
+            },
+        })
+        self.assertEqual(self._cli("freeze-tests", "blk-od-r1", "--orca-dispatch", "disp-shared-1").returncode, 0)
+        # Even if dispatch DB were mutated to point to wt2, cross-block replay in audit log MUST reject!
+        self._set_dispatches({
+            "disp-shared-1": {
+                "dispatchId": "disp-shared-1", "agent": "antigravity", "model": "claude-sonnet-5-5", "worktreePath": wt2,
+            },
+        })
+        p_rep = self._cli("freeze-tests", "blk-od-r2", "--orca-dispatch", "disp-shared-1")
+        self.assertNotEqual(p_rep.returncode, 0, "cross-block Orca dispatch replay must be rejected!")
+        self.assertIn("拒绝复用", p_rep.stderr)
+
+    def test_orca_dispatch_mutually_exclusive_with_coordinator_direct_and_spawned_runner(self):
+        wt = self._prep_red("blk-od-mutex", risk="high")
+        self._set_dispatches({
+            "disp-m1": {
+                "dispatchId": "disp-m1", "agent": "antigravity", "model": "claude-sonnet-5-5", "worktreePath": wt,
+            },
+        })
+        p_frz_both = self._cli("freeze-tests", "blk-od-mutex", "--coordinator-direct", "--orca-dispatch", "disp-m1")
+        self.assertNotEqual(p_frz_both.returncode, 0)
+        self.assertIn("互斥", p_frz_both.stderr)
+
+        self.assertEqual(self._cli("freeze-tests", "blk-od-mutex", "--orca-dispatch", "disp-m1").returncode, 0)
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        p_com_both = self._cli(
+            "commit", "blk-od-mutex", "--coordinator-direct", "--orca-dispatch", "disp-m1",
+            "-m", "mutex", "--author", AUTHOR,
+        )
+        self.assertNotEqual(p_com_both.returncode, 0)
+        self.assertIn("互斥", p_com_both.stderr)
+
+    def test_top_level_help_lists_new_attribution_flags_and_orca_oauth_quota(self):
+        p = self._cli("--help")
+        self.assertEqual(p.returncode, 0, p.stdout + "\n" + p.stderr)
+        out = p.stdout or ""
+        for token in (
+            "--test-writer-model",
+            "--writer-model",
+            "--coordinator-direct",
+            "--orca-dispatch",
+            "Orca 原生 OAuth",
+            "codex --sandbox read-only",
+        ):
+            self.assertIn(token, out, "top-level --help missing %r" % (token,))
+
+    def test_b01_normal_risk_rejects_v1_unpaired_exit_bypass(self):
+        wt = self._prep_red("blk-od-v1", risk="normal")
+        ev_p = os.path.join(self.coord, "events.jsonl")
+        # Legacy v1 test-writer exit without run_id/spawn/cwd MUST NOT bypass freeze-tests on risk=normal!
+        with open(ev_p, "a", encoding="utf-8", newline="\n") as ef:
+            ef.write(json.dumps({
+                "t": "2020-01-01 00:00:00", "event": "exit", "block": "blk-od-v1",
+                "role": "test-writer", "model": "claude-sonnet-5-5", "rc": 0,
+            }) + "\n")
+        p_frz = self._cli("freeze-tests", "blk-od-v1")
+        self.assertNotEqual(p_frz.returncode, 0, "v1 unpaired test-writer exit must NOT bypass normal-risk freeze-tests!")
+        self.assertEqual(self._cli("freeze-tests", "blk-od-v1", "--test-writer-model", "claude-sonnet-5-5").returncode, 0)
+
+        # Legacy v1 writer exit without run_id/spawn/cwd MUST NOT bypass commit on risk=normal!
+        with open(ev_p, "a", encoding="utf-8", newline="\n") as ef:
+            ef.write(json.dumps({
+                "t": "2020-01-01 00:01:00", "event": "exit", "block": "blk-od-v1",
+                "role": "writer", "model": "gpt-6.2-sol", "rc": 0,
+            }) + "\n")
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        p_com = self._cli("commit", "blk-od-v1", "-m", "v1 bypass", "--author", AUTHOR)
+        self.assertNotEqual(p_com.returncode, 0, "v1 unpaired writer exit must NOT bypass normal-risk commit!")
+
+    def test_a01_a02_orca_dispatch_rejects_missing_conflicting_id_and_same_dispatch_model_drift(self):
+        wt = self._prep_red("blk-od-a12", risk="high")
+        self._set_dispatches({
+            "disp-noid": {"agent": "antigravity", "model": "claude-sonnet-5-5", "worktreePath": wt},
+            "disp-badtype": {"dispatchId": "disp-badtype", "dispatch": {"id": 12345, "agent": "antigravity", "model": "claude-sonnet-5-5", "worktreePath": wt}},
+            "disp-nullid": {"dispatchId": "disp-nullid", "dispatch": {"id": None, "agent": "antigravity", "model": "claude-sonnet-5-5", "worktreePath": wt}},
+            "disp-conflict": {
+                "dispatchId": "disp-conflict",
+                "dispatch": {"id": "disp-other-id", "agent": "antigravity", "model": "claude-sonnet-5-5", "worktreePath": wt},
+            },
+            "disp-agy-nomodel": {"dispatchId": "disp-agy-nomodel", "agent": "antigravity", "worktreePath": wt},
+        })
+        # A02: missing dispatch ID, non-string ID, or conflicting top/nested IDs MUST reject!
+        p_noid = self._cli("freeze-tests", "blk-od-a12", "--orca-dispatch", "disp-noid")
+        self.assertNotEqual(p_noid.returncode, 0)
+        self.assertIn("缺少明确", p_noid.stderr)
+        p_badt = self._cli("freeze-tests", "blk-od-a12", "--orca-dispatch", "disp-badtype")
+        self.assertNotEqual(p_badt.returncode, 0)
+        self.assertIn("非法", p_badt.stderr)
+        p_nullid = self._cli("freeze-tests", "blk-od-a12", "--orca-dispatch", "disp-nullid")
+        self.assertNotEqual(p_nullid.returncode, 0)
+        self.assertIn("非法", p_nullid.stderr)
+        p_conf = self._cli("freeze-tests", "blk-od-a12", "--orca-dispatch", "disp-conflict")
+        self.assertNotEqual(p_conf.returncode, 0)
+        self.assertIn("冲突", p_conf.stderr)
+
+        # A01: agent_family-only verification records verification_level and blocks reusing same dispatch under another model!
+        p_frz = self._cli("freeze-tests", "blk-od-a12", "--test-writer-model", "claude-sonnet-5-5", "--orca-dispatch", "disp-agy-nomodel")
+        self.assertEqual(p_frz.returncode, 0, p_frz.stdout + "\n" + p_frz.stderr)
+        meta = json.loads(_read(os.path.join(self.coord, "blocks", "blk-od-a12", "frozen-meta.json")))
+        self.assertEqual(meta.get("orca_dispatch_verification_level"), "agent_family")
+        _write(os.path.join(wt, "src", "calc.py"), "def mul(a, b):\n    return 99 if a == 0 else a * b\n")
+        p_drift = self._cli(
+            "commit", "blk-od-a12", "--writer-model", "gemini-4-neon", "--orca-dispatch", "disp-agy-nomodel",
+            "-m", "drift model", "--author", AUTHOR,
+        )
+        self.assertNotEqual(p_drift.returncode, 0, "same dispatch ID must NOT be relabeled to a different model!")
+        self.assertIn("禁止改标", p_drift.stderr)
+
+        # Verify concurrent freeze-tests on the same block/dispatch are serialized by exclusive coord lock!
+        wt_c = self._prep_red("blk-od-conc", risk="high")
+        self._set_dispatches({
+            "disp-conc-1": {"dispatchId": "disp-conc-1", "agent": "antigravity", "worktreePath": wt_c},
+        })
+        cmd1 = [sys.executable, "-X", "utf8", "-I", MMM_BLOCK_PATH, "freeze-tests", "blk-od-conc",
+                "--test-writer-model", "claude-sonnet-5-5", "--orca-dispatch", "disp-conc-1"]
+        cmd2 = [sys.executable, "-X", "utf8", "-I", MMM_BLOCK_PATH, "freeze-tests", "blk-od-conc",
+                "--test-writer-model", "gemini-4-neon", "--orca-dispatch", "disp-conc-1"]
+        p1 = subprocess.Popen(cmd1, cwd=self.repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        p2 = subprocess.Popen(cmd2, cwd=self.repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        o1, e1 = p1.communicate(timeout=30)
+        o2, e2 = p2.communicate(timeout=30)
+        self.assertEqual(sorted([p1.returncode == 0, p2.returncode == 0]), [False, True],
+                         "exclusive lock must let exactly one concurrent freeze-tests win: rc=(%s,%s)\n1:%s\n2:%s" % (p1.returncode, p2.returncode, e1, e2))
 
 
 if __name__ == "__main__":

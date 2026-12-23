@@ -36,7 +36,7 @@ multi-model-mode/
 │       │   ├── mmm_retire.py       # 测试退役 / XPASS 核验模块
 │       │   ├── pi_ro_guard.ts      # Pi 前置只读路径 / 联接点 / 工具守卫扩展
 │       │   ├── hooks/              # Git 守卫钩子（mmm-hook / reference-transaction）
-│       │   └── tests/              # 486 条标准库离线回归测试（13 个测试套件）
+│       │   └── tests/              # 495 条标准库离线回归测试（13 个测试套件）
 │       │       ├── test_mmm_block.py
 │       │       ├── test_mmm_orca_and_exec.py
 │       │       ├── test_mmm_p0p1_upgrade.py
@@ -67,7 +67,7 @@ multi-model-mode/
 # 1. 安装到本机 Antigravity 目录（自动先备份旧版到 ~/Backups/，同步创建 ~/.agents/skills/multi-model-mode 目录联接避免漂移，并安装 Git 守卫钩子）
 .\sync.ps1 install
 
-# 2. 运行全量 486 条标准库离线回归测试（自动隔离临时 MMM_ORCA_UI_DIR 与 MMM_TEST_MODE=1，零污染本机 Orca watches）
+# 2. 运行全量 495 条标准库离线回归测试（自动隔离临时 MMM_ORCA_UI_DIR 与 MMM_TEST_MODE=1，零污染本机 Orca watches）
 .\sync.ps1 test
 
 # 3. 本机调优 Skill 或规则后，反向拉回本仓库准备提交（自动做隐私/密钥扫描）
@@ -129,7 +129,7 @@ $env:MMM_COORD_OWNER = "main-coord"
 - **Orca 非对称未读提醒扩容（WS3）**：`_needs_attention()` 与 `OrcaLiveSession.finish()` 在既有盲审 `FAIL` 与越界码 `9` 基础上，新增对正式块 `reason=="quota"` 与独立隔离仲裁硬停（`REJECT`/`STOP`/`BLOCK`/`ESCALATE`）的零额外子进程 `--unread` 提醒（继续严守不发 `--read` 与歧义工作树保护）。
 - **Orca-First 精简协议与规则瘦身（WS4）**：以 Orca Antigravity Chat 为唯一主控驾驶舱，将 `SKILL.md` 控制在 `<=135` 行、`rules/machine-safety.md` 控制在 `<=22` 行（当前 14 行），确立 `Fast Lane` / `Armored Normal` / `Armored High` 三档路由、上下文压缩后先跑 `status` 习惯，以及 Fast Lane 高频 Orca 实战套路（孤岛 `--worktree new-child` 多模型赛马、`--keep-open` + `--interrupt` 纠偏、浏览器 Design Mode + `tab annotations` 定向改 UI、常规审修 1～3 轮请人拍板、Handoff 移交 + Checkpoints 回退与废弃 worktree 清理）；同步更新 `references/commands.md` 与 `agents/openai.yaml`。
 - **原生 Codex OAuth 零复制直连、只读盲审与 Orca 账号额度视图**：支持脱离 Cockpit 代理直接复用 Orca 原生 Codex OAuth（直指原 `CODEX_HOME` + `-c` 传参，绝不复制 `auth.json` 避免一次性 refresh token 互踢；日志自动脱敏 JWT/refresh_token）；当本机 `pi` 仅留 Grok 时，GPT `reviewer`/`arbitrator` 自动在脱敏只读快照上跑原生 `codex exec --sandbox read-only`（如实记录 `isolation_level="codex_ro_sandbox"` 并被 `review-pass` 与高风险双审/仲裁核验接受）；`mmm_quota.py` 新增 `orca_native_oauth` / `codex_native_oauth` 原生账号展示；修复 Windows 旧版 Desktop 符号联接路径下的 npm 原生 `codex.exe` 自动回落。
-- **「Orca 管写活，`mmm-block` 管验货」分工与防漏传归属加固**：写活层（探索、赛马、先红写测、业务实现）统一优先派 **Orca 原生 worker**（`--environment local --agent antigravity --model claude-sonnet-5-5` / `--agent codex`）进 `mmm-block new` 建好的 worktree 干活（实时对话可见、支持 `--interrupt` 中途纠偏、吃满 Orca 5 Codex + 3 Antigravity 多账号自动切号）；验货层（`red-check`、`freeze-tests --test-writer-model`、`commit --writer-model|--coordinator-direct`、`gate`、脱敏只读快照盲审 `reviewer`/仲裁、`review-pass`、`finish`）与 Grok 调研一律死守 `mmm-block`，在 `risk=high` 无 `mmm-block run` 写测/写码记录时强制要求显式传 `--test-writer-model`（含 `amend-tests` 修测重冻）与 `--writer-model` / `--coordinator-direct`（彻底封堵静默兜底导致的写审同家漏洞，`risk=normal` 漏传打印醒目 `[告警]`）；`sync.ps1` / `sync.sh` 安装时自动将 `~/.agents/skills/multi-model-mode` 联接至 `~/.gemini/config/skills/multi-model-mode` 杜绝双目录漂移；新增 `test_mmm_v28_upgrade.py`（30 条）与 `test_mmm_native_codex_oauth.py`（24 条），全量 **486 条**标准库离线回归测试全绿。
+- **「Orca 管写活，`mmm-block` 管验货」分工与全档位防漏传归属加固**：写活层（探索、赛马、先红写测、业务实现）统一优先派 **Orca 原生 worker**（`--environment local --agent antigravity --model claude-sonnet-5-5` / `--agent codex`）进 `mmm-block new` 建好的 worktree 干活（实时对话可见、支持 `--interrupt` 中途纠偏、吃满 Orca 5 Codex + 3 Antigravity 多账号自动切号）；验货层（`red-check`、`freeze-tests --test-writer-model|--coordinator-direct`、`commit --writer-model|--coordinator-direct`、`gate`、脱敏只读快照盲审 `reviewer`/仲裁、`review-pass`、`finish`）与 Grok 调研一律死守 `mmm-block`，无论 `risk=normal` 或 `risk=high`，无合格 `mmm-block run` 写测/写码记录时一律禁止静默兜底与 `note` 绕过，并新增 `--orca-dispatch <dispatch_id>` 自动调 Orca CLI 反查核验工作树与真实 agent/model（杜绝误标与跨块重放）；`sync.ps1` / `sync.sh` 安装时自动将 `~/.agents/skills/multi-model-mode` 联接至 `~/.gemini/config/skills/multi-model-mode` 杜绝双目录漂移；新增 `test_mmm_v28_upgrade.py`（30 条）与 `test_mmm_native_codex_oauth.py`（33 条），全量 **495 条**标准库离线回归测试全绿（在安装目录直接跑亦自动跳过仅源仓库存在的文档/同步脚本用例实现零失败）。
 
 ### v2.7.0 (2026-12-18)
 - **Gemini 极速轻量档升级（`gemini-helium`，`agy 1.6.0`）**：`models-policy.json` 与 `mmm_v2.DEFAULT_POLICY` 将 `gemini-helium` 提升为 `families.gemini.fast` 与 `routing.swarm_monitor` 第一顺位（`gemini-4-hydrogen` 保留为旧版极速替补，二者均显式排除出 `high_risk_reviewers`），`model_family()` 同步支持 `helium` 缩写与 `gemini-helium-xhigh` 等 effort 后缀规范化。

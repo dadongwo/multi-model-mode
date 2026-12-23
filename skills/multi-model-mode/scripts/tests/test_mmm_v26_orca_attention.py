@@ -740,7 +740,7 @@ class TestMmmBlockOrcaAttentionE2E(OrcaSurfaceMixin, unittest.TestCase):
         self._ok(["note", block, "writer_model=grok-4.7"])
         with open(os.path.join(wt, "README.md"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("change for %s\n" % block)
-        self._ok(["commit", block, "-m", "impl", "--author", AUTHOR])
+        self._ok(["commit", block, "--writer-model", "grok-4.7", "-m", "impl", "--author", AUTHOR])
         sha = _git(wt, "rev-parse", "HEAD")
         self._ok(["gate", block, sha, "--timeout", "120"])
         # From here on the fake Orca knows this worktree (exact match).

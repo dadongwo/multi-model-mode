@@ -118,14 +118,14 @@ $env:MMM_COORD_OWNER = "main-coord"
 # 2) 在隔离副本中验证全部新增/修改的目标测试文件均真实断言跑红，并写入 red-check.json：
 & $MMM red-check <block> -- python -m pytest tests/test_xxx.py
 
-# 3) 核对哈希一致后写入扁平 frozen-tests.json 与 frozen-meta.json（Orca worker 写测后必传 --test-writer-model 归属作者；risk=high 无 run --role test-writer 记录时强制必填，禁止留空绕过异家校验）：
-& $MMM freeze-tests <block> --test-writer-model claude-sonnet-5-5
+# 3) 核对哈希一致后写入扁平 frozen-tests.json 与 frozen-meta.json（无论 normal/high，无 run --role test-writer 记录时均强制显式归属，禁止静默留空：Orca worker 写测必传 --test-writer-model，强烈建议同时附 --orca-dispatch <dispatch_id> 调 Orca CLI 反查工作树与真实 agent/model；协调者亲写互斥传 --coordinator-direct）：
+& $MMM freeze-tests <block> --test-writer-model claude-sonnet-5-5 --orca-dispatch <dispatch_id>
 
 # [块内受控增改测试专用] 审查指出需要补测时，严禁私删冻结文件，走标准修订窗口：
 & $MMM amend-tests <block> --reason "补测并发重入边界用例"
 #   -> 修改/补充测试后，在旧 SHA 隔离快照上验证新测试真实跑红（零污染当前工作树）：
 & $MMM red-check <block> --verify-red-on <old_sha> -- python -m pytest tests/test_xxx.py
-#   -> 重新冻结（自动归档旧映射到 bak/frozen-tests.vN.json 并刷新 frozen_digest，旧版审查自动失效；risk=high 无修测派工记录时同样必传 --test-writer-model）：
+#   -> 重新冻结（自动归档旧映射到 bak/frozen-tests.vN.json 并刷新 frozen_digest，旧版审查自动失效；无修测派工记录时 normal/high 同样必传 --test-writer-model / --orca-dispatch 或 --coordinator-direct）：
 & $MMM freeze-tests <block> --test-writer-model claude-sonnet-5-5
 #   -> 若放弃本次修订：
 & $MMM amend-tests <block> --abort
@@ -147,12 +147,12 @@ $env:MMM_COORD_OWNER = "main-coord"
 #   - risk=normal：Claude 写测 -> Codex (gpt-6.2-sol) 或 Neon 实现 -> 异家盲审；
 #   - risk=high：  Claude 写测 -> Gemini (gemini-4-neon) 实现（不占 GPT/Grok）-> GPT-6.3-Astra + Grok 4.7 四家双审（Grok 熔断时 Astra + Sol 对抗安全双审）。若改由 Codex 写高风险代码，则禁止再派 GPT 盲审！
 # 首次对该仓使用 path:<wt> 前同样须已跑过第 10 节 orca repo add + --external-worktree-visibility show；
-# 写完后务必走 mmm-block commit --writer-model <模型> 验货提交；risk=high 无 run --role writer 记录时强制二选一互斥传 --writer-model 或 --coordinator-direct，绝不静默兜底）：
-# [risk=normal 示例：Orca Codex 写实现]
+# 写完后务必走 mmm-block commit --writer-model <模型> [--orca-dispatch <dispatch_id>] 验货提交；无论 normal/high，无 run --role writer 记录时均强制显式声明或反查核验（协调者亲写互斥传 --coordinator-direct），绝不静默兜底）：
+# [risk=normal 示例：Orca Codex 写实现 + --orca-dispatch 反查核验]
 & $ORCA orchestration worker-start --environment local `
   --spec "按 TASK.md 实现业务代码并跑通测试，严禁修改冻结测试文件" --task-title "<block>-writer" `
   --worktree "path:<块worktree路径>" --agent codex --model gpt-6.2-sol --effort high --keep-open --json
-& $MMM commit <block> --writer-model gpt-6.2-sol -m "<块名>: 实现业务功能" --author "coordinator <coord@local>"
+& $MMM commit <block> --writer-model gpt-6.2-sol --orca-dispatch <dispatch_id> -m "<块名>: 实现业务功能" --author "coordinator <coord@local>"
 # [risk=high 示例：Gemini Neon 写实现（保留 GPT+Grok 双盲审资格）]
 # & $ORCA orchestration worker-start --environment local --spec "按 TASK.md 实现业务代码" --task-title "<block>-writer" --worktree "path:<块worktree路径>" --agent antigravity --model gemini-4-neon --effort high --keep-open --json
 # & $MMM commit <block> --writer-model gemini-4-neon -m "<块名>: 实现高风险功能" --author "coordinator <coord@local>"
@@ -180,11 +180,11 @@ $env:MMM_COORD_OWNER = "main-coord"
 
 ### 6. 提交、门槛、异家盲审登记与一键收尾
 ```powershell
-# 1) 核对 TDD/豁免、未处于 amend-tests 窗口、进度感知熔断预算、测写异家（Orca worker 写码必传 --writer-model；risk=high 无 run --role writer 记录时须显式传 --writer-model 或 --coordinator-direct，禁止静默兜底）、allowed.txt 及全部 test_globs 冻结哈希后提交：
-& $MMM commit <block> --writer-model gpt-6.2-sol `
+# 1) 核对 TDD/豁免、未处于 amend-tests 窗口、进度感知熔断预算、测写异家（无论 normal/high，无 run --role writer 记录时均须显式传 --writer-model / --orca-dispatch 或互斥的 --coordinator-direct，禁止静默兜底）、allowed.txt 及全部 test_globs 冻结哈希后提交：
+& $MMM commit <block> --writer-model gpt-6.2-sol --orca-dispatch <dispatch_id> `
   -m "<块名>: <简明说明>" --author "coordinator <coord@local>"
 
-# [协调者亲手编写并直接提交（risk=high 须显式加 --coordinator-direct 或 --writer-model；若与 test-writer 同家，仅 risk=normal 允许加 --allow-same-family-test --reason）]：
+# [协调者亲手编写并直接提交（normal/high 均须显式加 --coordinator-direct 或 --writer-model；若与 test-writer 同家，仅 risk=normal 允许加 --allow-same-family-test --reason）]：
 & $MMM commit <block> --coordinator-direct `
   -m "<块名>: 协调者直接实现" --author "coordinator <coord@local>"
 & $MMM commit <block> --writer-model claude-sonnet-5-5 `
@@ -292,7 +292,7 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
 & $MMM exec --role reviewer --model gpt-6.3-astra --cwd <目录> --prompt-file ... --out ... --no-orca-ui
 # 仅关闭异常未读红点提醒但保留实时透屏：
 # $env:MMM_ORCA_ATTENTION = "off"
-# Orca CLI 发现优先级：MMM_ORCA_BIN > 经绝对路径单文件原生可执行校验的 ORCA_CLI_COMMAND > PATH > 默认安装路径（工具链适配 Orca 1.4.319+、agy 1.6.2、pi 1.11.0、codex 0.179.0、grok 1.0.116；全量离线回归测试共 486 条）
+# Orca CLI 发现优先级：MMM_ORCA_BIN > 经绝对路径单文件原生可执行校验的 ORCA_CLI_COMMAND > PATH > 默认安装路径（工具链适配 Orca 1.4.319+、agy 1.6.2、pi 1.11.0、codex 0.179.0、grok 1.0.116；全量离线回归测试共 495 条）
 
 # 2) 首次接入仓库（先核对真实路径，经用户确认后再注册或开启外部工作树可见性）：
 & $ORCA repo list --json

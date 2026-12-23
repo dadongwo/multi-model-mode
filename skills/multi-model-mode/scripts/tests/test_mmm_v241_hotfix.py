@@ -1060,7 +1060,7 @@ class TestStatusMergedReminder(_CliCase):
 
         name = self.block()
         (self.wt / "README.md").write_text("repair 1\n", encoding="utf-8")
-        self.sh.require_ok(self.sh.mmm("commit", name, "-m", "repair 1", "--author", AUTHOR, env=self.env))
+        self.sh.require_ok(self.sh.mmm("commit", name, "--coordinator-direct", "-m", "repair 1", "--author", AUTHOR, env=self.env))
         sha = self.sh.git("rev-parse", "HEAD", cwd=self.wt)
         self.sh.require_ok(self.sh.mmm("gate", name, sha, "--timeout", "30", env=self.env))
         self.sh.require_ok(self.run_role("reviewer", GPT_REVIEWER, "pass-review",
@@ -1349,7 +1349,7 @@ class TestV241R1AuditHardening(_CliCase):
         # (b) After merging sha1, advancing block HEAD to unmerged sha2 clears the merged reminder
         name = self.block()
         (self.wt / "README.md").write_text("merge step 1\n", encoding="utf-8")
-        self.sh.require_ok(self.sh.mmm("commit", name, "-m", "step 1", "--author", AUTHOR, env=self.env))
+        self.sh.require_ok(self.sh.mmm("commit", name, "--coordinator-direct", "-m", "step 1", "--author", AUTHOR, env=self.env))
         sha1 = self.sh.git("rev-parse", "HEAD", cwd=self.wt)
         self.sh.require_ok(self.sh.mmm("gate", name, sha1, "--timeout", "30", env=self.env))
         self.sh.require_ok(self.run_role("reviewer", GPT_REVIEWER, "rev-pass-1",
@@ -1361,7 +1361,7 @@ class TestV241R1AuditHardening(_CliCase):
         self.assertRegex(st_merged.stdout, MERGED_RE)
 
         (self.wt / "README.md").write_text("post-merge step 2\n", encoding="utf-8")
-        self.sh.require_ok(self.sh.mmm("commit", name, "-m", "step 2", "--author", AUTHOR, env=self.env))
+        self.sh.require_ok(self.sh.mmm("commit", name, "--coordinator-direct", "-m", "step 2", "--author", AUTHOR, env=self.env))
         st_advanced = self.sh.mmm("status", name, env=self.env)
         self.assertEqual(st_advanced.returncode, 0, st_advanced.stderr)
         self.assertNotRegex(st_advanced.stdout, MERGED_RE, "advanced unmerged HEAD must not be flagged as merged")
@@ -1492,7 +1492,7 @@ class TestV241R1AuditHardening(_CliCase):
     def test_r2_post_merge_main_gate_records_integration_scope(self):
         name = self.block()
         (self.wt / "README.md").write_text("main-scope step\n", encoding="utf-8")
-        self.sh.require_ok(self.sh.mmm("commit", name, "-m", "main-scope step", "--author", AUTHOR, env=self.env))
+        self.sh.require_ok(self.sh.mmm("commit", name, "--coordinator-direct", "-m", "main-scope step", "--author", AUTHOR, env=self.env))
         sha1 = self.sh.git("rev-parse", "HEAD", cwd=self.wt)
         self.sh.require_ok(self.sh.mmm("gate", name, sha1, "--timeout", "30", env=self.env))
         self.sh.require_ok(self.run_role("reviewer", GPT_REVIEWER, "ms-pass", env=dict(self.env, STUB_MODE="pass")))
