@@ -364,3 +364,18 @@ $ORCA = "$env:LOCALAPPDATA\Programs\orca\resources\bin\orca.exe"
    - `claude-opus-5-5`：在具备内核级只读沙箱（macOS Seatbelt）的环境下担任争议拍板仲裁第一顺位；在 Windows / 无 Seatbelt Linux 下因 `agy` 缺乏只读沙箱，严禁充当严格仲裁者，脚本自动排除 `claude`/`gemini` 并择优调度 `gpt-6.3-astra`（本机无 `pi` GPT 渠道时走脱敏快照原生 `codex --sandbox read-only`，配了 `pi` GPT 渠道时走 `pi + pi_ro_guard.ts`）或 `grok-4.7`（`pi + pi_ro_guard.ts` 离线强隔离），额度为 0% 时亦可通过 `MMM_UNAVAILABLE_FAMILIES=claude` 显式排除。
 4. **Grok 4.7 家（通过 `pi --provider grok-pool`，上游 `sub2api`）**
    - `grok-4.7` / `grok-4.6`：**专职实时联网与 X (Twitter) 资料调研**（`mmm-block.cmd exec --role researcher --model grok-4.7`，安全只读加载 `grok-search.ts` 的 `grok_web_search` 与 `grok-x-search.ts` 的 4 个 `grok_x_*` 工具，`search=1` 金丝雀校验，禁写禁 shell），以及 Windows `risk=high` 四家强隔离双盲审时的离线独立第二审（`search=0`，自动剥离全部搜索扩展）。不再负责日常写测杂活。
+
+---
+
+## 五、底层把关机制速查（熔断、防洗白、轮次预算与透屏提醒）
+
+1. **Grok 熔断自愈与高风险替补细则**：
+   - `mmm-block` 仅对块级配对 `spawn`/`exit` 的非重试 Grok 上游 `network`/`quota` 失败累计计数（连续 `2` 次开启 `300s` 冷却，任意 Grok `ok/normal` 立即复位）；缓存与 `events.jsonl` 双轨核验，`grok-circuit.json` 仅为提示缓存，绝不充当免审凭据。
+   - 仅当 `spawn` 时刻从受审计 `events.jsonl` 可重建有效熔断开启证据、且块写手/测试手均无 `gpt` 家族时，允许高风险块启用 `gpt-6.2-sol --review-lens adversarial-security` 替补第二审（准入证据落盘至 `spawn`/`exit`/`review-passes.json`，冷却过期后不作废已准入票据）。
+   - 若既无 Grok 又无法凑齐独立双强隔离审查，严禁降级 `normal`、单审或 `--self-review`，必须硬停汇报。
+2. **同 SHA 防洗白、仲裁裁决与进度感知熔断**：
+   - 同 SHA 一旦出现 `VERDICT: FAIL`，禁止原地重跑洗白，须提交新 SHA 或经强隔离独立 `arbitrator` 明确裁定 `ARBITRATION: OVERTURN` 解锁；`REJECT`/`STOP`/`BLOCK`/`ESCALATE` 永久硬停且不可 `--override-round-cap`。
+   - 常规审修建议 **1～3 轮不收敛即请人拍板**；脚本级阈值：**5 轮软提醒 / 连续 2 轮同点停滞或连挂 2 次 `gate` 交仲裁 / 连续 4 轮不收敛硬停 / 12 轮有效与 18 次裸提交安全硬顶**；瞬态错误（`2`/`4`/`7`/`8`/`10`）均零扣轮。
+3. **Orca 实时透屏与非对称未读提醒细则**：
+   - `MMM_ORCA_UI=auto` 在匹配工作树（`exact` 或 `parent`）时惰性创建脱敏 `MMM Live` 观察窗格；仅 `exact` 匹配发送 `--unread`，`parent` 保持纯只读观察（测试模式 `MMM_TEST_MODE=1` 零污染）。
+   - 仅当正式块出现 **已核验盲审 `FAIL`**、**只读越界/写违规（`boundary_violation` / `reviewer_write_violation`，码 `9`；`test_writer_violation` 同为码 `9` 但不发未读提醒）**、**额度耗尽/限流（`reason=="quota"`）** 或 **独立隔离仲裁硬停（`REJECT`/`STOP`/`BLOCK`/`ESCALATE`）** 时，在既有 `worktree set` 上附带 `--unread`（`MMM_ORCA_ATTENTION=off` 可静音，绝不自动发 `--read`）。
