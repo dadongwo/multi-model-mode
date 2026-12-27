@@ -1,6 +1,6 @@
 interface:
   display_name: "多模型工作模式 (Multi-Model Mode)"
-  short_description: "Orca 写活 + mmm-block 验货：开工先对齐拆块、测写审异家、先红后绿、只读隔离把关"
-  default_prompt: "使用 $multi-model-mode（v2.8.0 Orca-First）遵循「风险优先于规模、Orca 管写活、mmm-block 管验货」先按三档路由判断：Fast Lane 非高风险小事直干；Armored Normal/High 先对齐真问题、方案取舍与拆块边界再动手（防盲目 Vibe Coding，模糊先 /grill-me，High 须等拍板并显式 new --risk high），由 Neon (gemini-4-neon) 统筹与推进常规前端逻辑（轻量盯盘 gemini-helium；新页面/UI 视觉优先 Claude + impeccable/frontend-design）。写测/写码优先派 Orca 原生 worker 绑定块 worktree；冻结、commit 显式归属（模型参数 / --orca-dispatch / --coordinator-direct）、gate、只读盲审（Normal 单家异家盲审；High 由 GPT-6.3-Astra + Grok 4.7 双审，Grok 熔断且历次写测/实现均未用 GPT 时由 gpt-6.2-sol --review-lens adversarial-security 替补）与 finish 死守 mmm-block；严禁裸跑无隔离 pi.cmd；联网/X 调研走 Grok 4.7 exec --role researcher。"
+  short_description: "Orca 按需并行写活 + 产品体验验收 + mmm-block 硬验货：测写审异家、先红后绿、只读隔离把关"
+  default_prompt: "使用 $multi-model-mode（v2.9.0 Orca-First）遵循「风险优先于规模、Orca 按需并行写活、产品体验与代码质检双闭环、mmm-block 硬验货」：Fast Lane 非高风险小事直干；Armored Normal/High 先对齐真问题、方案取舍与拆块边界再动手（模糊先 /grill-me，High 须等拍板并显式 new --risk high）。任务可拆且文件无重叠、接口先定死时按需并行派发多个 Orca worker（不写死并发量，绝不牺牲质量；用户可见层永远单一主创；网站/游戏/视频类开工前锁 5 秒看懂与参考场次表，finish 前必走无剧透独立体验验收；页面/游戏调手感必派带浏览器的 Orca worker；本机环境坑同步 <coordDir>/ENV-NOTES.md）。冻结、commit 显式归属（模型参数 / --orca-dispatch / --coordinator-direct）、gate（并行块自动对照块级建块基线）、只读盲审（Normal Codex 写码默认配 Grok 4.7 盲审；High 由 GPT-6.3-Astra + Grok 4.7 双审，Grok 熔断且无 GPT 写测史时由 gpt-6.2-sol --review-lens adversarial-security 替补）与 finish 死守 mmm-block；严禁裸跑无隔离 pi.cmd；联网/X 调研走 Grok 4.7 exec --role researcher。"
 policy:
   allow_implicit_invocation: true

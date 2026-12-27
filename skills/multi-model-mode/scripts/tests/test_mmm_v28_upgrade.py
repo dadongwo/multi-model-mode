@@ -2035,7 +2035,7 @@ class TestWS4LeanOrcaFirstDocsContract(unittest.TestCase):
         text = _read_text(SKILL_MD_PATH)
         lines = text.splitlines()
         self.assertLessEqual(len(lines), 135, "SKILL.md must be trimmed to <= 135 lines (currently %d)" % len(lines))
-        self.assertIn("v2.8.0", text)
+        self.assertRegex(text, r"v2\.[89]\.\d+")
         self.assertIn("Orca Antigravity Chat", text)
         self.assertRegex(text, r"(?i)Fast\s+Lane|快车道")
         self.assertRegex(text, r"(?i)Armored\s+Normal|标准护甲")
@@ -2057,7 +2057,7 @@ class TestWS4LeanOrcaFirstDocsContract(unittest.TestCase):
             ms_text = _read_text(MACHINE_SAFETY_PATH)
             ms_lines = ms_text.splitlines()
             self.assertLessEqual(len(ms_lines), 22, "rules/machine-safety.md should stay concise (<= 22 lines, got %d)" % len(ms_lines))
-            self.assertIn("v2.8.0", ms_text)
+            self.assertRegex(ms_text, r"v2\.[89]\.\d+")
             self.assertIn("Orca Antigravity Chat", ms_text)
             self.assertIn("gpt-6.2-sol", ms_text)
             self.assertIn("gemini-helium", ms_text)
@@ -2067,7 +2067,7 @@ class TestWS4LeanOrcaFirstDocsContract(unittest.TestCase):
 
         if os.path.isfile(README_MD_PATH):
             readme_txt = _read_text(README_MD_PATH)
-            self.assertIn("v2.8.0", readme_txt)
+            self.assertRegex(readme_txt, r"v2\.[89]\.\d+")
 
 
 # ===========================================================================

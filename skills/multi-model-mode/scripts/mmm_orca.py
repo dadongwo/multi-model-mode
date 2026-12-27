@@ -971,9 +971,12 @@ def _terminal_alive(term):
         return False
     if term.get("alive") is False:
         return False
-    st = str(term.get("status") or "").strip().lower()
-    if st in ("exited", "closed", "dead", "terminated"):
+    if term.get("exitCode") is not None or term.get("exit_code") is not None:
         return False
+    for key in ("status", "state"):
+        st = str(term.get(key) or "").strip().lower()
+        if st in ("exited", "closed", "dead", "terminated"):
+            return False
     return True
 
 

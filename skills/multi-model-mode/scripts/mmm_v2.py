@@ -171,6 +171,21 @@ CODEX_DEFAULT_GATEWAY = {
 MIN_CODEX_VERSION_BY_MODEL = {
     "gpt-6.3-astra": (0, 177, 0),
 }
+CODEX_CLI_NATIVE_FLAGS_MIN = (0, 180, 0)
+VALID_EFFORT_LEVELS = frozenset({"off", "none", "minimal", "low", "medium", "high", "xhigh", "max"})
+
+
+def validate_effort_level(effort):
+    """Validate and normalize reasoning/thinking effort against the strict allowlist."""
+    if not isinstance(effort, str):
+        raise ValueError("Invalid effort value: %r" % (effort,))
+    norm = effort.strip().lower()
+    if norm not in VALID_EFFORT_LEVELS:
+        raise ValueError(
+            "Unsupported effort level %r (allowed: %s)"
+            % (effort, ", ".join(sorted(VALID_EFFORT_LEVELS)))
+        )
+    return norm
 _RFC1918_NETS = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -1311,6 +1326,54 @@ def probe_codex_cli_version(codex_bin, timeout=5.0, env=None):
     return res
 
 
+def build_codex_exec_cmd(
+    codex_bin,
+    work_root,
+    last_msg_path,
+    wire_model,
+    sandbox,
+    effort,
+    is_native_oauth=False,
+    read_only=False,
+    codex_version=None,
+):
+    """Build `codex exec` argv (without seatbelt prefix), applying Codex >=0.180.0
+    native flags (`--effort`, and for read-only roles `--web-search disabled`,
+    `--no-read-memories`, `--no-subagents`) when verified on >=0.180.0 while falling
+    back to `-c model_reasoning_effort=...` on older Codex CLIs.
+    Never emits `--trust`, `--approve-for-me`, or `danger-full-access`.
+    """
+    sbx_val = "read-only" if read_only else str(sandbox or "workspace-write")
+    if sbx_val not in CODEX_ALLOWED_SANDBOXES:
+        raise ValueError("Unsupported Codex sandbox: %r" % (sbx_val,))
+    eff_str = validate_effort_level(effort if effort is not None else "high")
+    use_v0180 = (
+        isinstance(codex_version, tuple)
+        and len(codex_version) == 3
+        and all(type(x) is int and x >= 0 for x in codex_version)
+        and codex_version >= CODEX_CLI_NATIVE_FLAGS_MIN
+    )
+    cmd = [
+        codex_bin, "exec",
+        "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
+        "--sandbox", sbx_val,
+        "--json",
+        "-C", work_root,
+        "-o", last_msg_path,
+        "-m", wire_model,
+    ]
+    if is_native_oauth:
+        cmd.extend(['-c', 'approval_policy="never"', '-c', 'windows.sandbox="unelevated"'])
+    if use_v0180:
+        cmd.extend(["--effort", eff_str])
+        if read_only:
+            cmd.extend(["--web-search", "disabled", "--no-read-memories", "--no-subagents"])
+    else:
+        cmd.extend(["-c", "model_reasoning_effort=%s" % json.dumps(eff_str)])
+    cmd.append("-")
+    return cmd
+
+
 def _toml_str(val):
     return json.dumps(str(val), ensure_ascii=False)
 
@@ -1528,6 +1591,14 @@ def resolve_codex_dispatch_credentials(policy, env=None, auth_json_path=None, co
     return True, key, key_src, gw_cfg, None
 
 
+CODEX_RO_ACL_ERR_RE = re.compile(
+    r"(?i)(?:windows\s+sandbox|unelevated|sandbox[\s\S]{0,60}read[- ]?only)[\s\S]{0,200}"
+    r"(?:access\s+is\s+denied|os\s+error\s+5\b|\[winerror\s+5\]|permission\s+denied|\bacl\b)"
+    r"|(?:access\s+is\s+denied|os\s+error\s+5\b|\[winerror\s+5\])[\s\S]{0,200}"
+    r"(?:windows\s+sandbox|unelevated|snapshot)"
+)
+
+
 def classify_error_text(text):
     """Return (reason, subtype, exit_code) or (None, None, 0)."""
     if not text:
@@ -1540,6 +1611,8 @@ def classify_error_text(text):
         return "quota", "rate_limit", 4
     if AUTH_ERR_RE.search(text):
         return "auth", "invalid_api_key", 7
+    if CODEX_RO_ACL_ERR_RE.search(text):
+        return "config_error", "codex_ro_acl_denied", 2
     if NETWORK_ERR_RE.search(text):
         return "network", "connection", 8
     if TRANSIENT_UPSTREAM_RE.search(text):
@@ -2968,10 +3041,11 @@ def export_readonly_snapshot(wt, sha, dst_dir, prot_re=None, prot_dirs=None):
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 with open(target, "wb") as out_f:
                     out_f.write(data)
-                try:
-                    os.chmod(target, stat.S_IREAD)
-                except OSError:
-                    pass
+                if os.name != "nt":
+                    try:
+                        os.chmod(target, stat.S_IREAD)
+                    except OSError:
+                        pass
                 extracted.append(rel)
             feeder.join(timeout=10)
             if writer_err:

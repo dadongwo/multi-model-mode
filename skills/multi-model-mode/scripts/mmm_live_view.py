@@ -144,6 +144,13 @@ def _pid_alive(pid, expected_create_time=None):
         return False
 
 
+def _safe_float(val, default):
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def _fmt_ts(ts):
     try:
         return time.strftime("%H:%M:%S", time.localtime(float(ts)))
@@ -271,7 +278,8 @@ class DashboardState:
         rid = _clean(obj.get("run_id"), 64)
         if not rid:
             return
-        ts = obj.get("ts") or obj.get("started_at") or time.time()
+        now_fallback = time.time()
+        ts = _safe_float(obj.get("ts") or obj.get("started_at"), now_fallback)
         run = self.runs.get(rid)
         if run is None:
             run = {
@@ -285,8 +293,8 @@ class DashboardState:
                 "isolation_requested": _clean(obj.get("isolation_requested"), 40) or "",
                 "parent_pid": obj.get("parent_pid"),
                 "parent_create_time": obj.get("parent_create_time"),
-                "started_at": float(obj.get("started_at") or ts),
-                "last_event_ts": float(ts),
+                "started_at": _safe_float(obj.get("started_at"), ts),
+                "last_event_ts": ts,
                 "state": "running",
                 "tool_count": 0,
                 "thinking_chars": 0,
@@ -303,14 +311,14 @@ class DashboardState:
             self.runs[rid] = run
             self.order.append(rid)
 
-        run["last_event_ts"] = float(ts)
+        run["last_event_ts"] = ts
         for k in ("role", "model", "source", "block", "title", "note", "isolation_requested"):
             if obj.get(k):
                 run[k] = _clean(obj.get(k), 80)
 
         if ev == "start":
             run["state"] = "running"
-            run["started_at"] = float(obj.get("started_at") or ts)
+            run["started_at"] = _safe_float(obj.get("started_at"), ts)
             if obj.get("parent_pid") is not None:
                 run["parent_pid"] = obj.get("parent_pid")
             if obj.get("parent_create_time") is not None:
@@ -451,6 +459,8 @@ def main(argv=None):
     parser.add_argument("--watch-key", required=True)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--poll-ms", type=int, default=500)
+    parser.add_argument("--idle-exit", type=int, default=180,
+                        help="全部任务结束后连续空闲超过该秒数自动退出（默认 180 秒；设为 0 禁用自动退出）")
     args = parser.parse_args(argv)
 
     wk = str(args.watch_key or "")
@@ -463,7 +473,8 @@ def main(argv=None):
         sys.stderr.write("mmm_live_view: invalid MMM_ORCA_UI_DIR\n")
         return 2
 
-    events_path = os.path.join(ui_root, "watches", wk, "events.jsonl")
+    watch_dir = os.path.join(ui_root, "watches", wk)
+    events_path = os.path.join(watch_dir, "events.jsonl")
     reader = EventStreamReader(events_path)
     state = DashboardState(wk)
 
@@ -475,20 +486,50 @@ def main(argv=None):
         return 0
 
     poll_sec = max(0.2, min(5.0, float(args.poll_ms) / 1000.0))
+    idle_exit_sec = max(0, int(args.idle_exit))
     use_color = bool(sys.stdout.isatty())
     last_render = 0.0
+    last_active_mono = time.monotonic()
+    saw_watch_dir = os.path.isdir(watch_dir)
     try:
         while True:
+            dir_exists = os.path.isdir(watch_dir)
+            if dir_exists:
+                saw_watch_dir = True
+            elif saw_watch_dir:
+                state.refresh_liveness()
+                if use_color:
+                    sys.stdout.write("\x1b[2J\x1b[H")
+                sys.stdout.write(state.render(color=use_color, has_incomplete_tail=reader.has_incomplete_tail))
+                sys.stdout.flush()
+                return 0
+
+            prev_off = reader.offset
             evs = reader.drain_all(max_bytes=1048576)
+            bytes_grew = (reader.offset != prev_off)
             for ev in evs:
                 state.apply(ev)
+            state.refresh_liveness()
             now_t = time.monotonic()
+            has_running = any(r["state"] == "running" for r in state.runs.values())
+            if evs or bytes_grew or has_running:
+                last_active_mono = now_t
+
             if evs or (now_t - last_render) >= 2.0:
                 last_render = now_t
                 if use_color:
                     sys.stdout.write("\x1b[2J\x1b[H")
                 sys.stdout.write(state.render(color=use_color, has_incomplete_tail=reader.has_incomplete_tail))
                 sys.stdout.flush()
+
+            if idle_exit_sec > 0 and not has_running:
+                idle_elapsed = now_t - last_active_mono
+                limit = idle_exit_sec if state.runs else max(idle_exit_sec, 300)
+                if idle_elapsed >= limit:
+                    if last_render == 0.0:
+                        sys.stdout.write(state.render(color=use_color, has_incomplete_tail=reader.has_incomplete_tail))
+                        sys.stdout.flush()
+                    return 0
             time.sleep(poll_sec)
     except KeyboardInterrupt:
         return 0

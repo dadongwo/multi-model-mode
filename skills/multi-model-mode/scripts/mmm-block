@@ -477,6 +477,19 @@ def _check_codex_cli_version_for_run(codex_bin, model, wire_model, env=None):
     return True, None
 
 
+def _probe_codex_version_for_flags(codex_bin, model, wire_model, read_only=False, env=None):
+    """Return cached/probed Codex CLI version tuple for selecting >=0.180.0 native flags.
+    Only probes validated binaries when the model already requires version checking or
+    when running a read-only reviewer/arbitrator (avoiding extra probes on legacy writer stubs).
+    """
+    env_src = os.environ if env is None else env
+    min_ver = v2_mod.min_codex_version_for_model(MODELS_POLICY, model, wire_model=wire_model)
+    if min_ver is None and not read_only:
+        return None
+    _raw_ver, ver = v2_mod.probe_codex_cli_version(codex_bin, env=env_src)
+    return ver
+
+
 def _pi_provider_base_url(provider_name, env=None):
     pi_dir = _pi_agent_config_dir(env=env)
     if not provider_name or not pi_dir:
@@ -1450,13 +1463,69 @@ def event(*_ev_pos, **kw):
     rec.setdefault("schema_version", v2_mod.SCHEMA_VERSION)
     p = os.path.join(coord(), "events.jsonl")
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "a", encoding="utf-8", newline="\n") as f:
-        _flock(f, LOCK_EX)
+    if os.path.islink(p):
+        die("拒绝写入符号链接审计日志：%s" % p)
+    oflags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(p, oflags, 0o600)
+    except OSError as exc:
+        die("无法安全打开审计日志 %s：%s" % (p, exc))
+    locked = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            die("审计日志 %s 不是普通文件（拒绝写入）" % p)
+        _flock(fd, LOCK_EX)
+        locked = True
+        sz = os.fstat(fd).st_size
+        if sz > 0:
+            os.lseek(fd, sz - 1, os.SEEK_SET)
+            last_b = os.read(fd, 1)
+            if last_b != b"\n":
+                die("拒绝向末尾缺少换行符（LF，疑似断电截断）的审计日志 %s 追加记录（当前大小=%d 字节）；请先将日志完整备份到 bak/ 后核查修复。" % (p, sz))
+        os.lseek(fd, 0, os.SEEK_END)
+        _write_all_fd(fd, (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        if locked:
+            try:
+                _flock(fd, LOCK_UN)
+            except OSError:
+                pass
         try:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            f.flush()
-        finally:
-            _flock(f, LOCK_UN)
+            os.close(fd)
+        except OSError:
+            pass
+
+def _append_state_line(sf_path, lines):
+    """Durably append one or more lines to a regular (non-symlink) block .state file with LOCK_EX + fsync."""
+    if os.path.islink(sf_path):
+        raise OSError(errno.ELOOP, "refusing symlink state file", sf_path)
+    items = [lines] if isinstance(lines, str) else list(lines)
+    if not items:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(sf_path)), exist_ok=True)
+    payload = "".join(item if item.endswith("\n") else (item + "\n") for item in items).encode("utf-8")
+    oflags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW | getattr(os, "O_BINARY", 0)
+    fd = os.open(sf_path, oflags, 0o600)
+    locked = False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "refusing non-regular state file", sf_path)
+        _flock(fd, LOCK_EX)
+        locked = True
+        _write_all_fd(fd, payload)
+        os.fsync(fd)
+    finally:
+        if locked:
+            try:
+                _flock(fd, LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 def state_file(b): return os.path.join(state_dir(), b + ".state")
 def block_dir(b):
@@ -1521,26 +1590,63 @@ def _parse_security_state_line(sf_path, line):
     return None, None, _sanitize_single_line(line)
 
 def _read_audit_events():
-    """严格读取并校验 events.jsonl：拒绝符号链接、非 UTF-8、截断/损坏 JSON 行或缺少必要标识的对象（Fail-Closed）。"""
+    """严格读取并校验 events.jsonl：持共享读锁、拒绝符号链接/非 UTF-8/NUL 空字节/截断 JSON 行（Fail-Closed，绝不自动篡改）。"""
     ev = os.path.join(coord(), "events.jsonl")
     if not os.path.lexists(ev):
         return []
     if os.path.islink(ev) or not os.path.isfile(ev):
         die("审计日志 %s 不是普通文件（拒绝在审计日志异常时放行）" % ev)
     try:
-        with open(ev, encoding="utf-8", errors="strict", newline="\n") as ef:
-            raw_lines = ef.read().split("\n")
-    except (OSError, UnicodeDecodeError) as e:
-        die("读取审计日志 %s 失败或 UTF-8 编码损坏（拒绝降级放行）：%s" % (ev, e))
+        with open(ev, "rb") as ef:
+            _flock(ef, LOCK_SH)
+            try:
+                raw_bytes = ef.read()
+            finally:
+                _flock(ef, LOCK_UN)
+    except OSError as e:
+        die("读取审计日志 %s 失败（拒绝降级放行）：%s" % (ev, e))
+    raw_lines_b = raw_bytes.split(b"\n")
+    last_nonempty_lineno = 0
+    for idx_ln, rlb in enumerate(raw_lines_b, 1):
+        if rlb.strip(b"\r"):
+            last_nonempty_lineno = idx_ln
     rows = []
-    for lineno, raw_line in enumerate(raw_lines, 1):
-        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
-        if not line:
+    byte_off = 0
+    last_good = None
+    for lineno, raw_line_b in enumerate(raw_lines_b, 1):
+        line_off = byte_off
+        byte_off += len(raw_line_b) + 1
+        line_b = raw_line_b[:-1] if raw_line_b.endswith(b"\r") else raw_line_b
+        if not line_b:
             continue
+        nul_cnt = line_b.count(b"\x00")
+        is_trailing = (lineno == last_nonempty_lineno)
+        last_good_desc = (
+            "第 %d 行（event=%s, block=%s）" % (last_good[0], last_good[1], last_good[2] or "-")
+            if last_good else "无"
+        )
+        if nul_cnt > 0:
+            nul_off = line_off + line_b.find(b"\x00")
+            pos_tag = "尾部疑似断电损坏" if is_trailing else "中间行存在 NUL 空字节损坏"
+            hint = (
+                "恢复指引：请先将 %s 完整备份到 bak/（严禁直接删除），确认仅尾行损坏后再手动移除损坏尾行并重跑 status（绝不修改中间历史行）。" % ev
+                if is_trailing else
+                "恢复指引：请先将 %s 完整备份到 bak/，人工核查中间历史行损坏原因后处理。" % ev
+            )
+            die("审计日志 %s 第 %d 行检测到 %s（NUL 空字节数=%d，首个 NUL 字节偏移=%d，行首偏移=%d，最后一条完整记录=%s；拒绝自动篡改与降级放行）。%s" % (
+                ev, lineno, pos_tag, nul_cnt, nul_off, line_off, last_good_desc, hint))
+        try:
+            line = line_b.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as e:
+            hint = (" 恢复指引：尾部疑似断电截断，请先备份至 bak/ 后人工核查再重跑 status。" if is_trailing else "")
+            die("读取审计日志 %s 第 %d 行（字节偏移=%d，最后一条完整记录=%s）UTF-8 编码损坏（拒绝降级放行）：%s%s" % (
+                ev, lineno, line_off, last_good_desc, e, hint))
         try:
             row = json.loads(line)
         except ValueError as e:
-            die("审计日志 %s 第 %d 行 JSON 损坏或被截断（拒绝降级放行）：%s (%s)" % (ev, lineno, repr(line[:160]), e))
+            hint = (" 恢复指引：尾部疑似断电截断，请先将 %s 备份到 bak/，确认仅尾行残缺后再移除尾行并重跑 status（绝不改中间行）。" % ev if is_trailing else "")
+            die("审计日志 %s 第 %d 行（字节偏移=%d，最后一条完整记录=%s）JSON 损坏或被截断（拒绝降级放行）：%s (%s)%s" % (
+                ev, lineno, line_off, last_good_desc, repr(line[:160]), e, hint))
         if (not isinstance(row, dict) or not isinstance(row.get("event"), str)
                 or not row["event"] or _has_ctl_char(row["event"])
                 or any(ch.isspace() for ch in row["event"])):
@@ -1551,7 +1657,15 @@ def _read_audit_events():
             if not _is_valid_block_name(blk):
                 if not (ev_kind in ("gate", "release_xpass_gate", "retire_gate") and blk == "integration"):
                     die("审计日志 %s 第 %d 行事件 %s 的 block 标识缺失或不符合块名规范（拒绝跳过损坏记录）：%s" % (ev, lineno, ev_kind, repr(blk)))
+        last_good = (lineno, ev_kind, row.get("block"))
         rows.append((ev, lineno, row))
+    if raw_bytes and not raw_bytes.endswith(b"\n"):
+        last_good_desc = (
+            "第 %d 行（event=%s, block=%s）" % (last_good[0], last_good[1], last_good[2] or "-")
+            if last_good else "无"
+        )
+        die("审计日志 %s 末尾缺少换行符（LF），疑似断电截断（总字节=%d，最后一条记录=%s；拒绝放行或继续追加以免两行拼接损坏）。恢复指引：请先将 %s 备份到 bak/ 后核查尾行完整性再补换行或修复。" % (
+            ev, len(raw_bytes), last_good_desc, ev))
     return rows
 
 def _validate_event_model_field(ev, lineno, b, label, raw_val):
@@ -2110,6 +2224,19 @@ def _is_block_merged_unfinished(b, rows):
             return True, head_sha
     return False, head_sha
 
+def _surface_env_notes():
+    """Fail-open: if <coordDir>/ENV-NOTES.md exists as a non-empty regular file, print a 1-line reminder."""
+    try:
+        p = os.path.join(coord(), "ENV-NOTES.md")
+        if not os.path.lexists(p) or os.path.islink(p) or not os.path.isfile(p):
+            return
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            entries = [ln.strip() for ln in fh if ln.strip() and not ln.strip().startswith("#")]
+        if entries:
+            print("环境避坑记录：%s（共 %d 条，派工前请先看）" % (p, len(entries)))
+    except OSError:
+        pass
+
 def cmd_status(a):
     if any(x in ("-h", "--help") for x in a):
         print("用法：mmm-block status [--reap-orphans] [块名]")
@@ -2152,12 +2279,13 @@ def cmd_status(a):
         if _has_recovery_barrier():
             print("恢复屏障：检测到未闭环的 finish 事务恢复屏障（%s），请由协调者执行写命令或 finish 触发一致性恢复（status 保持严格只读）。" % _finish_txn_dir())
         if not target_block:
+            rows = _read_audit_events()
             print("协调者锁：%s" % owner_str)
+            _surface_env_notes()
             d = state_dir()
             if not os.path.isdir(d):
                 print("活动块：（无）")
                 return
-            rows = _read_audit_events()
             active = []
             others = 0
             for f in sorted(os.listdir(d)):
@@ -2209,6 +2337,7 @@ def cmd_status(a):
             print("仲裁硬停：块 %s 已被独立仲裁裁定硬停（%s），禁止继续写入/提交/合入（需重新设计或向用户汇报）！" % (
                 b, bud.get("arbitration_hard_stop_decision") or "STOP"))
         print("协调者锁：%s" % owner_str)
+        _surface_env_notes()
         print("分支：%s | HEAD：%s" % (", ".join(brs) or "（未绑定）", head_sha[:12] if head_sha else "（无）"))
         print("轮次与提交：有效修复轮 %d/%d（软提醒 %d） | 裸提交 %d/%d | 同点停滞=%d/%d | 不收敛连败=%d/%d | 累计审查FAIL=%d | 连续gate失败=%d/%d" % (
             bud["effective_rounds"], bud["effective_limit"], bud["soft_warn_rounds"],
@@ -2393,6 +2522,146 @@ def _precheck_new(a):
         die("new 参数 --wt-root 非法：%s" % repr(o.wt_root))
     return o
 
+def _snapshot_block_baseline(b):
+    """Snapshot current global baseline.json & baseline-ids.txt into block_dir(b) at block creation.
+
+    Fail-closed on symlinks, missing paired baseline-ids.txt when backend tests exist, or I/O failure;
+    returns audited SHA-256 metadata to be persisted in the `new` event.
+    """
+    bd = block_dir(b)
+    bl_src = os.path.join(coord(), "baseline.json")
+    ids_src = os.path.join(coord(), "baseline-ids.txt")
+    if os.path.islink(bl_src):
+        die("拒绝创建块基线快照：全局 baseline.json 是符号链接（%s）" % bl_src)
+    if os.path.islink(ids_src):
+        die("拒绝创建块基线快照：全局 baseline-ids.txt 是符号链接（%s）" % ids_src)
+    meta = {}
+    if os.path.lexists(bl_src):
+        if not os.path.isfile(bl_src):
+            die("拒绝创建块基线快照：全局 baseline.json 不是普通文件（%s）" % bl_src)
+        raw_bl = open(bl_src, "rb").read()
+        try:
+            bl_parsed = json.loads(raw_bl.decode("utf-8"))
+            if not isinstance(bl_parsed, dict):
+                raise ValueError("baseline.json is not a JSON object")
+        except Exception as exc:
+            die("拒绝创建块基线快照：全局 baseline.json 损坏（%s）" % exc)
+        uses_custom_gate = bool(project_cfg().get("gate_commands"))
+        has_be_bl = (not uses_custom_gate) and ((bl_parsed.get("collected") or 0) > 0)
+        exp_pair_sha = bl_parsed.get("ids_sha256")
+        if (has_be_bl or exp_pair_sha is not None) and not os.path.lexists(ids_src):
+            die("拒绝创建块基线快照：全局 baseline.json 需要配套 baseline-ids.txt（collected=%s, ids_sha256=%s），但文件缺失：%s" % (
+                bl_parsed.get("collected"), str(exp_pair_sha)[:16] if exp_pair_sha else "-", ids_src))
+        raw_ids = None
+        actual_ids_sha = None
+        if os.path.lexists(ids_src):
+            if not os.path.isfile(ids_src):
+                die("拒绝创建块基线快照：全局 baseline-ids.txt 不是普通文件（%s）" % ids_src)
+            raw_ids = open(ids_src, "rb").read()
+            actual_ids_sha = hashlib.sha256(raw_ids).hexdigest()
+            if exp_pair_sha is not None and (not isinstance(exp_pair_sha, str) or actual_ids_sha != exp_pair_sha):
+                die("拒绝创建块基线快照：全局 baseline.json (ids_sha256=%s) 与 baseline-ids.txt (实际=%s) 配对摘要不匹配（疑似基线发布中断或撕裂），请重跑 baseline-init！" % (
+                    str(exp_pair_sha)[:16], actual_ids_sha[:16]))
+            if exp_pair_sha is None and not uses_custom_gate:
+                parsed_cnt = len({ln for ln in raw_ids.decode("utf-8", errors="strict").splitlines() if ln})
+                if parsed_cnt != int(bl_parsed.get("collected") or 0):
+                    die("拒绝创建块基线快照：旧版全局 baseline.json collected=%s 与 baseline-ids.txt 条数=%d 不一致，请重跑 baseline-init！" % (
+                        bl_parsed.get("collected"), parsed_cnt))
+        _atomic_write_no_symlink(os.path.join(bd, "base-baseline.json"), raw_bl)
+        meta["base_baseline_sha256"] = hashlib.sha256(raw_bl).hexdigest()
+        if isinstance(bl_parsed.get("sha"), str) and bl_parsed["sha"]:
+            meta["base_baseline_git_sha"] = bl_parsed["sha"]
+        if raw_ids is not None:
+            _atomic_write_no_symlink(os.path.join(bd, "base-baseline-ids.txt"), raw_ids)
+            meta["base_baseline_ids_sha256"] = actual_ids_sha
+    return meta
+
+def _baseline_for_gate(b, gate_scope):
+    """Return (baseline_dict, verified_base_ids_set_or_None) appropriate for gate_scope:
+    - block-scope gates cryptographically verify base-baseline.json and base-baseline-ids.txt against
+      SHA-256 digests recorded in `events.jsonl` `new` event AND verify internal baseline.json `ids_sha256`
+      pairing, parsing base_ids directly from the verified in-memory bytes (zero TOCTOU, zero torn pair);
+    - integration/baseline gates verify global baseline.json `ids_sha256` pairing and read in-memory.
+    """
+    global_ids_p = os.path.join(coord(), "baseline-ids.txt")
+    uses_custom_gate = bool(project_cfg().get("gate_commands"))
+    if gate_scope == "block" and b != "integration":
+        bd = block_dir(b)
+        blk_bl_p = os.path.join(bd, "base-baseline.json")
+        blk_ids_p = os.path.join(bd, "base-baseline-ids.txt")
+        if os.path.islink(blk_bl_p):
+            die("拒绝使用块 %s 基线快照：base-baseline.json 是符号链接（%s）" % (b, blk_bl_p))
+        if os.path.islink(blk_ids_p):
+            die("拒绝使用块 %s 基线快照：base-baseline-ids.txt 是符号链接（%s）" % (b, blk_ids_p))
+        new_row = None
+        for _ev, _ln, row in reversed(_read_audit_events()):
+            if row.get("block") == b and row.get("event") == "new":
+                new_row = row
+                break
+        exp_bl_sha = new_row.get("base_baseline_sha256") if isinstance(new_row, dict) else None
+        exp_ids_sha = new_row.get("base_baseline_ids_sha256") if isinstance(new_row, dict) else None
+        if exp_bl_sha:
+            if not os.path.isfile(blk_bl_p):
+                die("拒绝执行块 %s 门禁：受审计的块级基线快照 base-baseline.json 缺失（%s）" % (b, blk_bl_p))
+            raw_bl = open(blk_bl_p, "rb").read()
+            actual_bl_sha = hashlib.sha256(raw_bl).hexdigest()
+            if actual_bl_sha != exp_bl_sha:
+                die("拒绝执行块 %s 门禁：base-baseline.json SHA256 与建块审计记录不符（疑似篡改：实际=%s 期望=%s）" % (
+                    b, actual_bl_sha[:16], str(exp_bl_sha)[:16]))
+            try:
+                bl_obj = json.loads(raw_bl.decode("utf-8"))
+                if not isinstance(bl_obj, dict):
+                    raise ValueError("not an object")
+            except Exception as exc:
+                die("拒绝执行块 %s 门禁：base-baseline.json 损坏（%s）" % (b, exc))
+            pair_sha = bl_obj.get("ids_sha256")
+            if exp_ids_sha:
+                if not os.path.isfile(blk_ids_p):
+                    die("拒绝执行块 %s 门禁：受审计的块级基线清单 base-baseline-ids.txt 缺失（禁止回退混用全局基线）：%s" % (b, blk_ids_p))
+                raw_ids = open(blk_ids_p, "rb").read()
+                actual_ids_sha = hashlib.sha256(raw_ids).hexdigest()
+                if actual_ids_sha != exp_ids_sha:
+                    die("拒绝执行块 %s 门禁：base-baseline-ids.txt SHA256 与建块审计记录不符（疑似篡改：实际=%s 期望=%s）" % (
+                        b, actual_ids_sha[:16], str(exp_ids_sha)[:16]))
+                if pair_sha is not None and (not isinstance(pair_sha, str) or actual_ids_sha != pair_sha):
+                    die("拒绝执行块 %s 门禁：块级 base-baseline.json 与 base-baseline-ids.txt 配对摘要不符（疑似撕裂基线）" % b)
+                parsed_ids = {ln for ln in raw_ids.decode("utf-8", errors="strict").splitlines() if ln}
+                if pair_sha is None and not uses_custom_gate and len(parsed_ids) != int(bl_obj.get("collected") or 0):
+                    die("拒绝执行块 %s 门禁：旧版块级基线 collected=%s 与 base-baseline-ids.txt 条数=%d 不一致" % (
+                        b, bl_obj.get("collected"), len(parsed_ids)))
+                return bl_obj, parsed_ids
+            if pair_sha is not None:
+                die("拒绝执行块 %s 门禁：块级基线声明了 ids_sha256 但建块事件缺少 base_baseline_ids_sha256（禁止混用全局基线 IDs）" % b)
+            if os.path.lexists(blk_ids_p):
+                die("拒绝执行块 %s 门禁：发现未登记的孤立 base-baseline-ids.txt（%s）" % (b, blk_ids_p))
+            if uses_custom_gate:
+                return bl_obj, None
+            if (bl_obj.get("collected") or 0) > 0:
+                die("拒绝执行块 %s 门禁：块级基线声明含后端测试但建块事件缺少 base_baseline_ids_sha256（禁止混用全局基线 IDs）" % b)
+            return bl_obj, set()
+        # Legacy block (created before v2.9.0 without audited base_baseline_sha256): refuse unexpected untracked snapshot files!
+        if os.path.lexists(blk_bl_p) or os.path.lexists(blk_ids_p):
+            die("拒绝执行块 %s 门禁：发现未经 new 事件登记的块级基线快照文件（拒绝信任未签名快照）" % b)
+    bl_global = baseline()
+    pair_g = bl_global.get("ids_sha256")
+    if os.path.islink(global_ids_p):
+        die("拒绝执行门禁：全局 baseline-ids.txt 是符号链接（%s）" % global_ids_p)
+    if os.path.isfile(global_ids_p):
+        raw_g_ids = open(global_ids_p, "rb").read()
+        actual_g_sha = hashlib.sha256(raw_g_ids).hexdigest()
+        if pair_g is not None and (not isinstance(pair_g, str) or actual_g_sha != pair_g):
+            die("拒绝执行门禁：全局 baseline.json (ids_sha256=%s) 与 baseline-ids.txt (实际=%s) 配对摘要不匹配（疑似基线发布中断或损坏），请重跑 baseline-init！" % (
+                str(pair_g)[:16], actual_g_sha[:16]))
+        g_ids = {ln for ln in raw_g_ids.decode("utf-8", errors="strict").splitlines() if ln}
+        if pair_g is None and not uses_custom_gate and len(g_ids) != int(bl_global.get("collected") or 0):
+            die("拒绝执行门禁：旧版全局 baseline.json collected=%s 与 baseline-ids.txt 条数=%d 不一致，请重跑 baseline-init！" % (
+                bl_global.get("collected"), len(g_ids)))
+    else:
+        if pair_g is not None:
+            die("拒绝执行门禁：全局 baseline.json 绑定了 ids_sha256 但缺少 baseline-ids.txt：%s" % global_ids_p)
+        g_ids = None
+    return bl_global, g_ids
+
 @_with_coord_guard(exclusive=False, help_parser=_parser_new, pre_validate=_precheck_new)
 def cmd_new(a):
     o = _precheck_new(a); need_lock()
@@ -2417,6 +2686,7 @@ def cmd_new(a):
     bd = block_dir(o.block)
     for sub in ("work", "prompts", "checks", "bak"):
         os.makedirs(os.path.join(bd, sub), exist_ok=True)
+    bl_snap_meta = _snapshot_block_baseline(o.block)
     allowed_p = os.path.join(bd, "allowed.txt")
     if not os.path.exists(allowed_p):
         open(allowed_p, "w", encoding="utf-8").write("# 允许修改的文件路径或 glob（每行一条）\n")
@@ -2430,7 +2700,7 @@ def cmd_new(a):
         htpl = os.path.join(os.path.dirname(HERE), "templates", "HANDOFF.template.md")
         if os.path.exists(htpl):
             shutil.copy(htpl, handoff_p)
-    event("new", block=o.block, branch=br, base=o.base, base_sha=base_sha, risk=o.risk, backup=backup_br, worktree=wt, cloned_deps=cloned)
+    event("new", block=o.block, branch=br, base=o.base, base_sha=base_sha, risk=o.risk, backup=backup_br, worktree=wt, cloned_deps=cloned, **bl_snap_meta)
     orca_mod.sync_worktree_lifecycle(wt, comment="[MMM] block %s (risk=%s)" % (o.block, o.risk))
     print("已创建块 %s（risk=%s）：分支=%s 工作树=%s 备份=%s 克隆依赖=%s" % (o.block, o.risk, br, wt, backup_br, cloned))
 
@@ -2831,9 +3101,8 @@ def cmd_red_check(a):
         event("red_check", block=b, ok=False, rc=rc, reason=fail_reason, cmd=cmd, log=log_p, verify_red_on=verify_sha_full)
         die("red-check 未通过：%s！日志：%s" % (fail_reason, log_p))
     rc_rec = {"block": b, "rc": rc, "cmd": cmd, "files": test_hashes, "log": log_p, "verify_red_on": verify_sha_full, "t": now()}
-    _write_no_symlink(os.path.join(bd, "red-check.json"), json.dumps(rc_rec, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-    with open(state_file(b), "a", encoding="utf-8") as f:
-        f.write("red_check: pass rc=%d files=%d cmd=%s log=%s  [%s]\n" % (rc, len(test_hashes), json.dumps(cmd, ensure_ascii=False), log_p, now()))
+    _atomic_write_no_symlink(os.path.join(bd, "red-check.json"), json.dumps(rc_rec, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    _append_state_line(state_file(b), "red_check: pass rc=%d files=%d cmd=%s log=%s  [%s]" % (rc, len(test_hashes), json.dumps(cmd, ensure_ascii=False), log_p, now()))
     event("red_check", block=b, ok=True, rc=rc, files=test_hashes, cmd=cmd, log=log_p, verify_red_on=verify_sha_full)
     print("red-check 通过（%d 个目标测试文件真实跑红，rc=%d%s），日志：%s" % (
         len(test_hashes), rc, ("，verify_red_on=%s" % verify_sha_full[:12]) if verify_sha_full else "", log_p))
@@ -2985,9 +3254,8 @@ def cmd_no_tdd(a):
         die("高风险块（risk=high）严禁豁免先红后绿 TDD（即使传 --approved-direction 也不放行），必须完成 red-check + freeze-tests！")
     rec = {"block": b, "reason": reason, "approved_direction": o.approved_direction, "t": now()}
     bd = block_dir(b)
-    json.dump(rec, open(os.path.join(bd, "no-tdd.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    with open(state_file(b), "a", encoding="utf-8") as f:
-        f.write("no_tdd: reason=%s approved_direction=%s  [%s]\n" % (reason, o.approved_direction, now()))
+    _atomic_write_no_symlink(os.path.join(bd, "no-tdd.json"), json.dumps(rec, ensure_ascii=False, indent=2) + "\n")
+    _append_state_line(state_file(b), "no_tdd: reason=%s approved_direction=%s  [%s]" % (reason, o.approved_direction, now()))
     hp = os.path.join(bd, "HANDOFF.md")
     if os.path.exists(hp):
         with open(hp, "a", encoding="utf-8") as f:
@@ -3167,8 +3435,7 @@ def cmd_amend_tests(a):
                             except OSError: pass
         except Exception:
             pass
-    with open(state_file(b), "a", encoding="utf-8") as f:
-        f.write("tests_amend_open: reason=%s  [%s]\n" % (reason, now()))
+    _append_state_line(state_file(b), "tests_amend_open: reason=%s  [%s]" % (reason, now()))
     event("tests_amend_open", block=b, reason=reason, prev_digest=rec["prev_digest"])
     print("已开启块 %s 的块内补测窗口（原因：%s）；开窗期间禁止 commit/review-pass/merge/finish，补测后请执行 red-check 与 freeze-tests" % (b, reason))
 
@@ -3228,14 +3495,25 @@ def _extract_orca_dispatch_fields(result):
     ]
 
     seen_ids = set()
-    for container in (result, result.get("dispatch"), result.get("worker"), result.get("projection")):
-        if isinstance(container, dict):
-            for key in ("dispatchId", "id"):
-                if key in container:
-                    v = container.get(key)
-                    if not isinstance(v, str) or not v.strip():
-                        die("拒绝 --orca-dispatch：Orca 返回的 %s 字段类型或格式非法：%r" % (key, v))
-                    seen_ids.add(v.strip())
+
+    def _collect_id_val(container, key):
+        v = container.get(key)
+        if not isinstance(v, str) or not v.strip():
+            die("拒绝 --orca-dispatch：Orca 返回的 %s 字段类型或格式非法：%r" % (key, v))
+        seen_ids.add(v.strip())
+
+    # 1) Authoritative dispatch-ID keys: `dispatch.id` / `dispatch.dispatchId`, plus `dispatchId` on result/worker/projection
+    if isinstance(dispatch_d, dict):
+        for key in ("dispatchId", "id"):
+            if key in dispatch_d:
+                _collect_id_val(dispatch_d, key)
+    for container in (result, worker_d, proj_d):
+        if isinstance(container, dict) and "dispatchId" in container:
+            _collect_id_val(container, "dispatchId")
+    # 2) Only fall back to bare top-level `result.id` when NO authoritative dispatchId/dispatch.id was present
+    #    (never promote arbitrary `projection.id` / `worker.id` into a dispatch ID!)
+    if not seen_ids and isinstance(result, dict) and "id" in result:
+        _collect_id_val(result, "id")
     resp_disp_ids = sorted(seen_ids)
 
     def _extract_path_from_selector(raw_val):
@@ -3248,47 +3526,58 @@ def _extract_orca_dispatch_fields(result):
         if s.lower().startswith("path:"):
             cand = s[5:].strip()
             return cand or None
+        if os.path.isabs(s) or re.match(r"^[A-Za-z]:[/\\]", s):
+            return s
         return None
 
-    disp_wt = None
+    # Worktree priority & conflict detection: collect ALL explicit worktree/workspace paths and fail-closed on disagreement!
+    top_start_opts = result.get("startOptions") if isinstance(result.get("startOptions"), dict) else {}
+    explicit_wts = []
     for d in dicts:
-        for wk in ("worktreePath", "workspacePath", "cwd"):
+        for wk in ("worktreePath", "workspacePath"):
             v = d.get(wk)
             if isinstance(v, str) and v.strip():
-                disp_wt = v.strip()
-                break
-        if disp_wt:
-            break
-    if not disp_wt:
-        for sub_k in ("worktree", "workspace"):
-            for d in dicts:
-                sub = d.get(sub_k)
-                if isinstance(sub, dict):
-                    v = sub.get("path")
-                    if isinstance(v, str) and v.strip():
-                        disp_wt = v.strip()
-                        break
-            if disp_wt:
-                break
-    if not disp_wt:
-        for cand_raw in (
-            worker_d.get("worktreeId"),
-            start_opts.get("resolvedWorktreeId"),
-            proj_ws.get("id"),
-            term_res_d.get("worktreeId"),
-            result.get("worktreeId"),
-            result.get("workspace") if isinstance(result.get("workspace"), str) else None,
-            start_opts.get("worktree") if isinstance(start_opts.get("worktree"), str) else None,
-        ):
-            parsed = _extract_path_from_selector(cand_raw)
-            if parsed:
-                disp_wt = parsed
-                break
-    if not disp_wt:
+                explicit_wts.append(v.strip())
+    for sub_k in ("worktree", "workspace"):
         for d in dicts:
-            parsed = _extract_path_from_selector(d.get("worktreeId"))
-            if parsed:
-                disp_wt = parsed
+            sub = d.get(sub_k)
+            if isinstance(sub, dict):
+                v = sub.get("path")
+                if isinstance(v, str) and v.strip():
+                    explicit_wts.append(v.strip())
+    for cand_raw in (
+        worker_d.get("worktreeId"),
+        start_opts.get("resolvedWorktreeId"),
+        top_start_opts.get("resolvedWorktreeId"),
+        proj_ws.get("id"),
+        term_res_d.get("worktreeId"),
+        result.get("worktreeId"),
+        result.get("workspace") if isinstance(result.get("workspace"), str) else None,
+        start_opts.get("worktree") if isinstance(start_opts.get("worktree"), str) else None,
+        top_start_opts.get("worktree") if isinstance(top_start_opts.get("worktree"), str) else None,
+    ):
+        parsed = _extract_path_from_selector(cand_raw)
+        if parsed:
+            explicit_wts.append(parsed)
+    for d in dicts:
+        parsed = _extract_path_from_selector(d.get("worktreeId"))
+        if parsed:
+            explicit_wts.append(parsed)
+
+    disp_wt = None
+    if explicit_wts:
+        norm_map = {}
+        for wp in explicit_wts:
+            nk = _norm_path_cmp(wp)
+            norm_map.setdefault(nk, wp)
+        if len(norm_map) > 1:
+            die("拒绝 --orca-dispatch：Orca 返回的多个工作树路径存在冲突（%s）！" % sorted(norm_map.values()))
+        disp_wt = explicit_wts[0]
+    else:
+        for d in dicts:
+            v = d.get("cwd")
+            if isinstance(v, str) and v.strip():
+                disp_wt = v.strip()
                 break
 
     agent = None
@@ -3319,12 +3608,21 @@ def _extract_orca_dispatch_fields(result):
                 break
 
     model = None
-    for cand_d in (w_launch_eff, proj_prov, w_launch_req, r_launch_eff, r_launch_req, r_settings_cfg):
+    model_source = None
+    for cand_d, src_lbl in (
+        (w_launch_eff, "effective"),
+        (proj_prov, "effective"),
+        (r_launch_eff, "effective"),
+        (w_launch_req, "requested"),
+        (r_launch_req, "requested"),
+        (r_settings_cfg, "requested"),
+    ):
         if isinstance(cand_d, dict):
             for mk in ("model", "modelId"):
                 v = cand_d.get(mk)
                 if isinstance(v, str) and v.strip():
                     model = v.strip()
+                    model_source = src_lbl
                     break
         if model:
             break
@@ -3334,10 +3632,11 @@ def _extract_orca_dispatch_fields(result):
                 v = d.get(mk)
                 if isinstance(v, str) and v.strip():
                     model = v.strip()
+                    model_source = "fallback"
                     break
             if model:
                 break
-    return resp_disp_ids, disp_wt, agent, model
+    return resp_disp_ids, disp_wt, agent, model, model_source
 
 def _verify_orca_dispatch_attribution(b, dispatch_id, wt, declared_model=None, role_label="writer"):
     """Cross-verify an Orca worker dispatch via `orca orchestration worker-show` against worktree, agent, and model.
@@ -3367,7 +3666,7 @@ def _verify_orca_dispatch_attribution(b, dispatch_id, wt, declared_model=None, r
     )
     if not isinstance(payload, dict) or payload.get("ok") is not True or not isinstance(payload.get("result"), dict):
         die("无法核验 --orca-dispatch %s：Orca CLI worker-show 返回失败或无有效结果，拒绝放行！" % disp_id)
-    resp_ids, disp_wt, orca_agent, orca_model = _extract_orca_dispatch_fields(payload["result"])
+    resp_ids, disp_wt, orca_agent, orca_model, orca_model_source = _extract_orca_dispatch_fields(payload["result"])
     if not resp_ids:
         die("拒绝 --orca-dispatch %s：Orca 返回结果缺少明确的 dispatchId/id 字段，无法核验身份！" % disp_id)
     if len(resp_ids) > 1 or resp_ids[0] != disp_id:
@@ -3383,7 +3682,7 @@ def _verify_orca_dispatch_attribution(b, dispatch_id, wt, declared_model=None, r
             die("拒绝 --orca-dispatch %s（%s）：Orca 记录的实际模型为 %s，与显式声明的 %s 不一致！" % (
                 disp_id, role_label, checked_orca, declared_model))
         resolved_model = checked_orca
-        verify_level = "model"
+        verify_level = "model_requested" if orca_model_source == "requested" else "model"
     else:
         if declared_model is None:
             die("拒绝 --orca-dispatch %s：Orca 记录未返回具体 model 字段（agent=%r），请同时显式传 --%s-model <模型> 以交叉校验！" % (
@@ -3412,6 +3711,7 @@ def _verify_orca_dispatch_attribution(b, dispatch_id, wt, declared_model=None, r
         "orca_dispatch_verification_level": verify_level,
         "orca_dispatch_agent": orca_agent,
         "orca_dispatch_model": orca_model,
+        "orca_dispatch_model_source": orca_model_source,
     }
 
 def _parser_freeze_tests():
@@ -3659,10 +3959,11 @@ def cmd_freeze_tests(a):
             raise RuntimeError("frozen-meta.json versioned digest mismatch after publication")
         if amend_open_now:
             os.unlink(ap)
-        with open(state_file(b), "a", encoding="utf-8") as f:
-            if eff_tw_model:
-                f.write("test_writer_model: %s  [%s]\n" % (eff_tw_model, now()))
-            f.write("tests_frozen: version=%d count=%d digest=%s file=%s  [%s]\n" % (next_ver, len(frozen), digest, fp, now()))
+        st_lines = []
+        if eff_tw_model:
+            st_lines.append("test_writer_model: %s  [%s]" % (eff_tw_model, now()))
+        st_lines.append("tests_frozen: version=%d count=%d digest=%s file=%s  [%s]" % (next_ver, len(frozen), digest, fp, now()))
+        _append_state_line(state_file(b), st_lines)
         if amend_open_now:
             event("tests_amend_close", block=b, version=next_ver, digest=digest, reason=amend_reason)
         freeze_event_attempted = True
@@ -4411,16 +4712,11 @@ def _append_protected_port_denies(lines, cfg):
         except (TypeError, ValueError):
             pass
 
-def write_seatbelt_profile(role, wt, prompt_dir, sb_path, b, canary_tok=None):
-    """生成 macOS sandbox-exec (Seatbelt) 策略文件：
-    1) 默认拒绝一切文件写入 (deny file-write*)，仅对 test-writer/writer 放行当前工作树 <wt>、临时目录与 CLI 缓存目录；
-    2) reviewer / grok-reviewer / arbitrator 显式拒绝写入 <wt>（即使 <wt> 位于临时目录下也保持内核级只读）；
-    3) 无条件拒绝写入/创建 <coordDir>、<common_dir>、<.git>、<GUARD_DIR>、~/.gemini/config 及 ~/.pi 扩展/配置文件；writer 阶段拒绝修改已冻结的测试文件；
-    4) 显式拒绝读取 <coordDir>/.coord-token、~/Desktop、~/Documents、iCloud 以及盲审时的 <block_dir>/work 目录。
-    """
+def _seatbelt_write_policy(role, wt, b, cfg=None):
+    """Single source of truth for macOS Seatbelt write allow/deny lists (shared by profile writer & -o allocator)."""
     home = os.path.expanduser("~")
     tmp = os.environ.get("TMPDIR", "/tmp").rstrip("/")
-    cfg = project_cfg()
+    cfg = cfg if cfg is not None else project_cfg()
     bd = block_dir(b)
     allow_write = [
         "/dev", "/private/tmp", "/tmp", "/private/var/folders", tmp,
@@ -4472,6 +4768,20 @@ def write_seatbelt_profile(role, wt, prompt_dir, sb_path, b, canary_tok=None):
                     frozen_literals.append(abs_f)
             except Exception:
                 pass
+    return allow_write, deny_write, frozen_literals, prot_dirs
+
+
+def write_seatbelt_profile(role, wt, prompt_dir, sb_path, b, canary_tok=None):
+    """生成 macOS sandbox-exec (Seatbelt) 策略文件：
+    1) 默认拒绝一切文件写入 (deny file-write*)，仅对 test-writer/writer 放行当前工作树 <wt>、临时目录与 CLI 缓存目录；
+    2) reviewer / grok-reviewer / arbitrator 显式拒绝写入 <wt>（即使 <wt> 位于临时目录下也保持内核级只读）；
+    3) 无条件拒绝写入/创建 <coordDir>、<common_dir>、<.git>、<GUARD_DIR>、~/.gemini/config 及 ~/.pi 扩展/配置文件；writer 阶段拒绝修改已冻结的测试文件；
+    4) 显式拒绝读取 <coordDir>/.coord-token、~/Desktop、~/Documents、iCloud 以及盲审时的 <block_dir>/work 目录。
+    """
+    home = os.path.expanduser("~")
+    cfg = project_cfg()
+    bd = block_dir(b)
+    allow_write, deny_write, frozen_literals, prot_dirs = _seatbelt_write_policy(role, wt, b, cfg=cfg)
     deny_read_subpaths = [
         os.path.join(home, "Desktop"),
         os.path.join(home, "Documents"),
@@ -4746,6 +5056,53 @@ def _norm_review_lens_value(raw_lens):
     return "standard"
 
 
+def _path_in_subpaths(path_real, roots):
+    p_norm = os.path.normcase(os.path.realpath(path_real))
+    for rt in roots:
+        if not rt:
+            continue
+        r_norm = os.path.normcase(os.path.realpath(rt))
+        try:
+            if os.path.commonpath([p_norm, r_norm]) == r_norm:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _alloc_seatbelt_writable_out_dir(role, work_root, b, cfg=None):
+    """Allocate a 0o700 temp dir inside Seatbelt allow_write and strictly outside ALL Seatbelt deny_write roots."""
+    allow_write, deny_write, _frozen, _prot = _seatbelt_write_policy(role, work_root, b, cfg=cfg)
+    allow_reals = [os.path.realpath(p) for p in allow_write if p]
+    deny_reals = [os.path.realpath(p) for p in deny_write if p]
+    cand_roots = []
+    for cand in (os.environ.get("TMPDIR", "").rstrip("/"), tempfile.gettempdir(), "/private/tmp", "/tmp"):
+        if cand and cand not in cand_roots:
+            cand_roots.append(cand)
+    for root in cand_roots:
+        if not os.path.isdir(root):
+            continue
+        r_real = os.path.realpath(root)
+        if not _path_in_subpaths(r_real, allow_reals):
+            continue
+        if _path_in_subpaths(r_real, deny_reals):
+            continue
+        created = os.path.realpath(tempfile.mkdtemp(prefix="mmm-codex-out-", dir=r_real))
+        if _path_in_subpaths(created, allow_reals) and not _path_in_subpaths(created, deny_reals):
+            return created
+        _cleanup_codex_last_msg(None, created)
+    die("无法为 macOS Seatbelt 分配允许写入且避开全部禁写目录的 Codex 输出临时目录（请检查 TMPDIR 配置）")
+
+
+def _cleanup_codex_last_msg(last_msg_path, last_msg_dir=None):
+    if last_msg_path and os.path.isfile(last_msg_path):
+        try: os.unlink(last_msg_path)
+        except OSError: pass
+    if last_msg_dir and os.path.exists(last_msg_dir):
+        try: v2_mod.make_dir_writable_and_rmtree(last_msg_dir)
+        except Exception: pass
+
+
 def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=None, snap_dir=None, cfg=None, head_sha=None, review_lens=None, pre_codex_gw=_CODEX_GW_UNSET, pre_codex_gw_err=None, runner_kind_override=None):
     fam = model_family(model)
     cfg = cfg if cfg is not None else project_cfg()
@@ -4794,6 +5151,7 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
         out_meta["runner_kind"] = runner_kind
         out_meta["codex_home"] = None
         out_meta["codex_last_msg"] = None
+        out_meta["codex_last_msg_dir"] = None
         out_meta["codex_gateway"] = None
         out_meta["codex_gw_err"] = None
         out_meta["pi_provider"] = None
@@ -4816,31 +5174,36 @@ def build_runner_cmd(role, model, prompt_file, wt, effort, bd, ts, b, out_meta=N
         is_native_oauth_cmd = bool(isinstance(gw_cfg, dict) and gw_cfg.get("auth_mode") == "native_oauth")
         # In native OAuth mode, NEVER clone auth.json into a disposable CODEX_HOME (avoids refresh_token invalidation).
         codex_home = None if is_native_oauth_cmd else _choose_non_temp_codex_home(os.path.join(pdir, "codex-home"), ts)
-        codex_last_msg = os.path.join(pdir, "codex-last-msg.md")
+        # Under macOS Seatbelt, coord() (including pdir) is deny file-write*; place `-o` in a 0o700 OS temp dir matching Seatbelt policy.
+        codex_last_msg_dir = _alloc_seatbelt_writable_out_dir(role, work_root, b, cfg=cfg) if _HAS_MACOS_SEATBELT else None
+        codex_last_msg = os.path.join(codex_last_msg_dir, "codex-last-msg.md") if codex_last_msg_dir else os.path.join(pdir, "codex-last-msg.md")
         sbx_val = "read-only" if read_only else ((gw_cfg or {}).get("sandbox") or "workspace-write")
         if isinstance(out_meta, dict):
             out_meta["codex_bin"] = eff_codex_bin
             out_meta["codex_home"] = codex_home
             out_meta["codex_last_msg"] = codex_last_msg
+            out_meta["codex_last_msg_dir"] = codex_last_msg_dir
             out_meta["codex_gateway"] = gw_cfg
             out_meta["codex_gw_err"] = gw_err
             out_meta["wire_model"] = wire_model
             out_meta["codex_bin_argv_idx"] = len(sb_prefix)
             if read_only:
                 out_meta["isolation_level"] = "os_seatbelt" if _HAS_MACOS_SEATBELT else "codex_ro_sandbox"
-        oauth_flags = (['-c', 'approval_policy="never"', '-c', 'windows.sandbox="unelevated"'] if is_native_oauth_cmd else [])
-        return sb_prefix + [
-            eff_codex_bin or CODEX_BIN, "exec",
-            "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
-            "--sandbox", sbx_val,
-            "--json",
-            "-C", work_root,
-            "-o", codex_last_msg,
-            "-m", wire_model,
-            *oauth_flags,
-            "-c", 'model_reasoning_effort="%s"' % effort,
-            "-",
-        ]
+        try:
+            return sb_prefix + v2_mod.build_codex_exec_cmd(
+                eff_codex_bin or CODEX_BIN,
+                work_root,
+                codex_last_msg,
+                wire_model,
+                sandbox=sbx_val,
+                effort=effort,
+                is_native_oauth=is_native_oauth_cmd,
+                read_only=read_only,
+                codex_version=None,
+            )
+        except BaseException:
+            _cleanup_codex_last_msg(codex_last_msg, codex_last_msg_dir)
+            raise
     elif fam in ("gpt", "grok"):
         provider = _resolve_pi_provider(fam, env=os.environ)
         if isinstance(out_meta, dict):
@@ -5534,8 +5897,13 @@ def _precheck_run(a):
         die("run 参数 --cwd 非法：%s" % repr(o.cwd))
     if o.role in ("reviewer", "grok-reviewer", "arbitrator") and o.cwd is not None:
         die("只读角色 %s 禁止通过 --cwd 覆写审查目录（由宿主固定使用干净只读快照）" % o.role)
-    if o.effort is not None and (not o.effort.strip() or o.effort.startswith("-") or _has_ctl_char(o.effort)):
-        die("run 参数 --effort 非法：%s" % repr(o.effort))
+    if o.effort is not None:
+        if not o.effort.strip() or o.effort.startswith("-") or _has_ctl_char(o.effort):
+            die("run 参数 --effort 非法：%s" % repr(o.effort))
+        try:
+            o.effort = v2_mod.validate_effort_level(o.effort)
+        except ValueError as exc:
+            die("run 参数 --effort 非法：%s" % exc)
     if not (math.isfinite(o.minutes) and 0 < o.minutes <= 43200 and math.isfinite(o.idle) and 0 < o.idle <= 43200):
         die("--minutes 与 --idle 必须是 (0, 43200] 范围内的有限正数")
     if o.max_think_min is not None and not (math.isfinite(o.max_think_min) and 0 < o.max_think_min <= 43200):
@@ -6492,7 +6860,10 @@ def cmd_run(a):
     if get_state(o.block) != "in_progress": die("块 %s 不是 in_progress，不能派工" % o.block)
     if not os.path.isfile(o.prompt_file): die("找不到 prompt 文件：" + o.prompt_file)
     fam = model_family(o.model)
-    effort = o.effort or v2_mod.default_effort_for(MODELS_POLICY, fam, o.role)
+    try:
+        effort = v2_mod.validate_effort_level(o.effort or v2_mod.default_effort_for(MODELS_POLICY, fam, o.role))
+    except ValueError as exc:
+        die("run effort 配置非法：%s" % exc)
     max_think_min = o.max_think_min if o.max_think_min is not None else v2_mod.default_think_minutes(MODELS_POLICY, o.role)
     read_only = o.role in ("reviewer", "grok-reviewer", "arbitrator")
     if o.allow_same_family_test:
@@ -6564,21 +6935,24 @@ def cmd_run(a):
                                    review_lens=o.review_lens,
                                    pre_codex_gw=dry_gw, pre_codex_gw_err=dry_gw_err,
                                    runner_kind_override=dry_rk)
-        if run_meta_dry.get("codex_gw_err"):
-            die(run_meta_dry["codex_gw_err"], code=7)
-        if run_meta_dry.get("runner_kind") == "codex":
-            explicit_bin = str(os.environ.get("MMM_CODEX_BIN") or "").strip()
-            if explicit_bin:
-                bin_ok, bin_err = _validate_codex_bin_for_exec(explicit_bin, env=os.environ)
-                if not bin_ok:
-                    die(bin_err, code=2)
-                dry_bin = explicit_bin
-            else:
-                dry_bin = _detect_codex_bin(model=None, env=os.environ)
-            idx_b = int(run_meta_dry.get("codex_bin_argv_idx") or 0)
-            if 0 <= idx_b < len(cmd_dry):
-                cmd_dry[idx_b] = dry_bin
-        print(json.dumps(cmd_dry, ensure_ascii=False)); return
+        try:
+            if run_meta_dry.get("codex_gw_err"):
+                die(run_meta_dry["codex_gw_err"], code=7)
+            if run_meta_dry.get("runner_kind") == "codex":
+                explicit_bin = str(os.environ.get("MMM_CODEX_BIN") or "").strip()
+                if explicit_bin:
+                    bin_ok, bin_err = _validate_codex_bin_for_exec(explicit_bin, env=os.environ)
+                    if not bin_ok:
+                        die(bin_err, code=2)
+                    dry_bin = explicit_bin
+                else:
+                    dry_bin = _detect_codex_bin(model=None, env=os.environ)
+                idx_b = int(run_meta_dry.get("codex_bin_argv_idx") or 0)
+                if 0 <= idx_b < len(cmd_dry):
+                    cmd_dry[idx_b] = dry_bin
+            print(json.dumps(cmd_dry, ensure_ascii=False)); return
+        finally:
+            _cleanup_codex_last_msg(run_meta_dry.get("codex_last_msg"), run_meta_dry.get("codex_last_msg_dir"))
 
     # One-time setup before execution / retry loop
     ts_init = time.strftime("%Y%m%d-%H%M%S")
@@ -6590,8 +6964,7 @@ def cmd_run(a):
         rsn = _sanitize_single_line(o.reason)
         if len(rsn) < 6:
             die("使用 --allow-same-family-test 必须同时传 --reason \"<不少于6字的具体原因>\" 以留存审计记录！")
-        with open(state_file(o.block), "a", encoding="utf-8") as f:
-            f.write("same_family_test_exempt: role=%s model=%s reason=%s  [%s]\n" % (o.role, o.model, rsn, now()))
+        _append_state_line(state_file(o.block), "same_family_test_exempt: role=%s model=%s reason=%s  [%s]" % (o.role, o.model, rsn, now()))
         hp = os.path.join(bd, "HANDOFF.md")
         if os.path.exists(hp):
             with open(hp, "a", encoding="utf-8") as f:
@@ -6601,8 +6974,7 @@ def cmd_run(a):
     if o.role in ("reviewer", "grok-reviewer") and pre_dirty:
         die("拒绝启动盲审：派工准备后工作树存在未提交改动 %s，确保审查内容与提交 SHA 完全一致" % sorted(pre_dirty)[:10])
     if o.role == "test-writer":
-        with open(state_file(o.block), "a", encoding="utf-8") as f:
-            f.write("test_writer_model: %s  [%s]\n" % (o.model, now()))
+        _append_state_line(state_file(o.block), "test_writer_model: %s  [%s]" % (o.model, now()))
 
     f_digest = current_frozen_digest(o.block)
     max_retries, retry_base_sec = _resolve_ro_retry_config(read_only)
@@ -6746,6 +7118,7 @@ def cmd_run(a):
                 codex_wire_model = run_meta.get("wire_model") or o.model
                 codex_home = run_meta.get("codex_home")
                 codex_last_msg = run_meta.get("codex_last_msg")
+                codex_last_msg_dir = run_meta.get("codex_last_msg_dir")
                 codex_gw = run_meta.get("codex_gateway")
                 codex_gw_err = run_meta.get("codex_gw_err")
                 pi_prov_eff = run_meta.get("pi_provider")
@@ -6760,6 +7133,7 @@ def cmd_run(a):
                 codex_tmp_info = None
                 if runner_kind == "codex":
                     if codex_gw_err:
+                        _cleanup_codex_last_msg(codex_last_msg, codex_last_msg_dir)
                         if snap_dir:
                             v2_mod.make_dir_writable_and_rmtree(snap_dir)
                         rc_gw = _emit_run_exit(
@@ -6776,6 +7150,7 @@ def cmd_run(a):
                         pre_codex_disp = v2_mod.resolve_codex_dispatch_credentials(MODELS_POLICY, env=os.environ)
                     d_ok, codex_key, codex_key_src, gw_eff, bind_err = pre_codex_disp
                     if not d_ok:
+                        _cleanup_codex_last_msg(codex_last_msg, codex_last_msg_dir)
                         if snap_dir:
                             v2_mod.make_dir_writable_and_rmtree(snap_dir)
                         rc_bd = _emit_run_exit(
@@ -6794,6 +7169,7 @@ def cmd_run(a):
                         and gw_eff.get("auth_mode") == "native_oauth"
                     )
                     if not codex_key and not is_native_oauth:
+                        _cleanup_codex_last_msg(codex_last_msg, codex_last_msg_dir)
                         if snap_dir:
                             v2_mod.make_dir_writable_and_rmtree(snap_dir)
                         rc_mk = _emit_run_exit(
@@ -6813,6 +7189,7 @@ def cmd_run(a):
                         cmd[idx_cb] = codex_bin_eff
                     bin_ok, bin_err = _validate_codex_bin_for_exec(codex_bin_eff, env=os.environ)
                     if not bin_ok:
+                        _cleanup_codex_last_msg(codex_last_msg, codex_last_msg_dir)
                         if snap_dir:
                             v2_mod.make_dir_writable_and_rmtree(snap_dir)
                         rc_bn = _emit_run_exit(
@@ -6827,6 +7204,7 @@ def cmd_run(a):
                         sys.exit(rc_bn)
                     ver_ok, ver_err = _check_codex_cli_version_for_run(codex_bin_eff, o.model, codex_wire_model, env=os.environ)
                     if not ver_ok:
+                        _cleanup_codex_last_msg(codex_last_msg, codex_last_msg_dir)
                         if snap_dir:
                             v2_mod.make_dir_writable_and_rmtree(snap_dir)
                         rc_vr = _emit_run_exit(
@@ -6839,6 +7217,21 @@ def cmd_run(a):
                         )
                         print(ver_err, file=sys.stderr)
                         sys.exit(rc_vr)
+                    codex_ver_eff = _probe_codex_version_for_flags(
+                        codex_bin_eff, o.model, codex_wire_model, read_only=read_only, env=os.environ
+                    )
+                    sbx_eff = "read-only" if read_only else ((gw_eff or {}).get("sandbox") or "workspace-write")
+                    cmd[idx_cb:] = v2_mod.build_codex_exec_cmd(
+                        codex_bin_eff,
+                        sub_cwd,
+                        codex_last_msg,
+                        codex_wire_model,
+                        sandbox=sbx_eff,
+                        effort=effort,
+                        is_native_oauth=is_native_oauth,
+                        read_only=read_only,
+                        codex_version=codex_ver_eff,
+                    )
                     if is_native_oauth:
                         oauth_dir = os.path.dirname(gw_eff["oauth_auth_path"])
                         runner_env["CODEX_HOME"] = oauth_dir
@@ -6948,8 +7341,7 @@ def cmd_run(a):
                             sys.exit(rc_to3)
                         if o.role == "writer":
                             check_attempt_and_arbitration_limits(o.block, override=o.override_round_cap, reason=o.reason, dry_run=False)
-                            with open(state_file(o.block), "a", encoding="utf-8") as f:
-                                f.write("writer_model: %s  [%s]\n" % (o.model, now()))
+                            _append_state_line(state_file(o.block), "writer_model: %s  [%s]" % (o.model, now()))
                             win_locked_frozen.extend(_win_acquire_frozen_ro(o.block, wt, run_id, parent_pid, parent_ct))
                         # WS1: Evaluate Grok-circuit-open distinct-model fallback strictly right before spawn (after queueing & Orca start)
                         spawn_ts = time.time()
@@ -7097,9 +7489,8 @@ def cmd_run(a):
                             _cleanup_codex_private_temp(codex_tmp_info)
                         if unwinding_exc and snap_dir and os.path.exists(snap_dir):
                             v2_mod.make_dir_writable_and_rmtree(snap_dir)
-                        if unwinding_exc and codex_last_msg and os.path.isfile(codex_last_msg):
-                            try: os.unlink(codex_last_msg)
-                            except OSError: pass
+                        if unwinding_exc or teardown_failed:
+                            _cleanup_codex_last_msg(codex_last_msg, codex_last_msg_dir)
                         if proc is None and cleaned_ok:
                             with _block_pgid_flock(o.block):
                                 if os.path.exists(pgid_file):
@@ -7114,16 +7505,17 @@ def cmd_run(a):
                                     except Exception:
                                         pass
                 if not cleaned_ok:
+                    _cleanup_codex_last_msg(codex_last_msg, codex_last_msg_dir)
                     die("派工进程 PID=%s 未能确认终止，拒绝解析日志与发布正式结果" % (proc.pid if proc is not None else "?"))
 
                 # Post-exit parsing, auditing, classification, and atomic final publication — guaranteed to close spawn!
                 try:
                     stderr_text = open(err_log, encoding="utf-8", errors="replace").read() if os.path.isfile(err_log) else ""
                     if runner_kind == "codex":
-                        parsed = v2_mod.parse_codex_jsonl_file(log, err_log, None, last_msg_path=codex_last_msg, write_out=False)
-                        if codex_last_msg and os.path.isfile(codex_last_msg):
-                            try: os.unlink(codex_last_msg)
-                            except OSError: pass
+                        try:
+                            parsed = v2_mod.parse_codex_jsonl_file(log, err_log, None, last_msg_path=codex_last_msg, write_out=False)
+                        finally:
+                            _cleanup_codex_last_msg(codex_last_msg, codex_last_msg_dir)
                     elif runner_kind == "pi":
                         parsed = v2_mod.parse_pi_jsonl_file(log, None, write_out=False)
                     else:
@@ -7366,8 +7758,7 @@ def cmd_run(a):
                         review_invalid_reason = v_detail["invalid_reason"]
                         review_evidence_grade = v_detail["evidence_grade"]
                         review_file_line_refs = list(v_detail.get("file_line_refs") or [])
-                        with open(state_file(o.block), "a", encoding="utf-8") as f:
-                            f.write("reviewer_model: %s  [%s]\n" % (o.model, now()))
+                        _append_state_line(state_file(o.block), "reviewer_model: %s  [%s]" % (o.model, now()))
                     elif o.role == "arbitrator" and final_status == "ok":
                         if not out_text.strip():
                             final_status = "error"
@@ -7798,14 +8189,12 @@ def allowed(b):
 def record_release(b, kind, detail, ok):
     event(kind, block=b, ok=ok, **detail)
     if get_state(b) is not None:
-        with open(state_file(b), "a", encoding="utf-8") as f:
-            f.write("release_xpass: %s %s  [%s]\n" % (kind, json.dumps(detail, ensure_ascii=False), now()))
+        _append_state_line(state_file(b), "release_xpass: %s %s  [%s]" % (kind, json.dumps(detail, ensure_ascii=False), now()))
 
 def record_retire(b, kind, detail, ok):
     event(kind, block=b, ok=ok, **detail)
     if get_state(b) is not None:
-        with open(state_file(b), "a", encoding="utf-8") as f:
-            f.write("retire: %s %s  [%s]\n" % (kind, json.dumps(detail, ensure_ascii=False), now()))
+        _append_state_line(state_file(b), "retire: %s %s  [%s]" % (kind, json.dumps(detail, ensure_ascii=False), now()))
 
 def check_paths(b, files, full=False, approved=False, release_ok=False):
     cfg = project_cfg()
@@ -7980,8 +8369,7 @@ def _validate_direct_commit_family_separation(b, wmeta, allow_same_family_test=F
 def _record_direct_commit_exemption(b, coord_m, rsn, sha):
     if not rsn:
         return
-    with open(state_file(b), "a", encoding="utf-8") as f:
-        f.write("same_family_test_exempt: role=writer model=%s reason=%s  [%s]\n" % (coord_m, rsn, now()))
+    _append_state_line(state_file(b), "same_family_test_exempt: role=writer model=%s reason=%s  [%s]" % (coord_m, rsn, now()))
     hp = os.path.join(block_dir(b), "HANDOFF.md")
     if os.path.exists(hp):
         with open(hp, "a", encoding="utf-8") as f:
@@ -8062,8 +8450,7 @@ def _cmd_commit_std(a):
         _record_direct_commit_exemption(o.block, wmeta["coordinator_model"], exempt_rsn, sha)
     event("commit", block=o.block, sha=sha, files=files, author=o.author, approved_direction=o.approved_direction, **wmeta)
     if wmeta.get("writer_mode") == "coordinator_direct" and wmeta.get("coordinator_model"):
-        with open(state_file(o.block), "a", encoding="utf-8") as f:
-            f.write("writer_model: %s  [%s]\n" % (wmeta["coordinator_model"], now()))
+        _append_state_line(state_file(o.block), "writer_model: %s  [%s]" % (wmeta["coordinator_model"], now()))
     if release_ok: record_release(o.block, "release_xpass_commit", {"ids": rel, "sha": sha, "note": "形状核对通过；实测在 gate 里做"}, True)
     print("已提交 " + sha)
 
@@ -8137,8 +8524,7 @@ def cmd_commit(a):
         _record_direct_commit_exemption(o.block, wmeta["coordinator_model"], exempt_rsn, sha)
     event("commit", block=o.block, sha=sha, files=files, author=o.author, approved_direction=o.approved_direction, **wmeta)
     if wmeta.get("writer_mode") == "coordinator_direct" and wmeta.get("coordinator_model"):
-        with open(state_file(o.block), "a", encoding="utf-8") as f:
-            f.write("writer_model: %s  [%s]\n" % (wmeta["coordinator_model"], now()))
+        _append_state_line(state_file(o.block), "writer_model: %s  [%s]" % (wmeta["coordinator_model"], now()))
     detail["sha"] = sha; record_retire(o.block, "retire_commit", detail, True)
     print("已提交 " + sha)
 
@@ -8686,7 +9072,7 @@ def _parse_baseline_init_args(a):
     _require_clean_rev_arg(pos[0], "baseline-init SHA")
     return rerun, pos[0]
 
-@_with_coord_guard(exclusive=False, pre_validate=_parse_baseline_init_args)
+@_with_coord_guard(exclusive=True, pre_validate=_parse_baseline_init_args)
 def cmd_baseline_init(a):
     """用法：mmm-block baseline-init <SHA> [--rerun]"""
     rerun, raw_sha = _parse_baseline_init_args(a)
@@ -8712,13 +9098,18 @@ def cmd_baseline_init(a):
     if anomalies:
         die("基线目录结构异常：" + "；".join(anomalies))
     if has_be and len(r["ids"]) < 10: die("收集到的测试 ID 太少：%d" % len(r["ids"]))
-    bl = {"sha": sha, "collected": len(r["ids"]), "xfail_max": r["counts"].get("xfailed", 0), "skipped_max": r["counts"].get("skipped", 0),
+    ids_text = ("\n".join(r["ids"]) + "\n") if r["ids"] else ""
+    ids_sha256 = hashlib.sha256(ids_text.encode("utf-8")).hexdigest()
+    bl = {"sha": sha, "collected": len(r["ids"]), "ids_sha256": ids_sha256, "xfail_max": r["counts"].get("xfailed", 0), "skipped_max": r["counts"].get("skipped", 0),
           "vitest_files_min": r["vf"][1] if r["vf"] else None, "vitest_tests_min": r["vt"][1] if r["vt"] else None, "made": now(), "dir": d}
     if r["counts"].get("failed") or r["counts"].get("error") or any(v != "0" for v in r["exits"].values()) \
        or (has_fe and (not r["vf"] or r["vf"][0] != r["vf"][1] or not r["vt"] or r["vt"][0] != r["vt"][1])):
         die("基线本身不干净：%s %s %s %s" % (r["exits"], r["pytest_summary"], r["vitest_files"], r["vitest_tests"]))
-    _atomic_write_no_symlink(os.path.join(coord(), "baseline-ids.txt"), "\n".join(r["ids"]) + "\n")
+    # Write baseline.json (carrying ids_sha256) FIRST, then baseline-ids.txt SECOND:
+    # even when upgrading from a legacy v2.8 baseline.json without ids_sha256, a crash between writes leaves
+    # new baseline.json (with B's ids_sha256) next to old baseline-ids.txt (A), which immediately fails closed!
     _atomic_write_no_symlink(os.path.join(coord(), "baseline.json"), json.dumps(bl, ensure_ascii=False, indent=1))
+    _atomic_write_no_symlink(os.path.join(coord(), "baseline-ids.txt"), ids_text)
     event("baseline", **bl); print(json.dumps(bl, ensure_ascii=False, indent=1)); print(r["exits"], r["pytest_summary"], r["vitest_files"], r["vitest_tests"])
 
 def pop_timeout(a):
@@ -8788,7 +9179,10 @@ def _cmd_gate_std(a):
     full, approved, a = _parse_gate_bool_flags(a, usage_msg)
     if a[0] != "integration":
         chkname(a[0])
-    need_lock(); b, sha = a[0], git("rev-parse", a[1]); bl = baseline(); fails, alarms = [], []
+    need_lock(); b, sha = a[0], git("rev-parse", a[1])
+    gate_scope = _infer_gate_scope(b, sha)
+    bl, verified_base_ids = _baseline_for_gate(b, gate_scope)
+    fails, alarms = [], []
     if not full and get_state(b) == "cancelled": die("块已 cancelled")
     if b != "integration":
         tprob = tdd_problem(b)
@@ -8831,7 +9225,9 @@ def _cmd_gate_std(a):
         if c.get("xpassed", 0): fails.append("有 XPASS（清单该减）：%d" % c["xpassed"])
         if c.get("xfailed", 0) > bl["xfail_max"]: fails.append("xfail 增加：%d > 基线 %d" % (c.get("xfailed", 0), bl["xfail_max"]))
         if c.get("skipped", 0) > bl["skipped_max"]: alarms.append("skip 增加：%d > 基线 %d" % (c.get("skipped", 0), bl["skipped_max"]))
-        base_ids = set(open(os.path.join(coord(), "baseline-ids.txt"), encoding="utf-8").read().splitlines())
+        if verified_base_ids is None:
+            die("没有 baseline-ids.txt，先 baseline-init <SHA>")
+        base_ids = verified_base_ids
         if len(base_ids) < 10 or len(r["ids"]) < 10: fails.append("收集到的测试 ID 太少（基线 %d / 本次 %d），棘轮无效" % (len(base_ids), len(r["ids"])))
         gone = sorted(base_ids - set(r["ids"]))
         if gone: alarms.append("测试被删或改名 %d 条：%s" % (len(gone), ", ".join(gone[:10])))
@@ -8849,13 +9245,12 @@ def _cmd_gate_std(a):
     for t in inv:
         if r["status"].get(t) != "PASSED": fails.append("隐私不变量没通过：%s（%s）" % (t, r["status"].get(t, "没跑到")))
     verdict = "pass" if not fails and not alarms and not dirn else ("direction" if dirn and not fails else "fail")
-    gate_scope = _infer_gate_scope(b, sha)
     rep = {"block": b, "gate_scope": gate_scope, "sha": sha, "base": base, "full": full, "verdict": verdict, "files": files, "fails": fails, "alarms": alarms,
            "direction": dirn, "pytest": r["pytest_summary"], "counts": c, "vitest_files": r["vitest_files"], "vitest_tests": r["vitest_tests"],
            "exits": ex, "privacy_checked": len(inv), "dir": d, "t": now()}
     if rel: rep["release_xpass"] = rel_detail
     os.makedirs(os.path.join(coord(), "gates"), exist_ok=True)
-    json.dump(rep, open(os.path.join(coord(), "gates", sha + ".json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    _atomic_write_no_symlink(os.path.join(coord(), "gates", sha + ".json"), json.dumps(rep, ensure_ascii=False, indent=1) + "\n")
     event("gate", block=b, sha=sha, verdict=verdict, full=full, fails=len(fails), alarms=len(alarms), gate_scope=gate_scope)
     print(json.dumps({k: rep[k] for k in rep if k not in ("files",)}, ensure_ascii=False, indent=1)); print("files:", files)
     sys.exit({"pass": 0, "fail": 1, "direction": 3}[verdict])
@@ -8913,7 +9308,10 @@ def cmd_gate(a):
     full, approved, a = _parse_gate_bool_flags(a, usage_msg)
     if a[0] != "integration":
         chkname(a[0])
-    need_lock(); b, sha = a[0], git("rev-parse", a[1]); bl = baseline(); fails, alarms = [], []
+    need_lock(); b, sha = a[0], git("rev-parse", a[1])
+    gate_scope = _infer_gate_scope(b, sha)
+    bl, verified_base_ids = _baseline_for_gate(b, gate_scope)
+    fails, alarms = [], []
     if not full and get_state(b) == "cancelled": die("块已 cancelled")
     if b != "integration":
         tprob = tdd_problem(b)
@@ -8946,7 +9344,9 @@ def cmd_gate(a):
     d, out = run_suites(sha, timeout=timeout); r = parse(d); c = r["counts"]; ex = r["exits"]
     _, _, retire_anomalies = _suite_flags(d, False)
     fails += retire_anomalies
-    base_ids = set(open(os.path.join(coord(), "baseline-ids.txt"), encoding="utf-8").read().splitlines())
+    if verified_base_ids is None:
+        die("没有 baseline-ids.txt，先 baseline-init <SHA>")
+    base_ids = verified_base_ids
     cfg = project_cfg()
     if data and base:
         retire["backend"] = retire_mod.compare_retire_backend(data, base_ids, r["ids"])
@@ -8984,7 +9384,6 @@ def cmd_gate(a):
     for t in inv:
         if r["status"].get(t) != "PASSED": fails.append("隐私不变量没通过：%s（%s）" % (t, r["status"].get(t, "没跑到")))
     verdict = "pass" if not fails and not alarms and not dirn else ("direction" if dirn and not fails else "fail")
-    gate_scope = _infer_gate_scope(b, sha)
     rep = {"block": b, "gate_scope": gate_scope, "sha": sha, "base": merge_base, "full": full, "verdict": verdict, "files": files, "fails": fails, "alarms": alarms,
            "direction": dirn, "pytest": r["pytest_summary"], "counts": c, "vitest_files": r["vitest_files"], "vitest_tests": r["vitest_tests"],
            "exits": ex, "privacy_checked": len(inv), "dir": d, "t": now()}
@@ -8993,7 +9392,7 @@ def cmd_gate(a):
     record_retire(b, "retire_gate", retire, not retire["errors"])
     rep["retire"] = retire
     os.makedirs(os.path.join(coord(), "gates"), exist_ok=True)
-    json.dump(rep, open(os.path.join(coord(), "gates", sha + ".json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    _atomic_write_no_symlink(os.path.join(coord(), "gates", sha + ".json"), json.dumps(rep, ensure_ascii=False, indent=1) + "\n")
     event("gate", block=b, sha=sha, verdict=verdict, full=full, fails=len(fails), alarms=len(alarms), gate_scope=gate_scope)
     print(json.dumps({k: rep[k] for k in rep if k not in ("files",)}, ensure_ascii=False, indent=1)); print("files:", files)
     sys.exit({"pass": 0, "fail": 1, "direction": 3}[verdict])
@@ -9432,9 +9831,10 @@ def cmd_review_pass(a):
             pass
     rps["passes"][canon_m] = rec
     _atomic_write_no_symlink(rps_path, json.dumps(rps, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-    with open(state_file(o.block), "a", encoding="utf-8") as f:
-        f.write("reviewer_model: %s  [%s]\n" % (o.model, now()))
-        f.write("review_pass: sha=%s model=%s self_review=%s report=%s sha256=%s  [%s]\n" % (sha, o.model, o.self_review, rep_path, rep_sha[:16], now()))
+    _append_state_line(state_file(o.block), [
+        "reviewer_model: %s  [%s]" % (o.model, now()),
+        "review_pass: sha=%s model=%s self_review=%s report=%s sha256=%s  [%s]" % (sha, o.model, o.self_review, rep_path, rep_sha[:16], now()),
+    ])
     event("review_pass", **rec)
     print("已登记异家盲审通过（共 %d 份）：块=%s SHA=%s 审查模型=%s 报告=%s" % (len(rps["passes"]), o.block, sha[:12], o.model, rep_path))
 
@@ -10671,8 +11071,7 @@ def cmd_note(a):
         else:
             norm_v = _sanitize_single_line(v)
         kv.append((k, norm_v))
-    with open(state_file(b), "a", encoding="utf-8") as f:
-        for k, v in kv: f.write("%s: %s  [%s]\n" % (k, v, now()))
+    _append_state_line(state_file(b), ["%s: %s  [%s]" % (k, v, now()) for k, v in kv])
     event("note", block=b, **dict(kv)); print("已记 %d 项" % len(kv))
 
 def _parser_exec():
@@ -11380,6 +11779,13 @@ def _publish_exec_out_safely(out_bytes, out, exec_out_dir, run_tag, bd=None, cdi
 def cmd_exec(a):
     """独立无 Git 事务执行器（供 Swarm 桥接与受限禁建分支仓库使用；无需锁与 coordDir，但严禁充当块审票据）。"""
     o = _parser_exec().parse_args(a)
+    if o.effort is not None:
+        if not o.effort.strip() or o.effort.startswith("-") or _has_ctl_char(o.effort):
+            die("exec 参数 --effort 非法：%s" % repr(o.effort))
+        try:
+            o.effort = v2_mod.validate_effort_level(o.effort)
+        except ValueError as exc:
+            die("exec 参数 --effort 非法：%s" % exc)
     fam = model_family(o.model)
     if fam == "unknown":
         die("无法识别模型 %s 的家族（需以 gpt-/grok-/gemini-/claude- 开头）" % o.model)
@@ -11426,7 +11832,10 @@ def cmd_exec(a):
     if _is_protected_artifact_path(audit_log, env=os.environ):
         die("exec --audit-log 禁止指向受保护的控制面或熔断状态文件：" + audit_log)
     os.makedirs(os.path.dirname(audit_log), exist_ok=True)
-    effort = o.effort or v2_mod.default_effort_for(MODELS_POLICY, fam, o.role)
+    try:
+        effort = v2_mod.validate_effort_level(o.effort or v2_mod.default_effort_for(MODELS_POLICY, fam, o.role))
+    except ValueError as exc:
+        die("exec effort 配置非法：%s" % exc)
     max_think_min = o.max_think_min if o.max_think_min is not None else v2_mod.default_think_minutes(MODELS_POLICY, o.role)
     runner_kind, _exec_init_disp = _resolve_effective_runner_and_codex_disp(fam, o.role, env=os.environ)
 
@@ -11465,20 +11874,19 @@ def cmd_exec(a):
             att_codex_last = os.path.join(exec_out_dir, ".codex-last-%s.md" % att_run_tag)
             sbx_val = "read-only" if read_only else ((att_codex_gw or {}).get("sandbox") or "workspace-write")
             if read_only:
-                att_iso = "os_seatbelt" if _HAS_MACOS_SEATBELT else "codex_ro_sandbox"
-            att_oauth_flags = (['-c', 'approval_policy="never"', '-c', 'windows.sandbox="unelevated"'] if att_native_oauth else [])
-            att_cmd = [
-                att_codex_bin or CODEX_BIN, "exec",
-                "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
-                "--sandbox", sbx_val,
-                "--json",
-                "-C", sub_cwd,
-                "-o", att_codex_last,
-                "-m", att_wire_model,
-                *att_oauth_flags,
-                "-c", 'model_reasoning_effort="%s"' % effort,
-                "-",
-            ]
+                # cmd_exec runs native `codex exec --sandbox read-only` directly without macOS sandbox-exec.
+                att_iso = "codex_ro_sandbox"
+            att_cmd = v2_mod.build_codex_exec_cmd(
+                att_codex_bin or CODEX_BIN,
+                sub_cwd,
+                att_codex_last,
+                att_wire_model,
+                sandbox=sbx_val,
+                effort=effort,
+                is_native_oauth=att_native_oauth,
+                read_only=read_only,
+                codex_version=None,
+            )
         elif fam in ("gpt", "grok"):
             provider = _resolve_pi_provider(fam, env=os.environ)
             att_pi_provider = provider
@@ -11677,6 +12085,21 @@ def cmd_exec(a):
                 )
                 print(ver_err, file=sys.stderr)
                 sys.exit(rc_vr)
+            codex_ver_eff = _probe_codex_version_for_flags(
+                codex_bin_eff, o.model, codex_wire_model, read_only=read_only, env=os.environ
+            )
+            sbx_eff = "read-only" if read_only else ((gw_eff or {}).get("sandbox") or "workspace-write")
+            cmd[:] = v2_mod.build_codex_exec_cmd(
+                codex_bin_eff,
+                sub_cwd,
+                codex_last_msg,
+                codex_wire_model,
+                sandbox=sbx_eff,
+                effort=effort,
+                is_native_oauth=is_native_oauth,
+                read_only=read_only,
+                codex_version=codex_ver_eff,
+            )
             if is_native_oauth:
                 runner_env["CODEX_HOME"] = os.path.dirname(gw_eff["oauth_auth_path"])
             else:
@@ -11892,9 +12315,7 @@ def cmd_exec(a):
                     stderr_text = open(err_log, encoding="utf-8", errors="replace").read() if os.path.isfile(err_log) else ""
                     if runner_kind == "codex":
                         parsed = v2_mod.parse_codex_jsonl_file(log, err_log, None, last_msg_path=codex_last_msg, write_out=False)
-                        if codex_last_msg and os.path.isfile(codex_last_msg):
-                            try: os.unlink(codex_last_msg)
-                            except OSError: pass
+                        _cleanup_codex_last_msg(codex_last_msg, None)
                     elif runner_kind == "pi":
                         parsed = v2_mod.parse_pi_jsonl_file(log, None, write_out=False)
                     else:
@@ -11955,7 +12376,8 @@ def cmd_exec(a):
                             error_subtype = _boundary_error_subtype(tool_viols, wd_state.boundary_violation)
                             isolation_verified = False
                         else:
-                            isolation_verified = bool(_HAS_MACOS_SEATBELT)
+                            # cmd_exec does not wrap codex in macOS sandbox-exec; keep isolation_verified truthful.
+                            isolation_verified = False
 
                     out_text_raw = parsed.get("last_text") or ""
                     out_bytes = (out_text_raw + "\n").encode("utf-8") if out_text_raw else b""

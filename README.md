@@ -1,6 +1,8 @@
-# Multi-Model Mode (`v2.8.0`)
+# Multi-Model Mode (`v2.9.0`)
 
-跨平台（Windows / macOS / Linux）多模型工程协作框架与把关脚本，采用 **「Orca 管写活，`mmm-block` 管验货」** 的 **Orca-First 单入口协同**（以 **Orca Antigravity Chat `agy acp`** 为默认主控驾驶舱，三档路由 `Fast Lane` / `Armored Normal` / `Armored High`），配合 `agy 1.6.2`、原生 Codex CLI (`codex 0.179.0`)、Pi (`pi 1.11.0`)、Grok CLI (`grok 1.0.116`) 与 Orca (`1.4.319+`) 使用，强制落实：
+跨平台（Windows / macOS / Linux）多模型工程协作框架与把关脚本，采用 **「Orca 按需并行写活 + 产品体验验收 + `mmm-block` 硬验货」** 的 **Orca-First 单入口协同**（以 **Orca Antigravity Chat `agy acp`** 为默认主控驾驶舱，三档路由 `Fast Lane` / `Armored Normal` / `Armored High`），配合 `agy 1.6.3+`、原生 Codex CLI (`codex 0.179.0`)、Pi (`pi 1.11.0`)、Grok CLI (`grok 1.0.116`) 与 Orca (`1.4.319+`) 使用，强制落实：
+
+- **Orca 按需并行、产品体验闭环与共享避坑黑板（v2.9.0）**：支持无重叠多块/冻接口前后端按需并行派发多个 Orca worker（不写死并发量，用户可见层单一主创防散架，单卡 GPU 与 `finish` 串行；`cmd_new` 自动将块级基线快照 `base-baseline.json`/`base-baseline-ids.txt` 哈希写入审计 `new` 事件，块内 `gate` 验签比对防误报且防篡改）；网站/游戏/视频类任务强制开工前锁 5 秒看懂与参考场次表、中途验小样、`finish` 前走无剧透独立体验验收（与代码盲审解耦）；跨工人环境坑同步 `<coordDir>/ENV-NOTES.md`（`status` 自动提示）；`mmm_live_view.py` 默认 `--idle-exit 180` 自动退出防进程残留；`events.jsonl` 补齐 `O_NOFOLLOW`/尾部 LF 校验/`fsync` 与共享读锁、`.state` 追加补齐 `O_NOFOLLOW` + `fsync`、`gates/*.json`/`red-check.json`/`no-tdd.json` 全走原子写并内置精确偏移 NUL 断电损坏 fail-closed 诊断；Windows 快照跳过易与 `unelevated` 沙箱冲突的 DOS `S_IREAD` 属性并准确归类 ACL 拒读（码 `2` 零扣轮），同时精确核验 Orca dispatch 身份、工作树冲突与 `effective`/`requested` 模型来源。
 
 - **四家最新模型分级与原生 Codex 混合双轨**：Gemini 4 分级（`gemini-4-neon` 均衡总管主力 + `gemini-4-carbon` 深度替补 + `gemini-helium` 极速轻量首选 / `gemini-4-hydrogen` 旧版极速替补，专供 Swarm `monitor` 盯盘、薄桥接、快速检索与常规轻量执行，二者均显式排除出 `high_risk_reviewers`；移除已下线 `gemini-4-argon`）；GPT 引入新旗舰 `gpt-6.3-astra` 担纲高风险安全盲审与核心架构实现，`gpt-6.2-sol` 走原生 `codex` 写日常后端；Claude 5.5（`claude-sonnet-5-5` / `claude-opus-5-5`）额度充裕时积极担纲 TDD 写测、视觉精修与三家交叉辩论仲裁；Grok 4.7 卸下日常杂活，专职联网/X 实时调研与高风险独立第二审。
 - **专职 Grok 只读联网/X 调研通道（`mmm-block exec --role researcher`）**：仅开放于独立无 Git 事务的 `exec`（`run` 与 `review-pass` 硬拒），仅限 Grok 模型，强制校验 `~/.pi/agent/extensions` 及 `grok-search.ts`/`grok-x-search.ts`（含伴随 `.mjs`/`.json`）均为非符号链接/非联接点普通文件后，在 `pi_ro_guard.ts`（`search=1` 金丝雀校验）只读沙箱下放行 5 个 Grok 搜索工具且严禁偷带路径参数；所有 **Pi** 离线代码盲审强制 `MMM_RO_ALLOW_SEARCH=0` 与 `search=0` 双重封死（`isolation_verified=true`）。
@@ -22,7 +24,7 @@
 multi-model-mode/
 ├── skills/
 │   └── multi-model-mode/           # Antigravity Skill 本体（安装到 ~/.gemini/config/skills/multi-model-mode）
-│       ├── SKILL.md                # 核心协作协议（v2.8.0 · Orca-First 精简版，<=135 行）
+│       ├── SKILL.md                # 核心协作协议（v2.9.0 · Orca-First 精简版，<=75 行）
 │       ├── agents/openai.yaml      # 元数据声明
 │       ├── config/models-policy.json # 四家路由、Codex 网关、默认思考档、看门狗与进度感知熔断策略
 │       ├── references/commands.md  # Windows PowerShell & Bash 完整命令参考
