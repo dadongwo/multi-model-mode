@@ -2,6 +2,13 @@
 set -euo pipefail
 
 ACTION="${1:-status}"
+shift || true
+LINK_AGENTS_SKILL=0
+for arg in "$@"; do
+  case "$arg" in
+    --link-agents-skill) LINK_AGENTS_SKILL=1 ;;
+  esac
+done
 REPO_ROOT="$(cd -- "$(dirname -- "$0")" && pwd)"
 REPO_SKILL="$REPO_ROOT/skills/multi-model-mode"
 REPO_RULE="$REPO_ROOT/rules/machine-safety.md"
@@ -72,9 +79,29 @@ if os.path.lexists(fp):
 PY
 }
 
+assert_no_legacy_archived_entries() {
+  local dir="$1"
+  local label="$2"
+  python3 - "$dir" "$label" <<'PY'
+import os, sys
+root, label = sys.argv[1], sys.argv[2]
+legacy = [
+    "scripts/mmm-block", "scripts/mmm-block.cmd", "scripts/mmm_v2.py",
+    "scripts/mmm_quota.py", "scripts/mmm_orca.py", "scripts/mmm_retire.py",
+    "scripts/mmm_live_view.py", "scripts/pi_ro_guard.ts", "scripts/hooks",
+    "config/models-policy.json", "templates/HANDOFF.template.md",
+]
+hits = [r for r in legacy if os.path.lexists(os.path.join(root, r))]
+if hits:
+    print(f"[safety] Refusing sync: {label} contains archived v4 legacy entries: {', '.join(hits)}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
 copy_tree_clean() {
   local src="$1"
   local dst="$2"
+  [ -d "$src" ] && [ ! -L "$src" ] || { echo "[safety] Source directory missing or symlink: $src" >&2; return 1; }
   assert_no_symlinks_in_tree "$src" "source"
   assert_no_symlinks_in_tree "$dst" "destination"
   mkdir -p "$dst"
@@ -84,7 +111,11 @@ copy_tree_clean() {
     python3 - "$src" "$dst" <<'PY'
 import os, shutil, sys
 src, dst = sys.argv[1], sys.argv[2]
-for dp, dn, fns in os.walk(src, followlinks=False):
+if not os.path.isdir(src) or os.path.islink(src):
+    raise SystemExit(f"[safety] Missing or symlink source directory: {src}")
+def _onerr(err):
+    raise err
+for dp, dn, fns in os.walk(src, followlinks=False, onerror=_onerr):
     dn[:] = [d for d in dn if d != "__pycache__"]
     rel = os.path.relpath(dp, src)
     out_d = dst if rel == "." else os.path.join(dst, rel)
@@ -117,7 +148,7 @@ pat = re.compile(
 )
 hits = []
 for dp, dn, fns in os.walk(root):
-    dn[:] = [d for d in dn if d not in ('.git', '__pycache__')]
+    dn[:] = [d for d in dn if d not in ('.git', 'bak', '__pycache__')]
     for fn in fns:
         if fn in ('sync.ps1', 'sync.sh') or fn.endswith(('.pyc', '.pyo')):
             continue
@@ -188,65 +219,109 @@ case "$ACTION" in
     preflight_link_safety
     assert_safe_regular_file_path "$REPO_RULE" "repo rule"
     assert_safe_regular_file_path "$LOCAL_RULE" "local rule"
+    [ -d "$REPO_SKILL" ] && [ -f "$REPO_SKILL/SKILL.md" ] || { echo "[safety] Refusing install: repo skill or SKILL.md missing: $REPO_SKILL" >&2; exit 1; }
+    [ -f "$REPO_RULE" ] || { echo "[safety] Refusing install: repo rule missing: $REPO_RULE" >&2; exit 1; }
+    assert_no_symlinks_in_tree "$REPO_SKILL" "repo skill"
+    assert_no_symlinks_in_tree "$LOCAL_SKILL" "local skill"
     BAK_DIR="$(new_unique_bak_dir "multi-model-mode-sync")"
+    MOVED_LOCAL=0
+    BACKED_RULE=0
     if [ -d "$LOCAL_SKILL" ] || [ -f "$LOCAL_RULE" ]; then
-      mkdir -p "$BAK_DIR/rules"
-      [ -d "$LOCAL_SKILL" ] && copy_tree_clean "$LOCAL_SKILL" "$BAK_DIR/skills/multi-model-mode"
-      [ -f "$LOCAL_RULE" ] && cp "$LOCAL_RULE" "$BAK_DIR/rules/machine-safety.md"
+      mkdir -p "$BAK_DIR/rules" "$BAK_DIR/skills"
+      if [ -d "$LOCAL_SKILL" ]; then
+        mv "$LOCAL_SKILL" "$BAK_DIR/skills/multi-model-mode"
+        MOVED_LOCAL=1
+      fi
+      if [ -f "$LOCAL_RULE" ]; then
+        cp "$LOCAL_RULE" "$BAK_DIR/rules/machine-safety.md"
+        BACKED_RULE=1
+      fi
       echo "[backup] Backed up existing local files to $BAK_DIR"
     fi
-    copy_tree_clean "$REPO_SKILL" "$LOCAL_SKILL"
-    mkdir -p "$(dirname "$LOCAL_RULE")"
-    cp "$REPO_RULE" "$LOCAL_RULE"
-    chmod +x "$LOCAL_SKILL/scripts/mmm-block" "$LOCAL_SKILL/scripts/hooks/mmm-hook" "$LOCAL_SKILL/scripts/hooks/reference-transaction" 2>/dev/null || true
+    if ! (copy_tree_clean "$REPO_SKILL" "$LOCAL_SKILL" && mkdir -p "$(dirname "$LOCAL_RULE")" && cp "$REPO_RULE" "$LOCAL_RULE"); then
+      echo "[rollback] Install copy failed; restoring original local files from $BAK_DIR" >&2
+      mkdir -p "$BAK_DIR"
+      [ -e "$LOCAL_SKILL" ] && mv "$LOCAL_SKILL" "$BAK_DIR/failed-partial"
+      [ "$MOVED_LOCAL" -eq 1 ] && [ -d "$BAK_DIR/skills/multi-model-mode" ] && mv "$BAK_DIR/skills/multi-model-mode" "$LOCAL_SKILL"
+      [ "$BACKED_RULE" -eq 1 ] && [ -f "$BAK_DIR/rules/machine-safety.md" ] && cp "$BAK_DIR/rules/machine-safety.md" "$LOCAL_RULE"
+      exit 1
+    fi
     echo "[install] Installed skill -> $LOCAL_SKILL"
     echo "[install] Installed rule  -> $LOCAL_RULE"
-    mkdir -p "$(dirname "$AGENTS_SKILL")"
-    if [ -L "$AGENTS_SKILL" ]; then
-      CUR_TARGET="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$AGENTS_SKILL")"
-      EXP_TARGET="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$LOCAL_SKILL")"
-      if [ -d "$AGENTS_SKILL" ] && [ "$CUR_TARGET" = "$EXP_TARGET" ]; then
-        echo "[link] $AGENTS_SKILL already linked -> $LOCAL_SKILL"
+    if [ "$LINK_AGENTS_SKILL" -eq 1 ]; then
+      mkdir -p "$(dirname "$AGENTS_SKILL")"
+      if [ -L "$AGENTS_SKILL" ]; then
+        CUR_TARGET="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$AGENTS_SKILL")"
+        EXP_TARGET="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$LOCAL_SKILL")"
+        if [ -d "$AGENTS_SKILL" ] && [ "$CUR_TARGET" = "$EXP_TARGET" ]; then
+          echo "[link] $AGENTS_SKILL already linked -> $LOCAL_SKILL"
+        else
+          echo "[link] WARNING: $AGENTS_SKILL is an existing symlink (-> $CUR_TARGET); left untouched for safety." >&2
+        fi
+      elif [ -e "$AGENTS_SKILL" ]; then
+        mkdir -p "$BAK_DIR/agents/skills"
+        BAK_AGENTS="$BAK_DIR/agents/skills/multi-model-mode"
+        mv "$AGENTS_SKILL" "$BAK_AGENTS"
+        echo "[backup] Moved existing $AGENTS_SKILL -> $BAK_AGENTS"
+        if ! ln -s "$LOCAL_SKILL" "$AGENTS_SKILL" || ! verify_post_link; then
+          echo "[rollback] Symlink creation/verification failed; restoring $BAK_AGENTS -> $AGENTS_SKILL" >&2
+          [ -L "$AGENTS_SKILL" ] && unlink "$AGENTS_SKILL"
+          [ ! -e "$AGENTS_SKILL" ] && [ ! -L "$AGENTS_SKILL" ] && mv "$BAK_AGENTS" "$AGENTS_SKILL"
+          exit 1
+        fi
+        echo "[link] Linked $AGENTS_SKILL -> $LOCAL_SKILL (verified)"
       else
-        echo "[link] WARNING: $AGENTS_SKILL is an existing symlink (-> $CUR_TARGET); left untouched for safety." >&2
+        if ! ln -s "$LOCAL_SKILL" "$AGENTS_SKILL" || ! verify_post_link; then
+          echo "[error] Failed to create/verify symlink $AGENTS_SKILL -> $LOCAL_SKILL" >&2
+          [ -L "$AGENTS_SKILL" ] && unlink "$AGENTS_SKILL"
+          exit 1
+        fi
+        echo "[link] Linked $AGENTS_SKILL -> $LOCAL_SKILL (verified)"
       fi
-    elif [ -e "$AGENTS_SKILL" ]; then
-      mkdir -p "$BAK_DIR/agents/skills"
-      BAK_AGENTS="$BAK_DIR/agents/skills/multi-model-mode"
-      mv "$AGENTS_SKILL" "$BAK_AGENTS"
-      echo "[backup] Moved existing $AGENTS_SKILL -> $BAK_AGENTS"
-      if ! ln -s "$LOCAL_SKILL" "$AGENTS_SKILL" || ! verify_post_link; then
-        echo "[rollback] Symlink creation/verification failed; restoring $BAK_AGENTS -> $AGENTS_SKILL" >&2
-        [ -L "$AGENTS_SKILL" ] && unlink "$AGENTS_SKILL"
-        [ ! -e "$AGENTS_SKILL" ] && [ ! -L "$AGENTS_SKILL" ] && mv "$BAK_AGENTS" "$AGENTS_SKILL"
-        exit 1
-      fi
-      echo "[link] Linked $AGENTS_SKILL -> $LOCAL_SKILL (verified)"
     else
-      if ! ln -s "$LOCAL_SKILL" "$AGENTS_SKILL" || ! verify_post_link; then
-        echo "[error] Failed to create/verify symlink $AGENTS_SKILL -> $LOCAL_SKILL" >&2
-        [ -L "$AGENTS_SKILL" ] && unlink "$AGENTS_SKILL"
-        exit 1
+      if [ -L "$AGENTS_SKILL" ]; then
+        CUR_TARGET="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$AGENTS_SKILL")"
+        EXP_TARGET="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$LOCAL_SKILL")"
+        if [ "$CUR_TARGET" = "$EXP_TARGET" ]; then
+          unlink "$AGENTS_SKILL"
+          echo "[link] Detached $AGENTS_SKILL so worker agents (Codex/etc.) do not auto-load coordinator skill (use --link-agents-skill to opt in)."
+        fi
+      elif [ -d "$AGENTS_SKILL" ]; then
+        mkdir -p "$BAK_DIR/agents/skills"
+        mv "$AGENTS_SKILL" "$BAK_DIR/agents/skills/multi-model-mode"
+        echo "[backup] Moved $AGENTS_SKILL -> $BAK_DIR/agents/skills/multi-model-mode (use --link-agents-skill to opt in)."
       fi
-      echo "[link] Linked $AGENTS_SKILL -> $LOCAL_SKILL (verified)"
     fi
-    python3 "$LOCAL_SKILL/scripts/mmm-block" install-hooks
     echo "[done] Installation complete."
     ;;
   pull-local)
-    [ -d "$LOCAL_SKILL" ] || { echo "Local skill not found: $LOCAL_SKILL" >&2; exit 1; }
+    [ -d "$LOCAL_SKILL" ] && [ -f "$LOCAL_SKILL/SKILL.md" ] || { echo "Local skill or SKILL.md not found: $LOCAL_SKILL" >&2; exit 1; }
     assert_no_symlinks_in_tree "$LOCAL_SKILL" "local skill"
     assert_no_symlinks_in_tree "$REPO_SKILL" "repo skill"
+    assert_no_legacy_archived_entries "$LOCAL_SKILL" "local skill"
     assert_safe_regular_file_path "$LOCAL_RULE" "local rule"
     assert_safe_regular_file_path "$REPO_RULE" "repo rule"
     REPO_BAK="$(new_unique_bak_dir "multi-model-mode-repo-pull")"
-    mkdir -p "$REPO_BAK/rules"
-    [ -d "$REPO_SKILL" ] && copy_tree_clean "$REPO_SKILL" "$REPO_BAK/skills/multi-model-mode"
-    [ -f "$REPO_RULE" ] && cp "$REPO_RULE" "$REPO_BAK/rules/machine-safety.md"
+    MOVED_REPO=0
+    BACKED_REPO_RULE=0
+    mkdir -p "$REPO_BAK/rules" "$REPO_BAK/skills"
+    if [ -d "$REPO_SKILL" ]; then
+      mv "$REPO_SKILL" "$REPO_BAK/skills/multi-model-mode"
+      MOVED_REPO=1
+    fi
+    if [ -f "$REPO_RULE" ]; then
+      cp "$REPO_RULE" "$REPO_BAK/rules/machine-safety.md"
+      BACKED_REPO_RULE=1
+    fi
     echo "[backup] Backed up existing repo files to $REPO_BAK before pull-local"
-    copy_tree_clean "$LOCAL_SKILL" "$REPO_SKILL"
-    [ -f "$LOCAL_RULE" ] && cp "$LOCAL_RULE" "$REPO_RULE"
-    echo "[pull-local] Synced local skill & rule into repo."
+    if ! (copy_tree_clean "$LOCAL_SKILL" "$REPO_SKILL" && { [ ! -f "$LOCAL_RULE" ] || cp "$LOCAL_RULE" "$REPO_RULE"; }); then
+      echo "[rollback] pull-local copy failed; restoring original repo files from $REPO_BAK" >&2
+      [ -e "$REPO_SKILL" ] && mv "$REPO_SKILL" "$REPO_BAK/failed-partial"
+      [ "$MOVED_REPO" -eq 1 ] && [ -d "$REPO_BAK/skills/multi-model-mode" ] && mv "$REPO_BAK/skills/multi-model-mode" "$REPO_SKILL"
+      [ "$BACKED_REPO_RULE" -eq 1 ] && [ -f "$REPO_BAK/rules/machine-safety.md" ] && cp "$REPO_BAK/rules/machine-safety.md" "$REPO_RULE"
+      exit 1
+    fi
+    echo "[pull-local] Cleanly synced local skill & rule into repo (archived files will not resurrect)."
     if ! invoke_privacy_check "$REPO_ROOT"; then
       echo "[pull-local] Privacy check failed! Review flagged file:line locations above before git commit / push." >&2
       git -C "$REPO_ROOT" status -s || true
@@ -255,9 +330,7 @@ case "$ACTION" in
     git -C "$REPO_ROOT" status -s || true
     ;;
   test)
-    TMP_UI_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mmm-live-ui-test-XXXXXX")"
-    trap '[ -n "${TMP_UI_DIR:-}" ] && [ -d "$TMP_UI_DIR" ] && python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$TMP_UI_DIR"' EXIT
-    MMM_ORCA_UI_DIR="$TMP_UI_DIR" MMM_TEST_MODE="1" python3 -m unittest discover -s "$REPO_SKILL/scripts/tests" -p "test_*.py" -v
+    MMM_TEST_MODE="1" python3 -m unittest discover -s "$REPO_SKILL/scripts/tests" -p "test_*.py" -v
     ;;
   *)
     echo "Repo root:    $REPO_ROOT"
@@ -266,8 +339,8 @@ case "$ACTION" in
     echo "Local rule:   $LOCAL_RULE"
     echo ""
     echo "Usage:"
-    echo "  ./sync.sh install     # Backup local config, install skill + rule + symlink + Git hooks"
-    echo "  ./sync.sh pull-local  # Backup repo files, sync local edits back + privacy scan"
-    echo "  ./sync.sh test        # Run all regression tests (test_*.py)"
+    echo "  ./sync.sh install [--link-agents-skill]  # Backup local config, install v5 skill + rule"
+    echo "  ./sync.sh pull-local                     # Backup repo skill dir (move), cleanly sync local edits back + privacy scan"
+    echo "  ./sync.sh test                           # Run all regression tests (test_*.py)"
     ;;
 esac

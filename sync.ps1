@@ -3,7 +3,7 @@ param(
     [ValidateSet("install", "pull-local", "test", "status")]
     [string]$Action = "status",
 
-    [switch]$SkipHooks
+    [switch]$LinkAgentsSkill
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,7 +37,7 @@ function Resolve-FullPhysicalPath {
         }
     }
     # Pure .NET ancestor-by-ancestor fallback resolving every intermediate and leaf junction/symlink
-    cur = $full
+    $cur = $full
     for ($hop = 0; $hop -lt 32; $hop++) {
         $root = [System.IO.Path]::GetPathRoot($cur)
         $rest = $cur.Substring($root.Length)
@@ -151,10 +151,36 @@ function Copy-TreeClean {
     }
 }
 
+function Assert-NoLegacyArchivedEntries {
+    param([string]$SkillDir, [string]$Label)
+    $legacy = @(
+        "scripts\mmm-block",
+        "scripts\mmm-block.cmd",
+        "scripts\mmm_v2.py",
+        "scripts\mmm_quota.py",
+        "scripts\mmm_orca.py",
+        "scripts\mmm_retire.py",
+        "scripts\mmm_live_view.py",
+        "scripts\pi_ro_guard.ts",
+        "scripts\hooks",
+        "config\models-policy.json",
+        "templates\HANDOFF.template.md"
+    )
+    $hits = @()
+    foreach ($rel in $legacy) {
+        if (Test-Path -LiteralPath (Join-Path $SkillDir $rel)) {
+            $hits += $rel
+        }
+    }
+    if ($hits.Count -gt 0) {
+        throw "[safety] Refusing sync: $Label contains archived v4 legacy entries (run install first or clean local dir): $($hits -join ', ')"
+    }
+}
+
 function Invoke-PrivacyCheck {
     param([string]$RootDir)
     $files = Get-ChildItem -Path $RootDir -Recurse -File | Where-Object {
-        $_.FullName -notmatch '[\\/]\.git[\\/]' -and $_.FullName -notmatch '__pycache__' -and $_.Name -notin @('sync.ps1', 'sync.sh')
+        $_.FullName -notmatch '[\\/]\.git[\\/]' -and $_.FullName -notmatch '[\\/]bak[\\/]' -and $_.FullName -notmatch '__pycache__' -and $_.Name -notin @('sync.ps1', 'sync.sh')
     }
     $pattern = 'sk-[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]+|ghp_[A-Za-z0-9]+|AIza[0-9A-Za-z\-_]{20,}|agt_codex_(?!dummy|test|fake|DO_NOT_LEAK|example|placeholder|leak_should)[A-Za-z0-9._-]{24,}|adm_sc_(?!dummy|test|fake|FAKE|example|placeholder)[A-Za-z0-9._-]{24,}|@(?:qq|gmail|163|2925)\.com|ddwapi|dpdns\.org|C:[\\/]Users[\\/](?!demo\b|username\b|secret\b|<)[^\\/"\x27\s]+'
     $hits = Select-String -Path $files.FullName -Pattern $pattern
@@ -198,106 +224,178 @@ switch ($Action) {
 
         Assert-SafeRegularFilePath -FilePath $RepoRule -Label "repo rule"
         Assert-SafeRegularFilePath -FilePath $LocalRule -Label "local rule"
+        if (-not (Test-Path -LiteralPath $RepoSkill -PathType Container)) {
+            throw "[safety] Refusing install: repo skill directory missing: $RepoSkill"
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $RepoSkill "SKILL.md") -PathType Leaf)) {
+            throw "[safety] Refusing install: repo SKILL.md missing: $RepoSkill"
+        }
+        if (-not (Test-Path -LiteralPath $RepoRule -PathType Leaf)) {
+            throw "[safety] Refusing install: repo rule file missing: $RepoRule"
+        }
+        Assert-NoSymlinksInTree -RootDir $RepoSkill -Label "repo skill"
+        if (Test-Path -LiteralPath $LocalSkill) {
+            Assert-NoSymlinksInTree -RootDir $LocalSkill -Label "local skill"
+        }
 
         $bakDir = New-UniqueBackupDir -Prefix "multi-model-mode-sync"
+        $movedLocalSkill = $false
+        $backedLocalRule = $false
+        $bakSkillPath = Join-Path $bakDir "skills\multi-model-mode"
+        $bakRulePath = Join-Path $bakDir "rules\machine-safety.md"
         if ((Test-Path -LiteralPath $LocalSkill) -or (Test-Path -LiteralPath $LocalRule)) {
             New-Item -ItemType Directory -Force -Path $bakDir | Out-Null
             if (Test-Path -LiteralPath $LocalSkill) {
-                Copy-TreeClean -Src $LocalSkill -Dst (Join-Path $bakDir "skills\multi-model-mode")
+                New-Item -ItemType Directory -Force -Path (Join-Path $bakDir "skills") | Out-Null
+                Move-Item -LiteralPath $LocalSkill -Destination $bakSkillPath
+                $movedLocalSkill = $true
             }
             if (Test-Path -LiteralPath $LocalRule) {
                 New-Item -ItemType Directory -Force -Path (Join-Path $bakDir "rules") | Out-Null
-                Copy-Item -Path $LocalRule -Destination (Join-Path $bakDir "rules\machine-safety.md") -Force
+                Copy-Item -Path $LocalRule -Destination $bakRulePath -Force
+                $backedLocalRule = $true
             }
             Write-Host "[backup] Backed up existing local files to $bakDir"
         }
 
-        Copy-TreeClean -Src $RepoSkill -Dst $LocalSkill
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LocalRule) | Out-Null
-        Copy-Item -Path $RepoRule -Destination $LocalRule -Force
+        try {
+            Copy-TreeClean -Src $RepoSkill -Dst $LocalSkill
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LocalRule) | Out-Null
+            Copy-Item -Path $RepoRule -Destination $LocalRule -Force
+        } catch {
+            Write-Warning "[rollback] Install copy failed ($($_.Exception.Message)); restoring original local files from $bakDir"
+            if (Test-Path -LiteralPath $LocalSkill) {
+                New-Item -ItemType Directory -Force -Path $bakDir | Out-Null
+                Move-Item -LiteralPath $LocalSkill -Destination (Join-Path $bakDir "failed-partial")
+            }
+            if ($movedLocalSkill -and (Test-Path -LiteralPath $bakSkillPath)) {
+                Move-Item -LiteralPath $bakSkillPath -Destination $LocalSkill
+            }
+            if ($backedLocalRule -and (Test-Path -LiteralPath $bakRulePath)) {
+                Copy-Item -Path $bakRulePath -Destination $LocalRule -Force
+            }
+            throw
+        }
         Write-Host "[install] Installed skill -> $LocalSkill"
         Write-Host "[install] Installed rule  -> $LocalRule"
 
         $realLocalPost = Resolve-FullPhysicalPath -Path $LocalSkill
         $agentItem = Get-ItemNoFollow -Path $AgentsSkill
-        if ($null -ne $agentItem) {
-            if ($agentItem.LinkType) {
-                $normTarget = Resolve-FullPhysicalPath -Path $AgentsSkill
-                if ((Test-Path -LiteralPath $AgentsSkill -PathType Container) -and ($normTarget -ieq $realLocalPost)) {
-                    Write-Host "[link] $AgentsSkill already linked -> $LocalSkill ($($agentItem.LinkType))"
-                } else {
-                    Write-Warning "[link] $AgentsSkill is an existing $($agentItem.LinkType) (target=$($agentItem.Target -join ',')); left untouched for safety."
-                }
-            } else {
-                $bakAgentsParent = Join-Path $bakDir "agents\skills"
-                New-Item -ItemType Directory -Force -Path $bakAgentsParent | Out-Null
-                $bakAgentsDst = Join-Path $bakAgentsParent "multi-model-mode"
-                Move-Item -LiteralPath $AgentsSkill -Destination $bakAgentsDst
-                Write-Host "[backup] Moved existing $AgentsSkill -> $bakAgentsDst"
-                try {
-                    New-Item -ItemType Junction -Path $AgentsSkill -Target $LocalSkill | Out-Null
-                    $verified = (Test-Path -LiteralPath $LocalSkill -PathType Container) -and (Test-Path -LiteralPath $AgentsSkill -PathType Container) -and ((Resolve-FullPhysicalPath -Path $AgentsSkill) -ieq (Resolve-FullPhysicalPath -Path $LocalSkill))
-                    if (-not $verified) {
-                        throw "Post-link verification failed: $AgentsSkill does not resolve to $LocalSkill"
-                    }
-                    Write-Host "[link] Linked $AgentsSkill -> $LocalSkill (Junction, verified)"
-                } catch {
-                    Write-Warning "[rollback] Junction creation/verification failed at $AgentsSkill; restoring original directory from $bakAgentsDst"
-                    $broken = Get-ItemNoFollow -Path $AgentsSkill
-                    if ($null -ne $broken -and $broken.LinkType) {
+        if (-not $LinkAgentsSkill) {
+            # v4.0.0: Do NOT expose coordinator skill to ~/.agents/skills/ by default (prevents Codex worker self-pollution)
+            if ($null -ne $agentItem) {
+                if ($agentItem.LinkType) {
+                    $normTarget = Resolve-FullPhysicalPath -Path $AgentsSkill
+                    if ($normTarget -ieq $realLocalPost -or $normTarget -ieq (Resolve-FullPhysicalPath -Path (Join-Path $bakDir "skills\multi-model-mode"))) {
                         [System.IO.Directory]::Delete($AgentsSkill, $false)
+                        Write-Host "[unlink] Detached $AgentsSkill junction (prevents Codex worker auto-loading coordinator skill; use -LinkAgentsSkill to opt in)"
+                    } else {
+                        Write-Warning "[link] $AgentsSkill is a $($agentItem.LinkType) pointing elsewhere ($($agentItem.Target -join ',')); left untouched."
                     }
-                    if (-not (Get-ItemNoFollow -Path $AgentsSkill)) {
-                        Move-Item -LiteralPath $bakAgentsDst -Destination $AgentsSkill
-                    }
-                    throw
+                } else {
+                    $bakAgentsParent = Join-Path $bakDir "agents\skills"
+                    New-Item -ItemType Directory -Force -Path $bakAgentsParent | Out-Null
+                    $bakAgentsDst = Join-Path $bakAgentsParent "multi-model-mode"
+                    Move-Item -LiteralPath $AgentsSkill -Destination $bakAgentsDst
+                    Write-Host "[backup] Moved $AgentsSkill -> $bakAgentsDst (prevents Codex worker auto-loading coordinator skill)"
                 }
             }
         } else {
-            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $AgentsSkill) | Out-Null
-            New-Item -ItemType Junction -Path $AgentsSkill -Target $LocalSkill | Out-Null
-            $verified = (Test-Path -LiteralPath $LocalSkill -PathType Container) -and (Test-Path -LiteralPath $AgentsSkill -PathType Container) -and ((Resolve-FullPhysicalPath -Path $AgentsSkill) -ieq (Resolve-FullPhysicalPath -Path $LocalSkill))
-            if (-not $verified) {
-                $brokenNew = Get-ItemNoFollow -Path $AgentsSkill
-                if ($null -ne $brokenNew -and $brokenNew.LinkType) {
-                    [System.IO.Directory]::Delete($AgentsSkill, $false)
+            if ($null -ne $agentItem) {
+                if ($agentItem.LinkType) {
+                    $normTarget = Resolve-FullPhysicalPath -Path $AgentsSkill
+                    if ((Test-Path -LiteralPath $AgentsSkill -PathType Container) -and ($normTarget -ieq $realLocalPost)) {
+                        Write-Host "[link] $AgentsSkill already linked -> $LocalSkill ($($agentItem.LinkType))"
+                    } else {
+                        Write-Warning "[link] $AgentsSkill is an existing $($agentItem.LinkType) (target=$($agentItem.Target -join ',')); left untouched for safety."
+                    }
+                } else {
+                    $bakAgentsParent = Join-Path $bakDir "agents\skills"
+                    New-Item -ItemType Directory -Force -Path $bakAgentsParent | Out-Null
+                    $bakAgentsDst = Join-Path $bakAgentsParent "multi-model-mode"
+                    Move-Item -LiteralPath $AgentsSkill -Destination $bakAgentsDst
+                    Write-Host "[backup] Moved existing $AgentsSkill -> $bakAgentsDst"
+                    try {
+                        New-Item -ItemType Junction -Path $AgentsSkill -Target $LocalSkill | Out-Null
+                        $verified = (Test-Path -LiteralPath $LocalSkill -PathType Container) -and (Test-Path -LiteralPath $AgentsSkill -PathType Container) -and ((Resolve-FullPhysicalPath -Path $AgentsSkill) -ieq (Resolve-FullPhysicalPath -Path $LocalSkill))
+                        if (-not $verified) {
+                            throw "Post-link verification failed: $AgentsSkill does not resolve to $LocalSkill"
+                        }
+                        Write-Host "[link] Linked $AgentsSkill -> $LocalSkill (Junction, verified)"
+                    } catch {
+                        Write-Warning "[rollback] Junction creation/verification failed at $AgentsSkill; restoring original directory from $bakAgentsDst"
+                        $broken = Get-ItemNoFollow -Path $AgentsSkill
+                        if ($null -ne $broken -and $broken.LinkType) {
+                            [System.IO.Directory]::Delete($AgentsSkill, $false)
+                        }
+                        if (-not (Get-ItemNoFollow -Path $AgentsSkill)) {
+                            Move-Item -LiteralPath $bakAgentsDst -Destination $AgentsSkill
+                        }
+                        throw
+                    }
                 }
-                throw "Post-link verification failed: $AgentsSkill does not resolve to $LocalSkill"
+            } else {
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $AgentsSkill) | Out-Null
+                New-Item -ItemType Junction -Path $AgentsSkill -Target $LocalSkill | Out-Null
+                $verified = (Test-Path -LiteralPath $LocalSkill -PathType Container) -and (Test-Path -LiteralPath $AgentsSkill -PathType Container) -and ((Resolve-FullPhysicalPath -Path $AgentsSkill) -ieq (Resolve-FullPhysicalPath -Path $LocalSkill))
+                if (-not $verified) {
+                    $brokenNew = Get-ItemNoFollow -Path $AgentsSkill
+                    if ($null -ne $brokenNew -and $brokenNew.LinkType) {
+                        [System.IO.Directory]::Delete($AgentsSkill, $false)
+                    }
+                    throw "Post-link verification failed: $AgentsSkill does not resolve to $LocalSkill"
+                }
+                Write-Host "[link] Linked $AgentsSkill -> $LocalSkill (Junction, verified)"
             }
-            Write-Host "[link] Linked $AgentsSkill -> $LocalSkill (Junction, verified)"
         }
 
-        if (-not $SkipHooks) {
-            $mmmCmd = Join-Path $LocalSkill "scripts\mmm-block.cmd"
-            if (Test-Path -LiteralPath $mmmCmd) {
-                & $mmmCmd install-hooks
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            }
-        }
         Write-Host "[done] Installation complete." -ForegroundColor Green
     }
     "pull-local" {
-        if (-not (Test-Path -LiteralPath $LocalSkill)) { throw "Local skill not found: $LocalSkill" }
+        if (-not (Test-Path -LiteralPath $LocalSkill -PathType Container)) { throw "Local skill directory not found: $LocalSkill" }
+        if (-not (Test-Path -LiteralPath (Join-Path $LocalSkill "SKILL.md") -PathType Leaf)) { throw "Local SKILL.md not found: $LocalSkill" }
         Assert-NoSymlinksInTree -RootDir $LocalSkill -Label "local skill"
         Assert-NoSymlinksInTree -RootDir $RepoSkill -Label "repo skill"
+        Assert-NoLegacyArchivedEntries -SkillDir $LocalSkill -Label "local skill"
         Assert-SafeRegularFilePath -FilePath $LocalRule -Label "local rule"
         Assert-SafeRegularFilePath -FilePath $RepoRule -Label "repo rule"
         $repoBak = New-UniqueBackupDir -Prefix "multi-model-mode-repo-pull"
+        $movedRepoSkill = $false
+        $backedRepoRule = $false
+        $bakRepoSkill = Join-Path $repoBak "skills\multi-model-mode"
+        $bakRepoRule = Join-Path $repoBak "rules\machine-safety.md"
         New-Item -ItemType Directory -Force -Path $repoBak | Out-Null
         if (Test-Path -LiteralPath $RepoSkill) {
-            Copy-TreeClean -Src $RepoSkill -Dst (Join-Path $repoBak "skills\multi-model-mode")
+            New-Item -ItemType Directory -Force -Path (Join-Path $repoBak "skills") | Out-Null
+            Move-Item -LiteralPath $RepoSkill -Destination $bakRepoSkill
+            $movedRepoSkill = $true
         }
         if (Test-Path -LiteralPath $RepoRule) {
             New-Item -ItemType Directory -Force -Path (Join-Path $repoBak "rules") | Out-Null
-            Copy-Item -Path $RepoRule -Destination (Join-Path $repoBak "rules\machine-safety.md") -Force
+            Copy-Item -Path $RepoRule -Destination $bakRepoRule -Force
+            $backedRepoRule = $true
         }
         Write-Host "[backup] Backed up existing repo files to $repoBak before pull-local"
 
-        Copy-TreeClean -Src $LocalSkill -Dst $RepoSkill
-        if (Test-Path -LiteralPath $LocalRule) {
-            Copy-Item -Path $LocalRule -Destination $RepoRule -Force
+        try {
+            Copy-TreeClean -Src $LocalSkill -Dst $RepoSkill
+            if (Test-Path -LiteralPath $LocalRule -PathType Leaf) {
+                Copy-Item -Path $LocalRule -Destination $RepoRule -Force
+            }
+        } catch {
+            Write-Warning "[rollback] pull-local copy failed ($($_.Exception.Message)); restoring original repo files from $repoBak"
+            if (Test-Path -LiteralPath $RepoSkill) {
+                Move-Item -LiteralPath $RepoSkill -Destination (Join-Path $repoBak "failed-partial")
+            }
+            if ($movedRepoSkill -and (Test-Path -LiteralPath $bakRepoSkill)) {
+                Move-Item -LiteralPath $bakRepoSkill -Destination $RepoSkill
+            }
+            if ($backedRepoRule -and (Test-Path -LiteralPath $bakRepoRule)) {
+                Copy-Item -Path $bakRepoRule -Destination $RepoRule -Force
+            }
+            throw
         }
-        Write-Host "[pull-local] Synced local skill & rule into repo."
+        Write-Host "[pull-local] Cleanly synced local skill & rule into repo (archived files will not resurrect)."
         $ok = Invoke-PrivacyCheck -RootDir $RepoRoot
         git -C $RepoRoot status -s
         if (-not $ok) {
@@ -307,29 +405,17 @@ switch ($Action) {
     }
     "test" {
         $testsDir = Join-Path $RepoSkill "scripts\tests"
-        $tmpUiDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mmm-live-ui-test-" + [guid]::NewGuid().ToString("N"))
-        New-Item -ItemType Directory -Force -Path $tmpUiDir | Out-Null
-        $prevUiDir = $env:MMM_ORCA_UI_DIR
         $prevTestMode = $env:MMM_TEST_MODE
-        $env:MMM_ORCA_UI_DIR = $tmpUiDir
         $env:MMM_TEST_MODE = "1"
         $testExit = 1
         try {
             python -m unittest discover -s $testsDir -p "test_*.py" -v
             $testExit = $LASTEXITCODE
         } finally {
-            if ($null -eq $prevUiDir) {
-                [Environment]::SetEnvironmentVariable("MMM_ORCA_UI_DIR", $null, "Process")
-            } else {
-                $env:MMM_ORCA_UI_DIR = $prevUiDir
-            }
             if ($null -eq $prevTestMode) {
                 [Environment]::SetEnvironmentVariable("MMM_TEST_MODE", $null, "Process")
             } else {
                 $env:MMM_TEST_MODE = $prevTestMode
-            }
-            if (Test-Path $tmpUiDir) {
-                [System.IO.Directory]::Delete($tmpUiDir, $true)
             }
         }
         exit $testExit
@@ -347,8 +433,8 @@ switch ($Action) {
         Write-Host "Local rule:   $LocalRule (exists=$(Test-Path -LiteralPath $LocalRule))"
         Write-Host ""
         Write-Host "Usage:"
-        Write-Host "  .\sync.ps1 install     # Backup local config, install skill + rule + junction + Git hooks"
-        Write-Host "  .\sync.ps1 pull-local  # Backup repo files, sync local edits back + privacy scan"
+        Write-Host "  .\sync.ps1 install     # Backup local config, install v5 skill + rule (no ~/.agents pollution)"
+        Write-Host "  .\sync.ps1 pull-local  # Backup repo skill dir (move), cleanly sync local edits back + privacy scan"
         Write-Host "  .\sync.ps1 test        # Run all regression tests (test_*.py)"
     }
 }
