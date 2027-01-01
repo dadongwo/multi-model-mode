@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Behavioral and structural regression tests for Multi-Model Mode v5.0.0."""
+"""Behavioral and structural regression tests for Multi-Model Mode v5.1.0."""
 
 import io
 import json
@@ -65,39 +65,49 @@ class TestV5LeanStructureAndArchival(unittest.TestCase):
         skill_lines = skill_txt.splitlines()
         self.assertLessEqual(len(skill_lines), 30, "SKILL.md must stay <= 30 lines, got %d" % len(skill_lines))
         self.assertLessEqual(len(skill_txt.encode("utf-8")), 4200, "SKILL.md byte budget exceeded")
-        for required in ("v5.0.0", "orchestration", "0 审", "Opus 5.5", "Carbon", "Neon", "dispatch-preamble.md", "bak/candidate-"):
+        for required in ("v5.1.0", "orchestration", "0 审", "Opus 5.5", "Carbon", "Neon", "dispatch-preamble.md", "bak/candidate-", "references/high-risk.md"):
             self.assertIn(required, skill_txt)
-        for forbidden in ("压过", "Armored Normal", "异脑双审", "5–10 分钟", "mmm-block", "mmm_quota", "必须中文"):
+        for forbidden in ("压过", "Armored Normal", "异脑双审", "5–10 分钟", "mmm-block", "mmm_quota", "必须中文", "全走 Orca"):
             self.assertNotIn(forbidden, skill_txt)
 
         if os.path.isfile(MACHINE_SAFETY):
             ms_txt = _read(MACHINE_SAFETY)
             self.assertLessEqual(len(ms_txt.encode("utf-8")), 1250, "machine-safety.md byte budget exceeded")
             self.assertIn("git push", ms_txt)
+            self.assertIn("--no-verify", ms_txt)
+            self.assertIn("references/high-risk.md", ms_txt)
             self.assertNotIn("异脑双审", ms_txt)
 
         yaml_txt = _read(OPENAI_YAML)
         self.assertIn("allow_implicit_invocation: false", yaml_txt)
-        self.assertIn("v5", yaml_txt)
+        self.assertIn("v5.1.0", yaml_txt)
         self.assertNotIn("mmm-block", yaml_txt)
+        self.assertNotIn("全走 Orca", yaml_txt)
 
         pre_txt = _read(DISPATCH_PREAMBLE)
         self.assertLessEqual(len(pre_txt.splitlines()), 10)
         self.assertIn("spawn_agent", pre_txt)
         self.assertIn("mmm_thumb.py", pre_txt)
+        self.assertIn("--no-verify", pre_txt)
 
         self.assertTrue(os.path.isfile(TASK_BRIEF_TPL))
 
         tb_txt = _read(TOOLBOX_MD)
-        self.assertIn("v5.0.0", tb_txt)
+        self.assertIn("v5.1.0", tb_txt)
         self.assertIn("grok-pool/grok-4.7", tb_txt)
+        self.assertIn("--no-mcp", tb_txt)
+        self.assertIn("run-current", tb_txt)
+        self.assertIn("codex -a never exec -s workspace-write", tb_txt)
         self.assertIn("capture_output=True", tb_txt)
         self.assertNotIn("mmm-block.cmd", tb_txt)
+        self.assertNotIn("全部使用 Orca", tb_txt)
 
         hr_txt = _read(HIGH_RISK_MD)
-        self.assertIn("v5.0.0", hr_txt)
+        self.assertIn("v5.1.0", hr_txt)
         self.assertLessEqual(len(hr_txt.splitlines()), 25)
+        self.assertIn("高危执行凭据", hr_txt)
         self.assertNotIn("mmm-block.cmd", hr_txt)
+        self.assertNotIn("git config --unset core.hooksPath", hr_txt)
 
     def test_legacy_mmm_block_and_quota_archived_cleanly(self):
         removed = (
@@ -371,6 +381,207 @@ class TestMmmDiffAudit(unittest.TestCase):
 
             _write(os.path.join(proj, "main.py"), "print('mutated')\n")
             self.assertEqual(mmm_diff_audit.main(["--cwd", proj, "--check-clean", baseline]), 2)
+
+    def test_v51_high_risk_patterns_case_insensitive_tx_and_vault(self):
+        with tempfile.TemporaryDirectory(prefix="mmm-audit-v51-pat-") as td:
+            repo = self._make_repo(td)
+            # Lowercase SQL lock & beginTransaction()
+            _write(
+                os.path.join(repo, "src", "app.py"),
+                "def pay():\n    q = 'select * from accounts where id = 1 for update'\n    conn.beginTransaction()\n",
+            )
+            res = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res["exit_code"], 1, res)
+            kinds = {w["kind"] for w in res["warnings"]}
+            self.assertIn("lock_or_tx", kinds, res)
+
+            # Client credential vault path & refreshToken()
+            _write(os.path.join(repo, "src", "app.py"), "def add(a, b):\n    return a + b\n")
+            _write(os.path.join(repo, "src", "token-vault.js"), "export function sync() { return refreshToken(); }\n")
+            res2 = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res2["exit_code"], 1, res2)
+            kinds2 = {w["kind"] for w in res2["warnings"]}
+            self.assertIn("high_risk_path", kinds2, res2)
+            self.assertIn("cred_or_token", kinds2, res2)
+
+    def test_v51_clean_tree_last_commit_fallback_and_multi_commit_since_and_baseline_linkage(self):
+        with tempfile.TemporaryDirectory(prefix="mmm-audit-v51-since-") as td:
+            repo = self._make_repo(td)
+            start_sha = _git(repo, "rev-parse", "HEAD").strip()
+
+            # Commit 1: high-risk SQL lock change
+            _write(os.path.join(repo, "src", "store.js"), "async function lockRow(conn) { await conn.beginTransaction(); return 'select * from t for update'; }\n")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "commit 1 high risk")
+
+            # Clean working tree without --since MUST fall back to HEAD~1..HEAD and still warn!
+            res_fb = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res_fb["exit_code"], 1, res_fb)
+            self.assertEqual(res_fb["audit_scope"], "last_commit_fallback(HEAD~1..HEAD)")
+
+            # Commit 2: benign doc edit (hides commit 1 from HEAD~1..HEAD)
+            _write(os.path.join(repo, "README.md"), "# benign edit\n")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "commit 2 benign")
+
+            # --since start_sha MUST catch commit 1's high-risk lock across multiple commits!
+            res_since = mmm_diff_audit.audit_workspace(repo, since=start_sha)
+            self.assertEqual(res_since["exit_code"], 1, res_since)
+            self.assertTrue(res_since["audit_scope"].startswith("since("), res_since)
+            self.assertTrue(any(w["kind"] == "lock_or_tx" for w in res_since["warnings"]), res_since)
+
+            # --save-baseline with --since MUST save baseline JSON AND propagate risk exit code + high-risk.md action!
+            baseline = os.path.join(td, "base_v51.json")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_save = mmm_diff_audit.main(["--cwd", repo, "--since", start_sha, "--save-baseline", baseline])
+            self.assertEqual(rc_save, 1, buf.getvalue())
+            self.assertTrue(os.path.isfile(baseline))
+            self.assertIn("references/high-risk.md", buf.getvalue())
+            # Baseline file itself remains valid for --check-clean
+            self.assertEqual(mmm_diff_audit.main(["--cwd", repo, "--check-clean", baseline]), 0)
+
+            # --since HEAD with 0 changes marks checked_zero_unverified=True
+            head_sha = _git(repo, "rev-parse", "HEAD").strip()
+            res_zero = mmm_diff_audit.audit_workspace(repo, since=head_sha)
+            self.assertEqual(res_zero["exit_code"], 0, res_zero)
+            self.assertTrue(res_zero["checked_zero_unverified"], res_zero)
+
+            # Invalid --since ref fails closed with exit 2
+            self.assertEqual(mmm_diff_audit.main(["--cwd", repo, "--since", "nonexistent_ref_xyz"]), 2)
+
+    def test_v51_p1_fixes_redaction_git_prefix_baseline_order_rename_lock_removal_and_staged(self):
+        with tempfile.TemporaryDirectory(prefix="mmm-audit-v51-p1-") as td:
+            repo = self._make_repo(td)
+            start_sha = _git(repo, "rev-parse", "HEAD").strip()
+
+            # P1-1: cred_or_token & plain token= & case-insensitive Bearer MUST redact values
+            _write(
+                os.path.join(repo, "src", "app.py"),
+                'skip_auth = True; refresh_token = "SYNTHETIC_SECRET_XYZ_999"\n'
+                'skip_auth = True; token = "TEST_ONLY_FIXTURE"\n'
+                'skip_auth = True; headers = {"Authorization": "bearer DEMO1234"}\n',
+            )
+            res_cred = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res_cred["exit_code"], 1, res_cred)
+            cred_dump = json.dumps(res_cred, ensure_ascii=False)
+            self.assertNotIn("SYNTHETIC_SECRET_XYZ_999", cred_dump)
+            self.assertNotIn("TEST_ONLY_FIXTURE", cred_dump)
+            self.assertNotIn("DEMO1234", cred_dump)
+            self.assertIn("[REDACTED]", cred_dump)
+
+            # P1-2: diff.noprefix=true & diff.mnemonicPrefix=true & log.showRoot=false MUST NOT break auditing
+            _git(repo, "config", "diff.noprefix", "true")
+            _git(repo, "config", "diff.mnemonicPrefix", "true")
+            _git(repo, "config", "log.showRoot", "false")
+            _write(os.path.join(repo, "src", "app.py"), "def lock():\n    return 'select * from t for update'\n")
+            res_cfg = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res_cfg["exit_code"], 1, res_cfg)
+            self.assertTrue(any(w["kind"] == "lock_or_tx" for w in res_cfg["warnings"]), res_cfg)
+
+            # P1-5: Removing existing lock/transaction protection in production code MUST warn
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "add lock")
+            _write(os.path.join(repo, "src", "app.py"), "def lock():\n    return 'select * from t'\n")
+            res_rem = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res_rem["exit_code"], 1, res_rem)
+            self.assertTrue(any(w["kind"] == "removed_lock_or_tx" for w in res_rem["warnings"]), res_rem)
+
+            # P1-3: --save-baseline validates BEFORE writing (invalid --since preserves existing baseline!)
+            # AND saving baseline inside repo root (outside .tmp/) MUST NOT mask HEAD~1..HEAD fallback!
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "remove lock")
+            in_repo_baseline = os.path.join(repo, "baseline-in-repo.json")
+            rc_in = mmm_diff_audit.main(["--cwd", repo, "--save-baseline", in_repo_baseline])
+            self.assertEqual(rc_in, 1, "In-repo baseline must not mask HEAD~1..HEAD lock removal warning")
+            before_bytes = _read(in_repo_baseline)
+            _write(os.path.join(repo, "src", "app.py"), "def lock():\n    return 'changed'\n")
+            self.assertEqual(mmm_diff_audit.main(["--cwd", repo, "--check-clean", in_repo_baseline]), 2)
+            rc_bad = mmm_diff_audit.main(["--cwd", repo, "--since", "BAD_REF_999", "--save-baseline", in_repo_baseline])
+            self.assertEqual(rc_bad, 2)
+            self.assertEqual(_read(in_repo_baseline), before_bytes, "Failed --save-baseline must not overwrite old baseline")
+            self.assertEqual(mmm_diff_audit.main(["--cwd", repo, "--check-clean", in_repo_baseline]), 2)
+            os.remove(in_repo_baseline)
+            _git(repo, "checkout", "--", "src/app.py")
+
+            # P1-4: Renaming test into bak/ or losing test_* naming MUST BLOCK
+            _write(os.path.join(repo, "bak", ".keep"), "")
+            os.rename(os.path.join(repo, "tests", "test_app.py"), os.path.join(repo, "bak", "test_app.py"))
+            _git(repo, "add", "-A")
+            res_bak_mv = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res_bak_mv["exit_code"], 2, res_bak_mv)
+            self.assertTrue(any(b["kind"] == "deleted_test_file" for b in res_bak_mv["blocks"]), res_bak_mv)
+            _git(repo, "reset", "--hard", "HEAD")
+
+            os.rename(os.path.join(repo, "tests", "test_app.py"), os.path.join(repo, "tests", "helper.py"))
+            _git(repo, "add", "-A")
+            res_name_mv = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res_name_mv["exit_code"], 2, res_name_mv)
+            self.assertTrue(any(b["kind"] == "deleted_test_file" for b in res_name_mv["blocks"]), res_name_mv)
+            _git(repo, "reset", "--hard", "HEAD")
+
+            # P1-6: Staged high-risk change masked by reverting worktree MUST still be caught
+            clean_head = _git(repo, "rev-parse", "HEAD").strip()
+            orig_app = _read(os.path.join(repo, "src", "app.py"))
+            _write(os.path.join(repo, "src", "app.py"), orig_app + "\ndb.BeginTx()\n")
+            _git(repo, "add", "src/app.py")
+            _write(os.path.join(repo, "src", "app.py"), orig_app)
+            _write(os.path.join(repo, "README.md"), "# benign\n")
+            res_staged = mmm_diff_audit.audit_workspace(repo, since=clean_head)
+            self.assertEqual(res_staged["exit_code"], 1, res_staged)
+            self.assertTrue(any(w["kind"] == "lock_or_tx" for w in res_staged["warnings"]), res_staged)
+
+            # P2: Plural high-risk paths & concurrency.py & >256KB untracked file warning note
+            _git(repo, "reset", "--hard", "HEAD")
+            _write(os.path.join(repo, "src", "concurrency.py"), "x = 1\n")
+            _write(os.path.join(repo, "src", "tokens.py"), "y = 1\n")
+            _write(os.path.join(repo, "src", "huge_untracked.py"), "a" * (256 * 1024 + 10))
+            res_p2 = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res_p2["exit_code"], 1, res_p2)
+            warn_paths = {w["path"] for w in res_p2["warnings"] if w["kind"] == "high_risk_path"}
+            self.assertIn("src/concurrency.py", warn_paths, res_p2)
+            self.assertIn("src/tokens.py", warn_paths, res_p2)
+            self.assertEqual([x["path"] for x in res_p2["skipped_large_files"]], ["src/huge_untracked.py"])
+
+            # Verify --since across start_sha still works cleanly
+            self.assertEqual(mmm_diff_audit.audit_workspace(repo, since=start_sha)["exit_code"], 1)
+
+            # P1-5 rename edge: renaming prod file to bak/ or tests/ while removing db.BeginTx() MUST warn
+            _git(repo, "reset", "--hard", "HEAD")
+            _write(os.path.join(repo, "src", "txmod.py"), "def run(db):\n    db.BeginTx()\n    return 1\n")
+            _git(repo, "add", "src/txmod.py")
+            _git(repo, "commit", "-m", "add txmod")
+            _write(os.path.join(repo, "bak", ".keep"), "")
+            _write(os.path.join(repo, "bak", "txmod.py"), "def run(db):\n    return 1\n")
+            os.remove(os.path.join(repo, "src", "txmod.py"))
+            _git(repo, "add", "-A")
+            res_mv_bak = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res_mv_bak["exit_code"], 1, res_mv_bak)
+            self.assertTrue(any(w["kind"] == "removed_lock_or_tx" for w in res_mv_bak["warnings"]), res_mv_bak)
+            _git(repo, "reset", "--hard", "HEAD")
+
+            _write(os.path.join(repo, "tests", "helper_tx.py"), "def run(db):\n    return 1\n")
+            os.remove(os.path.join(repo, "src", "txmod.py"))
+            _git(repo, "add", "-A")
+            res_mv_test = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res_mv_test["exit_code"], 1, res_mv_test)
+            self.assertTrue(any(w["kind"] == "removed_lock_or_tx" for w in res_mv_test["warnings"]), res_mv_test)
+            _git(repo, "reset", "--hard", "HEAD")
+
+            # P1-3 snapshot HEAD error: non-unborn git rev-parse HEAD failure MUST NOT silently overwrite baseline
+            err_base = os.path.join(td, "err_base.json")
+            _write(err_base, '{"sentinel": "keep-me"}\n')
+            orig_run_git = mmm_diff_audit._run_git
+
+            def _fail_head_only(cwd_arg, *g_args):
+                if g_args == ("rev-parse", "--verify", "HEAD"):
+                    return (128, "", "fatal: bad object HEAD")
+                return orig_run_git(cwd_arg, *g_args)
+
+            with mock.patch.object(mmm_diff_audit, "_run_git", side_effect=_fail_head_only):
+                rc_head_err = mmm_diff_audit.main(["--cwd", repo, "--save-baseline", err_base])
+            self.assertEqual(rc_head_err, 2)
+            self.assertEqual(_read(err_base), '{"sentinel": "keep-me"}\n')
 
 
 class TestSyncScriptBehavior(unittest.TestCase):

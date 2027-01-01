@@ -1,6 +1,6 @@
 interface:
   display_name: "多模型协作判断卡 (Multi-Model Mode v5)"
-  short_description: "v5.0.0 极简多模型协作判断卡：全走 Orca 原生编排，按需调用异模型真机盲审与轻量拼图/审计工具"
-  default_prompt: "按 $multi-model-mode（v5.0.0）极简判断卡协作：跨模型派活、调研与复验全部复用 Orca 原生 orchestration，日常放权单主力端到端做深，按风险分级走异模型真机盲审。"
+  short_description: "v5.1.0 极简多模型协作判断卡：Orca 优先、独立入口按能力走原生通道，高危前置与真机闭环盲审"
+  default_prompt: "按 $multi-model-mode（v5.1.0）极简判断卡协作：有 Orca 身份优先走原生 orchestration，独立窗口按工具箱静默走原生 CLI；日常放权单主力，高危写前先读 high-risk.md，缺审绝不自审放行。"
 policy:
   allow_implicit_invocation: false
