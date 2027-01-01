@@ -583,6 +583,47 @@ class TestMmmDiffAudit(unittest.TestCase):
             self.assertEqual(rc_head_err, 2)
             self.assertEqual(_read(err_base), '{"sentinel": "keep-me"}\n')
 
+    def test_v51_conditional_skip_decorators_allowed_while_unconditional_skip_still_blocks(self):
+        with tempfile.TemporaryDirectory(prefix="mmm-audit-cond-skip-") as td:
+            repo = os.path.join(td, "repo")
+            os.makedirs(repo)
+            _git(repo, "init")
+            _write(os.path.join(repo, "tests", "test_platform.py"), "import unittest\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "init")
+
+            # Conditional skip decorators (cross-platform tests) MUST NOT falsely block
+            _write(
+                os.path.join(repo, "tests", "test_platform.py"),
+                "import os, sys, unittest\n"
+                "@unittest.skipUnless(os.name == 'nt', 'win only')\n"
+                "def test_win():\n    assert True\n"
+                "@unittest.skipIf(sys.platform == 'darwin', 'non-mac')\n"
+                "def test_non_mac():\n    assert True\n"
+                "@pytest.mark.skipif(os.name != 'nt', reason='win only')\n"
+                "def test_pytest_win():\n    assert True\n",
+            )
+            res_cond = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res_cond["exit_code"], 0, res_cond)
+            self.assertEqual(res_cond["blocks"], [])
+
+            # Unconditional @unittest.skip and @pytest.mark.skip MUST still block (exit 2)
+            _write(
+                os.path.join(repo, "tests", "test_platform.py"),
+                "import unittest\n@unittest.skip('broken')\ndef test_bad():\n    assert True\n",
+            )
+            res_u = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res_u["exit_code"], 2, res_u)
+            self.assertTrue(any(b["kind"] == "added_test_skip" for b in res_u["blocks"]), res_u)
+
+            _write(
+                os.path.join(repo, "tests", "test_platform.py"),
+                "import pytest\n@pytest.mark.skip(reason='broken')\ndef test_bad2():\n    assert True\n",
+            )
+            res_p = mmm_diff_audit.audit_workspace(repo)
+            self.assertEqual(res_p["exit_code"], 2, res_p)
+            self.assertTrue(any(b["kind"] == "added_test_skip" for b in res_p["blocks"]), res_p)
+
 
 class TestSyncScriptBehavior(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt" and os.path.isfile(SYNC_PS1), "Windows sync.ps1 behavioral test")

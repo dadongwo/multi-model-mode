@@ -82,7 +82,7 @@ HIGH_RISK_DIFF_PATTERNS = [
 REMOVAL_HIGH_RISK_KINDS = {"lock_or_tx", "auth_bypass", "cred_or_token"}
 
 SKIP_TEST_ADDED_RE = re.compile(
-    r"(?:@unittest\.skip|@pytest\.mark\.skip|pytest\.skip\(|unittest\.SkipTest|"
+    r"(?:@unittest\.skip(?!If\b|Unless\b)\b|@pytest\.mark\.skip(?!if\b)\b|pytest\.skip\(|unittest\.SkipTest|"
     r"\b(?:it|test|describe)\.skip\s*\(|\b(?:xit|xdescribe|xtest)\s*\()",
 )
 

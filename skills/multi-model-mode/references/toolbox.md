@@ -51,7 +51,7 @@ codex -a never exec -s workspace-write -C "<同一目录>" --json resume "<线�
 Set-Location "<审查目录>"; "" | pi --no-session --no-mcp --model grok-pool/grok-4.7 --thinking high --tools "read,grep,find,ls" -p "<审查要求>"
 ```
 
-- **Windows `workspace-write` 沙箱分工与 ACL 避雷**：写手沙箱专注**改码 + 纯离线单测**；涉及 Docker（MySQL 8）、真实外网代理或桌面/Electron GUI 启停打包的真机验证，由主控在宿主机接力实测，失败再 `resume` 返工。建隔离副本目录须用 `New-Item`/`mkdir`，**禁 Python `tempfile.mkdtemp()`**（其 `0o700` ACL 缺宿主机继承权，会致 `CodexSandboxUsers` 新建文件锁死宿主机读写）。
+- **Windows `workspace-write` 沙箱分工与 ACL 避雷**：写手沙箱专注**改码 + 纯离线单测**；涉及 Docker（MySQL 8）、真实外网代理或桌面/Electron GUI 启停打包的真机验证，由主控在宿主机接力实测，失败再 `resume` 返工。建给 Codex 沙箱写入的隔离副本目录须用 `New-Item`/`mkdir`，存在 Windows ACL 继承受阻场景避免 Python `tempfile.mkdtemp()`（其 `0o700` ACL 缺宿主机继承权，会致 `CodexSandboxUsers` 新建文件锁死宿主机读写）。
 
 ## 3. 缩略拼图工具（多图浏览 & 视频抽帧桥接）
 
@@ -72,20 +72,21 @@ python -X utf8 "$MMM_DIR\scripts\mmm_diff_audit.py" --cwd "<项目路径>" --sin
 # 固定候选版后先扫风险再落盘基线（遇非法 --since/Git 错不会覆盖旧基线），审后核对零脏改
 python -X utf8 "$MMM_DIR\scripts\mmm_diff_audit.py" --cwd "<项目路径>" --since "<开工SHA>" --save-baseline "<项目路径>\.tmp\baseline.json"
 python -X utf8 "$MMM_DIR\scripts\mmm_diff_audit.py" --cwd "<项目路径>" --check-clean "<项目路径>\.tmp\baseline.json"
+# 若因需求变更/重构并经用户同意删改旧测试，追加 --allow-test-deletion-reason "<理由>"（注意：Git 仓扫描会自动扩展至仓库根目录，调用前确认目录范围已获授权）
 ```
 
 ## 5. Windows 审查隔离规程与实战避雷（纠偏即左移）
 
 - **通用隔离步骤（A / B 类，主创停手后执行）**：
-  1. **先扫风险再固定候选版**：Git 仓允许先做**本地 `git commit`**（项目 `AGENTS.md` 另禁除外；严禁未授权 `git push`）；非 Git 目录或未追踪素材轻拷贝到 `bak/candidate-<时间>/`（排除 `.git`/`.godot`/`node_modules`/`__pycache__`/`bak`/`.tmp`，**严禁用 `robocopy /MIR`**）。子 worktree 开工前核对提交/指纹防审错版。
-  2. 跑 `--save-baseline` 留指纹；审查者不先读写手 `.tmp/` 自评，产物只写 `.tmp/review-<名>/`，独立随机端口与全新浏览器上下文，**严禁通杀非自己启动的进程**。
-  3. 审完跑 `--check-clean`；若为 `DIRTY` 则本轮审查作废并核对回滚。
+  1. **先扫风险再固定候选版**：Git 仓允许先做**本地 `git commit`**（仅交本任务改动；项目 `AGENTS.md` 另禁且用户未覆写除外；未经同意禁 `git push`）；非 Git 目录或未追踪素材轻拷贝到 `bak/candidate-<时间>/`（排除 `.git`/`.godot`/`node_modules`/`__pycache__`/`bak`/`.tmp`，默认不用 `robocopy /MIR` 以防误清空目标，确需镜像删除须获明确授权并核对目标）。子 worktree 开工前核对提交/指纹防审错版。
+  2. 跑 `--save-baseline` 留指纹；审查者不先读写手 `.tmp/` 自评，产物只写 `.tmp/review-<名>/`，独立随机端口与全新浏览器上下文；默认只停本任务启动的进程，操作或清理其他进程须核实归属并获用户明确授权。
+  3. 审完跑 `--check-clean`；若为 `DIRTY` 先核对改动来源（防误回滚用户并行修改），确认审查污染则本轮作废再处理。
 - **按类型隔离**：
-  - **A 类（游戏 / 3D / 前端创意）**：重 GPU/桌面审查**串行**；Godot 审前隔离 `%APPDATA%\Godot\app_userdata\<项目名>`；Blender 只跑独立 `--background`，禁碰共享实时窗口。
-  - **B 类（普通全栈）**：审前查 `.env`——指向非 `localhost` 外部库/服务时禁跑集成测试与迁移，改静态审查并明示“未验证”。
-  - **C 类（高危改动，含后端与桌面客户端/凭据库）**：建全新空目录做物理副本，剔除 `.env*`、密钥与本地凭据/库，仅用一次性本地库/Mock 并先获用户授权，详见 [high-risk.md](high-risk.md)。
+  - **A 类（游戏 / 3D / 前端创意）**：重 GPU/桌面审查**串行**；Godot 审前隔离 `%APPDATA%\Godot\app_userdata\<项目名>`；Blender 多任务并行或无人值守审查优先用独立 `--background` 防冲突，确需操作实时窗口按用户指示或先确认后执行。
+  - **B 类（普通全栈）**：审前查 `.env`——指向非 `localhost` 外部库/服务（或本地端口转发到外部环境）时默认不直接跑集成测试与迁移，改静态审查并明示“未验证”；确需连接或用户明确指定时，先确认目标环境与风险后再执行。
+  - **C 类（高危改动，含后端与桌面客户端/凭据库）**：默认建全新空目录做物理副本，剔除 `.env*`、密钥与本地凭据/库，仅用一次性本地库/Mock；若真机联调确需使用真实凭据或外部环境（含是否向子代理传递测试凭据），先向用户说明影响范围并获明确同意后执行（默认优先主控宿主机单点跑），详见 [high-risk.md](high-risk.md)。
 - **Windows 实战 4 条高频避雷**：
-  1. **测 `.bat` / GUI 启动禁抓管道**：Python 拉起独立 GUI 窗口时**严禁 `capture_output=True`**（子进程继承管道会死锁超时），改用文件重定向或 `DEVNULL`。
+  1. **独立 GUI 启动慎用管道捕获**：Python 拉起可能继承管道导致死锁超时的独立 `.bat` / GUI 窗口时，避免 `capture_output=True`，改用文件重定向或 `DEVNULL`。
   2. **重度渲染优先 GPU + 先试帧**：Blender Cycles 等重渲染优先用显卡（HIP/CUDA）并先出 1 张低采试帧，防 CPU 100% 满载引发重启。
   3. **重启或久候先查状态与空壳文件**：遇重启或无回执先查 `orca orchestration worker-list` / `inbox` 或原任务进程，并检查近期 PNG/资源头字节是否全为 `0x00`。
-  4. **Git 钩子拦截只读诊断**：遇钩子拦截立即停下，只跑 `git config --show-origin --show-scope --get-all core.hooksPath` 查明来源与用途并如实回报用户，**严禁私自 `--no-verify` 或擅改钩子配置**。
+  4. **Git 钩子拦截只读诊断**：遇钩子拦截立即停下，先只读跑 `git config --show-origin --show-scope --get-all core.hooksPath` 查明来源与用途并如实回报用户，未经用户明确同意禁加 `--no-verify` 或修改钩子配置。
