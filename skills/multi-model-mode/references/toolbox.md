@@ -33,7 +33,7 @@ orca orchestration worker-start --environment local --agent pi --model grok-pool
 orca orchestration worker-start --environment local --agent grok --model grok-4.6 --worktree current --spec-file "<调研问题.md>"
 ```
 
-## 2. 独立入口原生通道（Codex 写手/续修/盲审 & Pi 只读审备选）
+## 2. 独立入口原生通道（Codex / Pi CLI 与 Antigravity 子代理）
 
 本机 `codex-cli 0.180.0` 实测 `-a never` 必须放在 `exec` 之前，且不可与 `--approve-for-me` 混用 `--sandbox`；末尾 `-` 表示由标准输入传入任务并关闭 stdin。非 Git 目录确认可信隔离后按需追加 `--skip-git-repo-check`。
 
@@ -47,9 +47,13 @@ codex -a never exec -s workspace-write -C "<隔离工作目录>" -m gpt-6.3-astr
 # ③ 原写手续修暖会话（精准续跑，不用 --last 猜测）
 codex -a never exec -s workspace-write -C "<同一目录>" --json resume "<线程ID>" -
 
-# ④ Grok 独立只读审查备选（pi 无 -C 参数，先切到审查目录；必加 --no-mcp 防 MCP 越权；pwsh 下 --tools 加引号防逗号拆数组，"" | 关闭 stdin 防挂起）
-Set-Location "<审查目录>"; "" | pi --no-session --no-mcp --model grok-pool/grok-4.7 --thinking high --tools "read,grep,find,ls" -p "<审查要求>"
+# ④ Grok 独立只读审查备选（仅承担静态审查，不含隔离实测；pi 无 -C 先切目录；必加 --no-mcp 防越权、--mode json 流式落盘防纯文本 0 字节假死；pwsh 下 --tools 加引号，"" | 关闭 stdin）
+Set-Location -LiteralPath "<审查目录>" -ErrorAction Stop; New-Item -ItemType Directory -Force ".tmp\review-grok" | Out-Null
+"" | pi --mode json --no-session --no-mcp --model grok-pool/grok-4.7 --thinking high --tools "read,grep,find,ls" -p "审 <指纹/范围>。先用 read 分段核读 <关键文件及调用点>，按需 grep。给出文件行号、触发条件、影响和未验项。" 1> ".tmp\review-grok\run.jsonl" 2> ".tmp\review-grok\stderr.log"
 ```
+
+- **`pi --mode json` 有效性与防撑爆**：`-p` 只传短指令（列改动文件与关注点），勿塞大段 `git diff` 诱发免读码敷衍；`--mode json` 在模型报错或中止时退出码仍可能为 `0`，**勿凭退出码判通过或凭纯文本 0 字节判挂死**，须核对 `tool_execution_end`（确认已读目标源码，未核读的 `PASS` 记待审）及 `message_end`/`agent_settled` 终态；原始 `.jsonl` 留在 `.tmp/` 仅抽摘要，严禁整文件读入主控上下文。
+- **⑤ Antigravity 子代理显式模型与多轮复审边界**：独立入口派子代理审查须显式指定目标模型（如 `Model: "Gemini Carbon (High)"`）并核实实际回执模型与家族，**勿依赖 `"inherit"` 静默继承主控同款模型**；首轮成品审查必开全新独立盲审，二轮起同范围小幅返工时有状态子代理可沿用原审查员增量续验（无状态 `codex --ephemeral` / `pi --no-session` 保持无状态并传中性复验清单 + 候选版间 diff），架构重写或扩围须重开全新盲审。
 
 - **Windows `workspace-write` 沙箱分工与 ACL 避雷**：写手沙箱专注**改码 + 纯离线单测**；涉及 Docker（MySQL 8）、真实外网代理或桌面/Electron GUI 启停打包的真机验证，由主控在宿主机接力实测，失败再 `resume` 返工。建给 Codex 沙箱写入的隔离副本目录须用 `New-Item`/`mkdir`，存在 Windows ACL 继承受阻场景避免 Python `tempfile.mkdtemp()`（其 `0o700` ACL 缺宿主机继承权，会致 `CodexSandboxUsers` 新建文件锁死宿主机读写）。
 
@@ -89,4 +93,4 @@ python -X utf8 "$MMM_DIR\scripts\mmm_diff_audit.py" --cwd "<项目路径>" --che
   1. **独立 GUI 启动慎用管道捕获**：Python 拉起可能继承管道导致死锁超时的独立 `.bat` / GUI 窗口时，避免 `capture_output=True`，改用文件重定向或 `DEVNULL`。
   2. **重度渲染优先 GPU + 先试帧**：Blender Cycles 等重渲染优先用显卡（HIP/CUDA）并先出 1 张低采试帧，防 CPU 100% 满载引发重启。
   3. **重启或久候先查状态与空壳文件**：遇重启或无回执先查 `orca orchestration worker-list` / `inbox` 或原任务进程，并检查近期 PNG/资源头字节是否全为 `0x00`。
-  4. **Git 钩子拦截只读诊断**：遇钩子拦截立即停下，先只读跑 `git config --show-origin --show-scope --get-all core.hooksPath` 查明来源与用途并如实回报用户，未经用户明确同意禁加 `--no-verify` 或修改钩子配置。
+  4. **Git 钩子预检与拦截诊断**：目标仓首次提交前或遇拦截时，只读核对 `git config --show-origin --show-scope --get-all core.hooksPath` 及实际生效路径；命中旧版 `mmm-guard/hooks` 时提醒迁移并说明影响，未经用户明确同意禁加 `--no-verify`、改钩子配置或移走共享目录。

@@ -96,6 +96,11 @@ class TestV5LeanStructureAndArchival(unittest.TestCase):
         self.assertIn("v5.1.0", tb_txt)
         self.assertIn("grok-pool/grok-4.7", tb_txt)
         self.assertIn("--no-mcp", tb_txt)
+        pi_lines = [ln for ln in tb_txt.splitlines() if "| pi " in ln and "grok-pool/grok-4.7" in ln]
+        self.assertEqual(len(pi_lines), 1, "Expected 1 canonical pi Grok 4.7 review command in toolbox.md")
+        for tok in ("--mode json", "--no-session", "--no-mcp", '--tools "read,grep,find,ls"'):
+            self.assertIn(tok, pi_lines[0])
+        self.assertNotIn("bash", pi_lines[0].lower())
         self.assertIn("run-current", tb_txt)
         self.assertIn("codex -a never exec -s workspace-write", tb_txt)
         self.assertIn("capture_output=True", tb_txt)
